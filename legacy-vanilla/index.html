@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sabrina's Baking Inspiration Board</title>
+<meta name="description" content="59 saved baking recipes — tiramisu, brown butter cookies, cakes and more — with pantry matching, baking mode and a daily bake pick.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600;0,9..144,700;1,9..144,500&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/styles.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🍰</text></svg>">
+</head>
+<body>
+<header class="hero">
+  <div class="hero-inner">
+    <p class="eyebrow">Sabrina's saved recipes · from Instagram</p>
+    <h1>The Baking<br><em>Inspiration Board</em></h1>
+    <p id="sub" class="sub">Loading your saves…</p>
+    <div class="bar">
+      <label class="search">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="q" type="search" placeholder="Search flavor, creator, recipe…" autocomplete="off">
+      </label>
+      <button id="bakeToday" class="btn btn-primary">🎲 Bake today</button>
+      <button id="pantryBtn" class="btn">🧺 Pantry</button>
+      <button id="favBtn" class="btn">♥ Favorites</button>
+      <button id="doneBtn" class="btn">✓ Done</button>
+      <button id="profileBtn" class="btn btn-profile">👤 Profile</button>
+    </div>
+  </div>
+</header>
+
+<div class="toolbar">
+  <div class="toolbar-inner">
+    <nav id="cats" aria-label="Categories"></nav>
+    <nav id="tags" aria-label="Tags"></nav>
+  </div>
+</div>
+
+<main>
+  <section id="pick" aria-live="polite"></section>
+  <p id="count" class="count"></p>
+  <section id="grid"></section>
+
+  <div class="section-head">
+    <h2>Fresh ideas</h2>
+    <p>Seasonal picks matched to your taste — not from your saves.</p>
+  </div>
+  <section id="ideas" class="grid"></section>
+</main>
+
+<footer>
+  <p>Baked with ♥ from Sabrina's Instagram saves · exported Dec 25, 2026</p>
+</footer>
+
+<div id="modal" hidden></div>
+<div id="pantry" hidden></div>
+<div id="profile" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>
