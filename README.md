@@ -39,7 +39,5 @@ To enable real cloud logins:
 - Reel snapshot photos in Muse blob storage (Instagram embeds instead).
 
 ## GitHub
-Push blocked: Muse GitHub app can't create repos (403). Sabrina: create empty
-repo `baking-inspiration-board` at github.com/new, select it at
-https://github.com/apps/meta-muse-ai/installations/new — then code can be pushed
-and Vercel linked for auto-deploy.
+Repo: https://github.com/sabpdo/baking-inspiration-board — pushes to `main`
+auto-deploy via Vercel git integration (linked Dec 25, 2026).
