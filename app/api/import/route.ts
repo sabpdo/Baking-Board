@@ -31,7 +31,7 @@ export async function POST(req: Request) {
   let html: string;
   try {
     const r = await fetch(u, { redirect: "follow", signal: AbortSignal.timeout(12000),
-      headers: { "user-agent": "Mozilla/5.0 (compatible; BakingBoard/1.0; +https://baking-inspiration-board.vercel.app)" } });
+      headers: { "user-agent": "Mozilla/5.0 (compatible; BakingHub/1.0; +https://baking-inspiration-board.vercel.app)" } });
     if (!r.ok) return NextResponse.json({ error: `Site returned ${r.status} — paste the caption/text instead.` }, { status: 502 });
     html = (await r.text()).slice(0, 2_000_000);
   } catch {

@@ -1,6 +1,11 @@
-# Baking Inspiration Board
+# Baking Hub
 
-Sabrina's baking board as a real web app. Live: https://baking-inspiration-board.vercel.app
+Sabrina's saved baking recipes as a real web app — clean, minimalist,
+NYT Cooking-inspired: cream paper, serif headlines, thin rules, and original
+Three.js line-drawn baking icons (whisk, rolling pin, croissant, cupcake,
+oven mitt, mixing bowl, wheat) that draw themselves in and respond to the
+cursor. Live: https://baking-inspiration-board.vercel.app (URL/repo name
+unchanged; display name is Baking Hub).
 
 ## Stack (migrated Dec 25, 2026 from vanilla HTML/CSS/JS)
 - **Frontend:** Next.js 15 (App Router) + React 19 + TypeScript (`app/page.tsx`)
@@ -21,33 +26,18 @@ Bake Today generator, NYT-style recipe view with ½×–3× scaler, baking mode
 Instagram embeds, fresh ideas.
 
 ## Profiles / logins — status
-Per-person profiles currently in browser localStorage (same `bakingProfilesV1`
-key as the vanilla site, so existing profiles carry over) — device-local,
-no password, NOT secure auth, not shared across devices. Checked Dec 25, 2026:
-Vercel project has **no env vars yet**, so Neon is not connected.
-
-Neon setup Dec 25, 2026: `neon init` linked org org-gentle-shape-31887560 /
-project nameless-cloud-16694130 / branch production, created `neon.ts`
-(auth: false) and installed Neon agent skills (.agents/skills). `neon deploy`
-is BLOCKED on sign-in: this session has no Neon credential. Sabrina: create an
-API key at https://console.neon.tech/app/settings/api-keys and set NEON_API_KEY
-as a secret (never paste in chat), or run `neon login` in a browser session.
-Then: `neon deploy` (pulls DATABASE_URL into .env.local, gitignored), set the
-same DATABASE_URL in Vercel env, redeploy. App code is already wired:
-`/api/state` GET/POST syncs bakers/pantry/favorites/done/ratings/reviews/photos
-to Neon tables (schema auto-created), frontend merges cloud + local profiles
-and debounce-saves; `/api/health` pings the DB. Auth: named profiles only
-until Neon Auth is enabled in neon.ts (auth: true) + wired.
+Named baker profiles (no password, not secure auth), synced to Neon Postgres
+via `/api/state` (pantry/favorites/done/ratings/reviews/photos/imported
+recipes), with localStorage (`bakingProfilesV1`) as the on-device copy.
+`/api/health` reports `neon-connected` when the database is reachable.
 
 ## Not carried over
 - Instagram 3-hour auto-refresh (Muse board does it with Sabrina's connected IG).
 - Reel snapshot photos in Muse blob storage (Instagram embeds instead).
 
-## GitHub
-Push blocked: Muse GitHub app can't create repos (403). Sabrina: create empty
-repo `baking-inspiration-board` at github.com/new, select it at
-https://github.com/apps/meta-muse-ai/installations/new — then code can be pushed
-and Vercel linked for auto-deploy.
+## GitHub / deploy
+Repo: `sabpdo/baking-inspiration-board`, branch `main`. Vercel auto-deploys
+on push to main.
 
 ## AI assistant + import (Dec 25, 2026)
 - **One key: `OPENAI_API_KEY`** in Vercel env vars (server-only, never client,
