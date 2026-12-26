@@ -107,3 +107,41 @@ Import/extractor scrape the actual recipe image: JSON-LD `image`, then
 absolutized; cards credit the source host. Existing recipes backfilled
 59/59 from source pages (`node scripts/backfill-images.mjs`, `--force` to
 refresh; Instagram CDN URLs are signed and can expire, rerun to refresh).
+
+## Watch discovery + Bake Today + audit pass (Dec 26, 2026)
+- **Watch** is a Reels-style snap feed (Discover / Your saves), no overlay
+  cards: creator + title + caption bottom-left, right rail (mute, add,
+  open, original), "Add this reel to recipe book" with Add / Queued /
+  In your book states via the extractor queue. Instagram embeds get an
+  autoplay request for the reel in view; Instagram may still require a
+  tap inside its player (stated in the UI footnote, no fake playback).
+- **Discovery**: Neon table `discover_reels` (shortcode PK, dedupe) +
+  `GET/POST /api/discover`. Seed: 50 verified baking reels in
+  `lib/discover-seed.json` (from Instagram topic search Dec 26, filtered
+  for baking relevance, deduped against the 59 saved recipes); GET merges
+  the seed into Neon on read. Daily cron `baking-hub-daily-reel-discovery`
+  (~7am America/Los_Angeles) searches fresh themes, appends up to 50 new
+  reels to the seed, pushes, and verifies the live count. POST accepts a
+  batch directly when `EXTRACTOR_ADMIN_TOKEN` is set in Vercel.
+- **Bake Today**: "What do you want to bake?" search aggregating saved
+  recipes (techniques excluded, ranked by query/interests/pantry/
+  favorites), discovery reels, TheMealDB (free, no key, no ratings), and
+  Spoonacular only if `SPOONACULAR_API_KEY` is set (score/likes/time when
+  returned). Curated source search links are the web fallback. Browsing
+  never extracts; only "Add recipe" posts to the extractor queue.
+- **Fresh Ideas images**: ideas previously had no `imageUrl` and rendered
+  no photo. `scripts/backfill-ideas.mjs` now extracts each idea's own
+  source image (JSON-LD, then og/twitter), verifies it returns an image,
+  and the card renders it with credit. 7/10 verified Dec 26; 3 sources
+  block fetching (Allrecipes x2) or only offer a book-cover image
+  (Hachette) and honestly fall back to the drawn initial.
+- **Audit/UI**: dev/setup/status text removed from user-facing UI
+  (plain language only), one drawn-SVG icon set, one button system
+  (radius/padding/typography, hover/active/disabled/focus, >=40px tap
+  targets), custom selects/checkboxes/inputs/file-upload/scrollbars/
+  dialogs, method-step badge fully inside its padding with a clean
+  cream/rust highlight, labeled Notes section, proper source credit
+  (no "Recipe text from mixed"), reviews add/edit/delete (own profile
+  only, custom confirm + edit dialog, star picker, photo upload/link,
+  persisted with the profile), bake-photo delete (own photos, custom
+  confirm).

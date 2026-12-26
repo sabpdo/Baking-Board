@@ -51,7 +51,19 @@ CREATE TABLE IF NOT EXISTS extractor_queue (
   result_recipe JSONB, error TEXT,
   created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS extractor_queue_status_created_idx
-  ON extractor_queue (status, created_at);`;
+  ON extractor_queue (status, created_at);
+CREATE TABLE IF NOT EXISTS discover_reels (
+  shortcode TEXT PRIMARY KEY,
+  url TEXT NOT NULL UNIQUE,
+  embed_url TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  creator TEXT NOT NULL DEFAULT '',
+  caption TEXT NOT NULL DEFAULT '',
+  thumbnail_url TEXT,
+  search_query TEXT NOT NULL DEFAULT '',
+  discovered_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS discover_reels_discovered_idx
+  ON discover_reels (discovered_at DESC);`;
 
 let schemaReady: Promise<void> | null = null;
 export function ensureSchema() {

@@ -9,7 +9,7 @@ export interface Recipe {
   extractionSource: string | null; sortOrder: number;
   imageUrl?: string | null; imported?: boolean;
 }
-export interface Idea { id: number; title: string; creator: string; summary: string; tags: string[]; sourceUrl: string | null; embedUrl: string | null; whyFits: string }
+export interface Idea { id: number; title: string; creator: string; summary: string; tags: string[]; sourceUrl: string | null; embedUrl: string | null; whyFits: string; imageUrl?: string | null; imageCredit?: string | null }
 export interface BoardData { recipes: Recipe[]; ideas: Idea[]; pantry: string[]; exportedAt?: string }
 export interface Rating { stars: number; review: string }
 export interface Profile {

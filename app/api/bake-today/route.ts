@@ -1,0 +1,183 @@
+import { NextResponse } from "next/server";
+import { listReels } from "@/lib/discover";
+import dataA from "@/public/data-a.json";
+import dataB from "@/public/data-b.json";
+
+export const dynamic = "force-dynamic";
+
+/**
+ * Bake Today pipeline — "what do you want to bake?"
+ * GET /api/bake-today?q=&interests=tag1,tag2&pantry=flour,eggs&favs=1,2
+ *
+ * Browsing/searching NEVER extracts or adds anything. Extraction happens
+ * only when the user clicks "Add recipe", which posts to /api/extractor.
+ *
+ * Sources (honest, no invented ratings):
+ *  - Saved recipes (the 59 in the book; techniques excluded), ranked by
+ *    query match, interest tags/categories, pantry coverage, favorites.
+ *  - Discovery reels (discover_reels / seed), ranked by query match.
+ *  - TheMealDB (free, no key): dessert search. No ratings/times — blank.
+ *  - Spoonacular, only when SPOONACULAR_API_KEY is set in Vercel:
+ *    complexSearch sorted by popularity, with spoonacularScore/likes
+ *    and readyInMinutes when the API returns them.
+ *  - Curated source search links as the web fallback (no scraping of
+ *    search engines; DuckDuckGo HTML returned nothing usable and
+ *    scraping it would breach its terms).
+ */
+type Result = {
+  kind: "saved" | "reel" | "web";
+  id: string; title: string; creator: string; summary: string;
+  tags: string[]; imageUrl: string | null; sourceUrl: string | null;
+  source: string; timeText: string | null;
+  rating: number | null; ratingCount: number | null; score: number;
+  recipeId?: number;
+};
+
+const isTechnique = (r: any) =>
+  r.category === "techniques" || (r.tags ?? []).some((t: string) => t.toLowerCase() === "technique");
+
+const words = (s: string) => s.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2);
+function matchScore(qWords: string[], text: string): number {
+  const t = text.toLowerCase();
+  return qWords.reduce((n, w) => n + (t.includes(w) ? 1 : 0), 0);
+}
+
+async function mealDb(q: string): Promise<Result[]> {
+  const terms = q ? [...new Set([q, ...words(q).filter((w) => w.length > 3)])].slice(0, 3) : ["cake", "cookie", "tart"];
+  const out: Result[] = [];
+  for (const term of terms) {
+    try {
+      const res = await fetch(
+        `https://www.themealdb.com/api/json/v1/1/search.php?s=${encodeURIComponent(term)}`,
+        { signal: AbortSignal.timeout(8000) });
+      if (!res.ok) continue;
+      const d = await res.json();
+      for (const m of (d.meals ?? []).slice(0, 12)) {
+        if (m.strCategory && !/dessert|baking|breakfast/i.test(m.strCategory) && q) {
+          // keep only plausibly-baking hits for a query
+          if (!/cake|cookie|pie|tart|bread|pudding|brownie|muffin|scone/i.test(m.strMeal)) continue;
+        }
+        out.push({
+          kind: "web", id: `mealdb-${m.idMeal}`, title: m.strMeal,
+          creator: m.strArea ? `${m.strArea} · TheMealDB` : "TheMealDB",
+          summary: String(m.strInstructions ?? "").replace(/\s+/g, " ").slice(0, 220),
+          tags: String(m.strTags ?? "").split(",").map((t: string) => t.trim()).filter(Boolean).slice(0, 4),
+          imageUrl: m.strMealThumb ?? null,
+          sourceUrl: m.strSource || `https://www.themealdb.com/meal/${m.idMeal}`,
+          source: "TheMealDB", timeText: null, rating: null, ratingCount: null, score: 0,
+        });
+      }
+    } catch { /* source down — others still serve */ }
+  }
+  return out;
+}
+
+async function spoonacular(q: string): Promise<Result[]> {
+  const key = process.env.SPOONACULAR_API_KEY;
+  if (!key) return [];
+  try {
+    const params = new URLSearchParams({
+      apiKey: key, number: "12", sort: "popularity", addRecipeInformation: "true",
+      type: "dessert", ...(q ? { query: q } : {}),
+    });
+    const res = await fetch(`https://api.spoonacular.com/recipes/complexSearch?${params}`,
+      { signal: AbortSignal.timeout(8000) });
+    if (!res.ok) return [];
+    const d = await res.json();
+    return (d.results ?? []).map((r: any) => ({
+      kind: "web" as const, id: `spoon-${r.id}`, title: r.title,
+      creator: r.sourceName ?? "Spoonacular",
+      summary: String(r.summary ?? "").replace(/<[^>]+>/g, "").slice(0, 220),
+      tags: [...(r.dishTypes ?? []), ...(r.diets ?? [])].slice(0, 4),
+      imageUrl: r.image ?? null, sourceUrl: r.sourceUrl ?? null,
+      source: "Spoonacular",
+      timeText: r.readyInMinutes ? `${r.readyInMinutes} min` : null,
+      rating: typeof r.spoonacularScore === "number" ? Math.round(r.spoonacularScore) / 20 : null,
+      ratingCount: typeof r.aggregateLikes === "number" ? r.aggregateLikes : null,
+      score: 0,
+    }));
+  } catch { return []; }
+}
+
+export async function GET(req: Request) {
+  const url = new URL(req.url);
+  const q = (url.searchParams.get("q") ?? "").trim().slice(0, 120);
+  const interests = (url.searchParams.get("interests") ?? "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean).slice(0, 12);
+  const pantry = new Set((url.searchParams.get("pantry") ?? "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
+  const favs = new Set((url.searchParams.get("favs") ?? "").split(",").map(Number).filter(Boolean));
+  const qWords = words(q);
+
+  const saved: Result[] = [...(dataA as any).recipes, ...(dataB as any).recipes]
+    .filter((r: any) => !isTechnique(r))
+    .map((r: any) => {
+      const text = `${r.title} ${r.creator} ${(r.tags ?? []).join(" ")} ${r.summary} ${r.category}`;
+      const qm = qWords.length ? matchScore(qWords, text) : 0;
+      const interestHits = interests.filter((i) =>
+        text.toLowerCase().includes(i)).length;
+      const have = (r.ingredients ?? []).filter((i: string) =>
+        [...pantry].some((p) => i.toLowerCase().includes(p) || p.includes(i.toLowerCase()))).length;
+      const score = qm * 10 + interestHits * 3 + have * 0.6
+        + (favs.has(r.id) ? 4 : 0) + (r.featured ? 1 : 0);
+      return {
+        kind: "saved" as const, id: `saved-${r.id}`, recipeId: r.id,
+        title: r.groupLabel || r.title, creator: r.creator, summary: r.summary ?? "",
+        tags: (r.tags ?? []).slice(0, 4), imageUrl: r.imageUrl ?? null,
+        sourceUrl: r.sourceUrl ?? null, source: "Your recipe book",
+        timeText: r.timeText ?? null, rating: null, ratingCount: null, score,
+        _qm: qm,
+      } as Result & { _qm: number };
+    })
+    .filter((r: any) => !qWords.length || r._qm > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, q ? 8 : 10);
+
+  const { reels } = await listReels(120).catch(() => ({ reels: [] as any[] }));
+  const reelResults: Result[] = reels
+    .map((r: any) => {
+      const qm = qWords.length ? matchScore(qWords, `${r.title} ${r.caption} ${r.creator} ${r.searchQuery}`) : 0;
+      const interestHits = interests.filter((i) =>
+        `${r.title} ${r.caption}`.toLowerCase().includes(i)).length;
+      return {
+        kind: "reel" as const, id: `reel-${r.shortcode}`, title: r.title,
+        creator: r.creator, summary: r.caption, tags: [r.searchQuery].filter(Boolean),
+        imageUrl: r.thumbnailUrl ?? null, sourceUrl: r.url,
+        source: "Instagram reel", timeText: null, rating: null, ratingCount: null,
+        score: qm * 10 + interestHits * 3, _qm: qm,
+      } as Result & { _qm: number };
+    })
+    .filter((r: any) => !qWords.length || r._qm > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, q ? 8 : 8);
+
+  const [meal, spoon] = await Promise.all([mealDb(q), spoonacular(q)]);
+  const web = [...spoon, ...meal]
+    .map((r) => ({ ...r, score: (r.rating ?? 0) * 2 + Math.min(6, (r.ratingCount ?? 0) / 200) }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 10);
+
+  const seen = new Set<string>();
+  const results = [...saved, ...reelResults, ...web].filter((r) => {
+    const k = r.title.toLowerCase();
+    if (seen.has(k)) return false;
+    seen.add(k); return true;
+  });
+
+  const enc = encodeURIComponent(q || interests[0] || "baking recipe");
+  const searchLinks = [
+    { name: "King Arthur Baking", url: `https://www.kingarthurbaking.com/search?query=${enc}` },
+    { name: "Allrecipes", url: `https://www.allrecipes.com/search?q=${enc}` },
+    { name: "Serious Eats", url: `https://www.seriouseats.com/search?q=${enc}` },
+    { name: "Sally's Baking Addiction", url: `https://sallysbakingaddiction.com/?s=${enc}` },
+    { name: "NYT Cooking", url: `https://cooking.nytimes.com/search?q=${enc}` },
+  ];
+
+  return NextResponse.json({
+    query: q,
+    sources: {
+      saved: saved.length, reels: reelResults.length,
+      themealdb: meal.length, spoonacular: spoon.length,
+      spoonacularConfigured: Boolean(process.env.SPOONACULAR_API_KEY),
+    },
+    results, searchLinks,
+  });
+}
