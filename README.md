@@ -107,6 +107,9 @@ Submissions land in Neon table `extractor_queue` (created by
 API (`app/api/extractor/route.ts`):
 - `GET /api/extractor` → `{ configured, items, recipes }`; done
   `result_recipe`s are merged into the Recipes grid by the client.
+  Guests see no queue items, logged-in bakers only their own. With
+  header `x-extractor-token: $EXTRACTOR_ADMIN_TOKEN`, `items` is every
+  pending row oldest first (cron view); a wrong token returns 401.
 - `POST /api/extractor` `{ url?, text?, photoUrl?, notes?, profileId,
   profileName }` → enqueue (profile required, http(s) URLs validated,
   10/hour/IP rate limit, pending duplicates deduped).

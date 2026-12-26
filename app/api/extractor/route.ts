@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { timingSafeEqual } from "crypto";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { sessionBaker } from "@/lib/auth";
 
@@ -12,6 +13,8 @@ export const dynamic = "force-dynamic";
  *      items: the logged-in baker's own queue rows (guests see none);
  *      recipes: result_recipe of done items, merged into the Recipes
  *      grid by the client (finished recipes are public).
+ *      With header x-extractor-token === EXTRACTOR_ADMIN_TOKEN, items
+ *      is every pending row, oldest first (cron processing view).
  * POST /api/extractor            -> enqueue. Body: { url?, text?,
  *      photoUrl?, notes? }. Login required (session cookie); the
  *      submitter is taken from the session, never from the body.
@@ -50,17 +53,40 @@ function validUrl(value: unknown): string | null {
 const clip = (v: unknown, max: number) =>
   typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null;
 
+/** True only when the request carries the cron admin token. */
+function extractorAdmin(req: Request): boolean {
+  const token = process.env.EXTRACTOR_ADMIN_TOKEN;
+  const given = req.headers.get("x-extractor-token");
+  if (!token || !given) return false;
+  const a = Buffer.from(given);
+  const b = Buffer.from(token);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 export async function GET(req: Request) {
   if (!dbConfigured()) return NextResponse.json({ configured: false, items: [], recipes: [] });
+  // A token header that does not match is an auth failure, never a
+  // silent fallthrough to the public view.
+  if (req.headers.get("x-extractor-token") && !extractorAdmin(req))
+    return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
   try {
     await ensureSchema();
     const q = sql();
-    const rows = await q`
-      SELECT id, url, source_text, photo_url, notes,
-             submitted_by_id, submitted_by_name, status,
-             result_recipe, error,
-             created_at::text AS created_at, updated_at::text AS updated_at
-      FROM extractor_queue ORDER BY created_at DESC LIMIT 100`;
+    const admin = extractorAdmin(req);
+    const rows = admin
+      ? await q`
+          SELECT id, url, source_text, photo_url, notes,
+                 submitted_by_id, submitted_by_name, status,
+                 result_recipe, error,
+                 created_at::text AS created_at, updated_at::text AS updated_at
+          FROM extractor_queue WHERE status = 'pending'
+          ORDER BY created_at ASC LIMIT 100`
+      : await q`
+          SELECT id, url, source_text, photo_url, notes,
+                 submitted_by_id, submitted_by_name, status,
+                 result_recipe, error,
+                 created_at::text AS created_at, updated_at::text AS updated_at
+          FROM extractor_queue ORDER BY created_at DESC LIMIT 100`;
     const items = rows.map((r: any) => ({
       id: r.id, url: r.url, text: r.source_text, photoUrl: r.photo_url,
       notes: r.notes ?? "", submittedById: r.submitted_by_id,
@@ -68,6 +94,8 @@ export async function GET(req: Request) {
       resultRecipe: r.result_recipe ?? null, error: r.error ?? null,
       createdAt: r.created_at, updatedAt: r.updated_at,
     }));
+    if (admin)
+      return NextResponse.json({ configured: true, admin: true, items, recipes: [] });
     const me = await sessionBaker(req);
     return NextResponse.json({
       configured: true,
@@ -124,7 +152,7 @@ export async function PATCH(req: Request) {
   const token = process.env.EXTRACTOR_ADMIN_TOKEN;
   if (!token)
     return NextResponse.json({ error: "EXTRACTOR_ADMIN_TOKEN is not set in Vercel; update extractor_queue directly in Neon instead." }, { status: 503 });
-  if (req.headers.get("x-extractor-token") !== token)
+  if (!extractorAdmin(req))
     return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
   if (!dbConfigured()) return NextResponse.json({ configured: false }, { status: 503 });
 
