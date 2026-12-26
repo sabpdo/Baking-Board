@@ -1204,3 +1204,41 @@ input[type="file"].sr-only-file{position:absolute;width:1px;height:1px;opacity:0
   .reel-media,.method li,.btn,nav button,.add-book-btn{transition:none}
   html{scroll-behavior:auto}
 }
+
+/* --- clipping audit (360/390/desktop): nothing cut off --- */
+html,body{overflow-x:hidden}
+h1,h2,h3,.card h3,.reel-bottom h3,.dialog h3{overflow-wrap:break-word}
+.card .badge{max-width:calc(100% - 24px)}
+.badge.fav-badge{right:12px;top:12px;left:auto}
+.badge.versions{right:12px;top:52px;left:auto}
+.badge.done-badge{right:12px;top:92px;left:auto}
+.badge.imported-badge{left:12px;top:52px}
+.image-credit{max-width:calc(100% - 24px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sheet{max-width:min(880px,100%)}
+.sheet-backdrop{padding:20px 12px 36px}
+.dialog{max-height:calc(100dvh - 36px);overflow-y:auto}
+.cat-panel{max-width:calc(100vw - 24px)}
+.cat-item{min-width:0}.cat-text{min-width:0}.cat-example{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.account-stats{grid-template-columns:repeat(auto-fit,minmax(104px,1fr))}
+.stat-strip dd{overflow-wrap:break-word}
+.ingredients .amt{white-space:normal}
+.ingredients li,.method li,.review p,.assistant-log p{overflow-wrap:break-word}
+.reel-bottom .add-book-btn{max-width:100%}
+.reel-caption{-webkit-line-clamp:3}
+.today-search .search{min-width:0}
+.extractor-item{flex-wrap:wrap}
+.queue-status{white-space:nowrap}
+.photo-grid{grid-template-columns:repeat(auto-fill,minmax(min(140px,100%),1fr))}
+.bake-mode .step{min-height:0}
+.step-list li{overflow-wrap:break-word}
+.toolbar-actions,.view-tabs{scrollbar-width:none}
+@media(max-width:420px){
+  .card .media{height:260px}
+  .recipe-hero,.recipe-hero .hero-img{height:320px}
+  .reel-rail{bottom:118px;right:10px}
+  .reel-bottom{right:66px;padding:40px 14px 16px}
+  .dialog{padding:20px}
+  .dialog-actions .btn{flex:1}
+  .segmented button{padding:8px 13px}
+  .account-bakers{grid-template-columns:1fr}
+}
