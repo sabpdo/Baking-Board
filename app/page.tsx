@@ -1747,6 +1747,7 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
       const d = await authCall({ action: "login", profileId: selected.id, password });
       if (d?.me) { setPassword(""); onAuth(d.me.id); }
     } else {
+      if (password.length < 8) { setStatus("Use a password of at least 8 characters."); return; }
       if (password !== confirm) { setStatus("Those passwords do not match."); return; }
       const d = await authCall({ action: "claim", profileId: selected.id, name: selected.name,
         password, snapshot: selected });
@@ -1755,6 +1756,7 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
   };
   const register = async () => {
     if (!name.trim()) return;
+    if (password.length < 8) { setStatus("Use a password of at least 8 characters."); return; }
     if (password !== confirm) { setStatus("Those passwords do not match."); return; }
     const d = await authCall({ action: "register", name: name.trim(), password });
     if (d?.me) { setName(""); setPassword(""); setConfirm(""); onAuth(d.me.id); }
@@ -1831,14 +1833,16 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
               </button>
             ))}
           </div>
+          {status && <p className="import-status" role="alert">{status}</p>}
           {selected && (
             <form className="auth-form" onSubmit={(e) => { e.preventDefault(); submitSelected(); }}>
               <p className="auth-note">{selected.claimed
                 ? `Welcome back, ${selected.name}.`
-                : `First time with a password, ${selected.name}? Set one now — your pantry, favorites, ratings and photos stay exactly as they are.`}</p>
+                : `First time with a password, ${selected.name}? Set one now, at least 8 characters — your pantry, favorites, ratings and photos stay exactly as they are.`}</p>
               <label>Password
                 <input type="password" value={password} autoComplete={selected.claimed ? "current-password" : "new-password"}
-                  onChange={(e) => setPassword(e.target.value)} placeholder="Your password" /></label>
+                  onChange={(e) => { setPassword(e.target.value); setStatus(""); }}
+                  placeholder={selected.claimed ? "Your password" : "At least 8 characters"} /></label>
               {!selected.claimed && (
                 <label>Password again
                   <input type="password" value={confirm} autoComplete="new-password"
@@ -1862,7 +1866,6 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
             <button className="btn btn-primary" type="submit" disabled={busy || !name.trim() || !password}>
               Create my account</button>
           </form>
-          {status && <p className="import-status" role="status">{status}</p>}
         </section>)}
 
       {!loggedIn && !cloud && (
