@@ -445,6 +445,9 @@ export default function Home() {
 const ICON_PATHS: Record<string, React.ReactNode> = {
   book: <><path d="M5 4.5A1.5 1.5 0 0 1 6.5 3H19v15H6.7A1.7 1.7 0 0 0 5 19.7Z" /><path d="M5 19.5A1.5 1.5 0 0 1 6.5 18H19v3H6.5A1.5 1.5 0 0 1 5 19.5Z" /></>,
   play: <path d="M8 5.5v13l11-6.5Z" />,
+  pause: <><path d="M7 5v14M17 5v14" /></>,
+  chevronUp: <path d="m5 15 7-7 7 7" />,
+  chevronDown: <path d="m5 9 7 7 7-7" />,
   whisk: <><path d="M14.5 3.5 20.5 9.5" /><path d="M13 5c-4.5 1-8 5.5-8.5 10-.2 2 1 3.5 3 3.2C12 17.7 16.5 14 17.5 9.5" /><path d="M14.8 6.8c-3 2.2-5.8 6-6.6 10" /><path d="M11.5 9.5c-1.8 2.4-3 5.4-3.2 8.2" /></>,
   plus: <path d="M12 5v14M5 12h14" />,
   jar: <><path d="M8 3h8M9 3v3H7.5A1.5 1.5 0 0 0 6 7.5v11A2.5 2.5 0 0 0 8.5 21h7A2.5 2.5 0 0 0 18 18.5v-11A1.5 1.5 0 0 0 16.5 6H15V3" /><path d="M6 12h12" /></>,
@@ -504,7 +507,12 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn }: {
   const [tab, setTab] = useState<"discover" | "saved">("discover");
   const [reels, setReels] = useState<DiscoverReel[] | null>(null);
   const [active, setActive] = useState(0);
-  const [muted, setMuted] = useState(true);
+  // Instagram's embed is cross-origin: no documented autoplay/mute/pause API.
+  // Only the active reel's player is mounted (autoplay attempted, muted);
+  // tapping it uses Instagram's own play button. Pausing unmounts the player,
+  // which is the one reliable way to stop it from here.
+  const [pausedFor, setPausedFor] = useState<string | null>(null);
+  const [loadedFor, setLoadedFor] = useState<string | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -517,15 +525,19 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn }: {
 
   const savedReels: DiscoverReel[] = saved
     .filter((r) => r.embedUrl || r.sourceUrl?.includes("instagram.com"))
-    .map((r) => ({
-      shortcode: String(r.id), url: r.sourceUrl ?? r.embedUrl ?? "",
-      embedUrl: r.embedUrl ?? "", title: r.groupLabel || r.title,
-      creator: r.creator, caption: r.summary, thumbnailUrl: r.imageUrl ?? null,
-      searchQuery: r.category,
-    }));
+    .map((r) => {
+      const code = r.sourceUrl?.match(/instagram\.com\/(?:reel|p)\/([\w-]+)/)?.[1];
+      return {
+        shortcode: String(r.id), url: r.sourceUrl ?? r.embedUrl ?? "",
+        embedUrl: r.embedUrl || (code ? `https://www.instagram.com/reel/${code}/embed` : ""),
+        title: r.groupLabel || r.title,
+        creator: r.creator, caption: r.summary, thumbnailUrl: r.imageUrl ?? null,
+        searchQuery: r.category,
+      };
+    });
   const items = tab === "discover" ? (reels ?? []) : savedReels;
 
-  useEffect(() => { setActive(0); feedRef.current?.scrollTo({ top: 0 }); }, [tab]);
+  useEffect(() => { setActive(0); setPausedFor(null); feedRef.current?.scrollTo({ top: 0 }); }, [tab]);
   useEffect(() => {
     const root = feedRef.current;
     if (!root) return;
@@ -555,7 +567,7 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn }: {
             <Icon name="bookmark" /> Your saves</button>
         </div>
         <p className="watch-note">{tab === "discover"
-          ? "New baking reels every day. Scroll to watch; add the ones you love."
+          ? "New baking reels every day. Tap one to play; add the ones you love."
           : "Reels from your recipe book."}</p>
       </div>
       {tab === "discover" && reels === null ? (
@@ -572,19 +584,34 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn }: {
           {items.map((r, i) => {
             const state = addState(r.url);
             const isActive = i === active;
+            const reelKey = `${tab}-${r.shortcode}`;
+            const isPaused = pausedFor === reelKey;
+            const showPlayer = isActive && !isPaused && Boolean(r.embedUrl);
             return (
               <article key={r.shortcode} data-i={i}
-                className={`reel${isActive ? " active" : ""}`} aria-label={r.title}>
+                className={`reel${isActive ? " active" : ""}${showPlayer ? " playing" : ""}`}
+                aria-label={r.title}>
                 <div className="reel-media">
-                  {r.embedUrl && Math.abs(i - active) <= 1
-                    ? <iframe key={`${r.shortcode}-${muted ? "m" : "u"}`}
-                        src={`${r.embedUrl}${r.embedUrl.includes("?") ? "&" : "?"}autoplay=${isActive ? 1 : 0}${muted ? "&muted=1" : ""}`}
-                        title={r.title} loading={isActive ? "eager" : "lazy"} scrolling="no"
-                        allow="autoplay; encrypted-media; picture-in-picture" allowFullScreen />
+                  {showPlayer
+                    ? <iframe key={reelKey}
+                        src={`${r.embedUrl}${r.embedUrl.includes("?") ? "&" : "?"}autoplay=1&muted=1`}
+                        title={`${r.title} — tap the video to play or pause`}
+                        loading="eager" scrolling="no"
+                        onLoad={() => setLoadedFor(reelKey)}
+                        allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+                        allowFullScreen />
                     : r.thumbnailUrl
                       ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={r.thumbnailUrl} alt="" />
                       : <span className="media-initial">{r.title.charAt(0)}</span>}
                 </div>
+                {showPlayer && loadedFor !== reelKey && (
+                  <span className="reel-loading" role="status">Loading reel…</span>)}
+                {isActive && isPaused && (
+                  <button type="button" className="reel-play"
+                    aria-label={`Play ${r.title}`}
+                    onClick={() => { setLoadedFor(null); setPausedFor(null); }}>
+                    <Icon name="play" filled /><span>Play reel</span>
+                  </button>)}
                 <div className="reel-bottom">
                   <p className="reel-creator">{r.creator}</p>
                   <h3>{r.title}</h3>
@@ -593,10 +620,23 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn }: {
                   {!loggedIn && state === "add" && <span className="reel-login-note">Log in to add</span>}
                 </div>
                 <div className="reel-rail">
-                  <button type="button" className="rail-btn" aria-pressed={muted}
-                    aria-label={muted ? "Unmute" : "Mute"} title={muted ? "Unmute" : "Mute"}
-                    onClick={() => setMuted(!muted)}>
-                    <Icon name={muted ? "mute" : "volume"} /></button>
+                  <button type="button" className="rail-btn" aria-pressed={isPaused}
+                    aria-label={isPaused ? "Play reel" : "Pause reel"}
+                    title={isPaused ? "Play reel" : "Pause reel"}
+                    onClick={() => {
+                      if (!isActive) { scrollTo(i); return; }
+                      if (isPaused) { setLoadedFor(null); setPausedFor(null); }
+                      else setPausedFor(reelKey);
+                    }}>
+                    <Icon name={isPaused || !isActive ? "play" : "pause"} filled /></button>
+                  <button type="button" className="rail-btn" disabled={i === 0}
+                    aria-label="Previous reel" title="Previous reel"
+                    onClick={() => scrollTo(i - 1)}>
+                    <Icon name="chevronUp" /></button>
+                  <button type="button" className="rail-btn" disabled={i === items.length - 1}
+                    aria-label="Next reel" title="Next reel"
+                    onClick={() => scrollTo(i + 1)}>
+                    <Icon name="chevronDown" /></button>
                   <button type="button" className="rail-btn" disabled={state !== "add"}
                     aria-label={state === "added" ? "In your recipe book" : "Add this reel to recipe book"}
                     title="Add to recipe book" onClick={() => onAdd(r.url, r.title)}>
@@ -611,7 +651,8 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn }: {
               </article>);
           })}
         </div>)}
-      <p className="watch-footnote">Reels play in Instagram&apos;s player — if one doesn&apos;t start on its own, tap it.</p>
+      <p className="watch-footnote">Tap a reel to play or pause it in Instagram&apos;s player.
+        Use the arrows to move between reels; the pause button stops a reel completely.</p>
     </section>
   );
 }
