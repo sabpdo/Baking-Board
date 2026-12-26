@@ -8,9 +8,47 @@ const BLOCKED = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.
 const strip = (h: string) => h.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ")
   .replace(/<[^>]+>/g, "\n").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
   .replace(/&nbsp;/g, " ").split("\n").map((l) => l.trim()).filter(Boolean);
-const meta = (h: string, prop: string) =>
-  h.match(new RegExp(`<meta[^>]+(?:property|name)=["']${prop}["'][^>]+content=["']([^"']+)["']`, "i"))?.[1]
-  ?? h.match(new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${prop}["']`, "i"))?.[1] ?? null;
+const decodeEntities = (v: string) => v
+  .replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
+  .replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+const meta = (h: string, prop: string) => {
+  const raw = h.match(new RegExp(`<meta[^>]+(?:property|name)=["']${prop}["'][^>]+content=["']([^"']+)["']`, "i"))?.[1]
+    ?? h.match(new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${prop}["']`, "i"))?.[1] ?? null;
+  return raw ? decodeEntities(raw) : null;
+};
+/** Actual recipe image: JSON-LD image, then og:image / twitter:image,
+ *  then the largest hero <img> (srcset-aware). Absolutized against the page. */
+function scrapeImage(html: string, ld: any, base: URL): string | null {
+  const fromLd = (v: any): string | null =>
+    !v ? null : Array.isArray(v) ? fromLd(v[0])
+    : typeof v === "string" ? v : fromLd(v.url ?? v.contentUrl);
+  let candidate = fromLd(ld?.image)
+    ?? meta(html, "og:image") ?? meta(html, "og:image:url")
+    ?? meta(html, "twitter:image") ?? meta(html, "twitter:image:src");
+  if (!candidate) {
+    let best: { url: string; w: number } | null = null;
+    for (const m of html.matchAll(/<img[^>]+>/gi)) {
+      const tag = m[0];
+      const srcset = tag.match(/srcset=["']([^"']+)["']/i)?.[1];
+      const src = tag.match(/\bsrc=["']([^"']+)["']/i)?.[1];
+      const options = srcset
+        ? srcset.split(",").map((part) => {
+            const [u, w] = part.trim().split(/\s+/);
+            return { url: u, w: parseInt(w) || 0 };
+          })
+        : src ? [{ url: src, w: parseInt(tag.match(/\bwidth=["']?(\d+)/i)?.[1] ?? "0") }] : [];
+      for (const o of options)
+        if (o.url && !/logo|icon|avatar|sprite|pixel|tracking/i.test(o.url) && (!best || o.w > best.w))
+          best = { url: decodeEntities(o.url), w: o.w };
+    }
+    candidate = best?.url ?? null;
+  }
+  if (!candidate) return null;
+  try {
+    const abs = new URL(candidate, base);
+    return /^https?:$/.test(abs.protocol) ? abs.toString() : null;
+  } catch { return null; }
+}
 
 function findRecipe(node: any): any | null {
   if (!node || typeof node !== "object") return null;
@@ -43,7 +81,7 @@ export async function POST(req: Request) {
   }
   const lines = strip(html);
   const title = ld?.name ?? meta(html, "og:title") ?? html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1]?.trim() ?? "Imported recipe";
-  const image = (Array.isArray(ld?.image) ? ld.image[0] : ld?.image?.url ?? ld?.image) ?? meta(html, "og:image");
+  const image = scrapeImage(html, ld, u);
   const ingredients = asText(ld?.recipeIngredient);
   const method = asText(ld?.recipeInstructions);
   return NextResponse.json({
@@ -51,7 +89,7 @@ export async function POST(req: Request) {
     recipe: {
       title: String(title).trim(), creator: u.hostname.replace(/^www\./, ""),
       summary: String(ld?.description ?? meta(html, "og:description") ?? "").slice(0, 400),
-      ingredients, method, imageUrl: typeof image === "string" ? image : null,
+      ingredients, method, imageUrl: image, imageCredit: u.hostname.replace(/^www\./, ""),
       timeText: ld?.totalTime ? String(ld.totalTime).replace(/^PT/, "").replace(/H/, "h ").replace(/M/, "m").trim() : null,
       yieldText: asText(ld?.recipeYield)[0] ?? null, sourceUrl: u.toString(),
       // raw text helps the client prefill paste-edit when no structured recipe exists

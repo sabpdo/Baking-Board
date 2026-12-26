@@ -2,9 +2,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { BoardData, Profile, ProfileDB, Recipe } from "@/lib/types";
 import BakingIcons from "./BakingIcons";
+import BakingLoader, { BakingTraceInline } from "./BakingLoader";
+import { DEFAULT_RATE, loadVoices, pauseSpeaking, previewVoice, resumeSpeaking,
+  savedVoiceURI, saveVoiceURI, speakText, stopSpeaking } from "./voice";
+import { downloadPdf } from "@/lib/pdf";
 import { cleanIngredient, displayIngredient, missingIngredients, scaleAmount } from "@/lib/ingredients";
 
-const KEY = "bakingProfilesV1"; // same key as vanilla site: existing local profiles carry over
+const KEY = "bakingProfilesV1";
+const SESSION_KEY = "bakingHubSession"; // profile id, or "out" when logged out
+const GUEST: Profile = { id: "guest", name: "Guest", emoji: "", pantry: [], favs: [], done: {}, ratings: {}, photos: {} };
+
+/** Technique entries (browned butter method, piping, icing...) live in
+ *  their own tab: excluded from Bake Today, recipe counts and the main
+ *  grid, but still searchable and openable with step highlight. */
+const isTechnique = (r: Recipe) =>
+  r.category === "techniques" || r.tags.some((t) => t.toLowerCase() === "technique"); // same key as vanilla site: existing local profiles carry over
 
 function loadDB(defaultPantry: string[]): ProfileDB {
   try {
@@ -23,18 +35,32 @@ export default function Home() {
   const [openId, setOpenId] = useState<number | null>(null);
   const [sheet, setSheet] = useState<null | "pantry" | "profile">(null);
   const [pick, setPick] = useState<Recipe | null>(null);
-  const [view, setView] = useState<"recipes" | "import" | "watch">("recipes");
+  const [view, setView] = useState<"recipes" | "import" | "watch" | "techniques" | "extractor">("recipes");
+  const [extracted, setExtracted] = useState<Recipe[]>([]);
   const [catOpen, setCatOpen] = useState(false);
   const [showTags, setShowTags] = useState(false);
   const [cloud, setCloud] = useState(false);
+  const [loggedIn, setLoggedIn] = useState(true);
 
   useEffect(() => {
     Promise.all(["/data-a.json", "/data-b.json"].map((u) => fetch(u).then((r) => r.json())))
       .then(([a, b]) => {
         const d: BoardData = { recipes: [...a.recipes, ...b.recipes], ideas: b.ideas, pantry: b.pantry };
-        setData(d); setDb(loadDB(d.pantry ?? []));
+        setData(d);
+        const loaded = loadDB(d.pantry ?? []);
+        try {
+          const session = localStorage.getItem(SESSION_KEY);
+          if (session === "out") setLoggedIn(false);
+          else if (session && loaded.profiles.some((p) => p.id === session))
+            loaded.activeId = session;
+        } catch { /* session stays default */ }
+        setDb(loaded);
       });
   }, []);
+  // Done extractor-queue recipes join the grid.
+  useEffect(() => { let live = true;
+    fetch("/api/extractor").then(r => r.json()).then(d => { if (live && d.configured) setExtracted(d.recipes ?? []); }).catch(() => {});
+    return () => { live = false; }; }, []);
   useEffect(() => { if (db) try { localStorage.setItem(KEY, JSON.stringify(db)); } catch { alert("Storage full — delete some bake photos."); } }, [db]);
   // Neon sync: cloud profiles win, local-only bakers kept; saves debounced.
   useEffect(() => { if (!db || cloud) return; let live = true;
@@ -54,30 +80,53 @@ export default function Home() {
     return () => { window.removeEventListener("keydown", onKey); document.removeEventListener("pointerdown", onDown); };
   }, []);
 
-  const me: Profile | undefined = db?.profiles.find((p) => p.id === db.activeId) ?? db?.profiles[0];
+  const account: Profile | undefined = db?.profiles.find((p) => p.id === db.activeId) ?? db?.profiles[0];
+  const me: Profile | undefined = !db ? undefined : loggedIn ? account : GUEST;
+  const logIn = (id: string) => {
+    setLoggedIn(true);
+    try { localStorage.setItem(SESSION_KEY, id); } catch { /* noop */ }
+    setDb((prev) => prev && ({ ...prev, activeId: id }));
+  };
+  const logOut = () => {
+    setLoggedIn(false); setSheet(null); setFavOnly(false); setDoneOnly(false);
+    try { localStorage.setItem(SESSION_KEY, "out"); } catch { /* noop */ }
+  };
+  const requireLogin = () => { setSheet("profile"); };
   const pantry = useMemo(() => new Set(me?.pantry ?? []), [me]);
-  const updateMe = (fn: (p: Profile) => Profile) =>
-    setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) => (p.id === me?.id ? fn(p) : p)) }));
+  const updateMe = (fn: (p: Profile) => Profile) => {
+    if (!loggedIn) { requireLogin(); return; }
+    setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) => (p.id === account?.id ? fn(p) : p)) }));
+  };
 
-  const allRecipes = useMemo(() => [...(data?.recipes ?? []), ...(me?.imported ?? [])], [data, me]);
+  const allRecipes = useMemo(() => {
+    const seen = new Set<number>(); const out: Recipe[] = [];
+    for (const r of [...(data?.recipes ?? []), ...(me?.imported ?? []), ...extracted])
+      if (!seen.has(r.id)) { seen.add(r.id); out.push(r); }
+    return out;
+  }, [data, me, extracted]);
+  const recipesOnly = useMemo(() => allRecipes.filter((r) => !isTechnique(r)), [allRecipes]);
+  const techniques = useMemo(() => allRecipes.filter(isTechnique), [allRecipes]);
   const groups = useMemo(() => {
     if (!data || !me) return [];
     const query = q.toLowerCase();
-    const list = allRecipes.filter((r) =>
+    // Techniques tab lists techniques; searching surfaces them anywhere;
+    // otherwise the main grid / Watch stay recipes-only.
+    const base = view === "techniques" ? techniques : query ? allRecipes : recipesOnly;
+    const list = base.filter((r) =>
       (cat === "All" || r.category === cat) && (!tag || r.tags.includes(tag)) &&
       (!favOnly || me.favs.includes(r.id)) && (!doneOnly || me.done[r.id]) &&
       (!query || `${r.title} ${r.creator} ${r.tags.join(" ")} ${r.summary}`.toLowerCase().includes(query)));
     const m = new Map<string, Recipe[]>();
     for (const r of list) { const k = r.groupLabel || r.title; m.set(k, [...(m.get(k) ?? []), r]); }
     return [...m.values()];
-  }, [data, me, q, cat, tag, favOnly, doneOnly, allRecipes]);
+  }, [data, me, q, cat, tag, favOnly, doneOnly, allRecipes, recipesOnly, techniques, view]);
 
-  if (!data || !db || !me) return <main className="loading"><p className="eyebrow">Baking Hub</p><p>Loading your recipes…</p></main>;
-  const cats = ["All", ...new Set(allRecipes.map((r) => r.category))];
-  const tags = [...new Set(allRecipes.flatMap((r) => r.tags))].slice(0, 24);
+  if (!data || !db || !me) return <BakingLoader />;
+  const cats = ["All", ...new Set(recipesOnly.map((r) => r.category))];
+  const tags = [...new Set(recipesOnly.flatMap((r) => r.tags))].slice(0, 24);
   const open = allRecipes.find((r) => r.id === openId) ?? null;
   const bakeToday = () => {
-    const scored = allRecipes.map((r) => ({
+    const scored = recipesOnly.map((r) => ({
       r, s: (me.favs.includes(r.id) ? 3 : 0) + (me.done[r.id] ? -4 : 0)
         - missingIngredients(r.ingredients, pantry).length + Math.random() * 4,
     })).sort((a, b) => b.s - a.s);
@@ -99,7 +148,7 @@ export default function Home() {
         <div className="hero-inner">
         <p className="eyebrow">Sabrina&apos;s saved recipes</p>
         <h1>Baking Hub</h1>
-        <p className="sub">{allRecipes.length} recipes — tiramisus, brown butter cookies, cakes &amp; more. Open any card for the full recipe, check your pantry, or let fate pick today&apos;s bake.</p>
+        <p className="sub">{recipesOnly.length} recipes and {techniques.length} techniques — tiramisus, brown butter cookies, cakes &amp; more. Open any card for the full recipe, check your pantry, or let fate pick today&apos;s bake.</p>
         <div className="bar">
           <label className="search">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
@@ -122,11 +171,11 @@ export default function Home() {
             </button>
             <div className="cat-panel" role="menu" aria-label="Recipe types">
               {cats.map((c) => {
-                const inCat = c === "All" ? allRecipes : allRecipes.filter((r) => r.category === c);
+                const inCat = c === "All" ? recipesOnly : recipesOnly.filter((r) => r.category === c);
                 const preview = inCat.find((r) => r.imageUrl) ?? inCat[0];
                 return (
                   <button key={c} role="menuitem" className={`cat-item${c === cat ? " on" : ""}`}
-                    onClick={() => { setCat(c); setCatOpen(false); if (view === "import") setView("recipes"); }}>
+                    onClick={() => { setCat(c); setCatOpen(false); if (view === "import" || view === "techniques") setView("recipes"); }}>
                     <span className="cat-thumb">
                       {preview?.imageUrl
                         ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={preview.imageUrl} alt="" />
@@ -144,17 +193,28 @@ export default function Home() {
           <nav aria-label="View" className="view-tabs">
             <button className={view === "recipes" ? "on" : ""} onClick={() => setView("recipes")}>Recipes</button>
             <button className={view === "watch" ? "on" : ""} onClick={() => setView("watch")}>Watch</button>
+            <button className={view === "techniques" ? "on" : ""} onClick={() => setView("techniques")}>Techniques <span className="n">{techniques.length}</span></button>
+            <button className={view === "extractor" ? "on" : ""} onClick={() => setView("extractor")}>Extractor</button>
           </nav>
         </div>
         <nav aria-label="Your stuff" className="toolbar-actions">
-          <button onClick={() => setSheet("pantry")}>Pantry ({me.pantry.length})</button>
-          <button className={favOnly ? "on" : ""} onClick={() => setFavOnly(!favOnly)}><HeartIcon filled={favOnly} /> Favorites</button>
-          <button className={doneOnly ? "on" : ""} onClick={() => setDoneOnly(!doneOnly)}>✓ Done</button>
+          <button onClick={() => loggedIn ? setSheet("pantry") : requireLogin()}>Pantry{loggedIn ? ` (${me.pantry.length})` : ""}</button>
+          <button className={favOnly ? "on" : ""} onClick={() => loggedIn ? setFavOnly(!favOnly) : requireLogin()}><HeartIcon filled={favOnly} /> Favorites</button>
+          <button className={doneOnly ? "on" : ""} onClick={() => loggedIn ? setDoneOnly(!doneOnly) : requireLogin()}>✓ Done</button>
           <button className={showTags ? "on" : ""} onClick={() => setShowTags(!showTags)}>{showTags ? "Hide filters" : "More filters"}</button>
-          <button onClick={() => setSheet("profile")}><span className="monogram">{me.name.charAt(0)}</span> {me.name} · bakers</button>
+          {loggedIn ? (<>
+            <button onClick={() => setSheet("profile")}><span className="monogram">{me.name.charAt(0)}</span> {me.name} · account</button>
+            <button onClick={logOut}>Log out</button>
+          </>) : (
+            <button className="login-btn" onClick={() => setSheet("profile")}>Log in</button>
+          )}
         </nav>
         {showTags && <nav aria-label="Tags">{tags.map((t) => (
           <button key={t} className={t === tag ? "on" : ""} onClick={() => setTag(tag === t ? "" : t)}>{t}</button>))}</nav>}
+        {!loggedIn && (
+          <p className="logged-out-note">Browsing as a guest — recipes and techniques are open.
+            <button onClick={() => setSheet("profile")}>Log in</button>
+            for your pantry, favorites, ratings and the extractor queue.</p>)}
         {activeFilters.length > 0 && (
           <div className="active-filters" aria-label="Active filters">
             <span className="active-filters-label">Filtered by</span>
@@ -166,12 +226,27 @@ export default function Home() {
       </div></div>
 
       <main>
-        {view === "import" ? (
+        {view === "extractor" ? (
+          <ExtractorPanel me={me} loggedIn={loggedIn} onRequireLogin={requireLogin} onOpen={setOpenId}
+            onExtracted={(recipes) => setExtracted(recipes)} />
+        ) : view === "import" ? (
           <ImportPanel me={me} updateMe={updateMe}
             onSaved={(id) => { setView("recipes"); setOpenId(id); }} />
         ) : view === "watch" ? (
           <WatchFeed groups={groups} pantry={pantry} onOpen={setOpenId} onClearFilters={clearFilters} />
-        ) : (<>
+        ) : view === "techniques" ? (<>
+          <div className="section-head techniques-head">
+            <h2>Techniques</h2>
+            <p>Methods worth mastering — browned butter, piping, icing. Kept out of Bake Today;
+              open one and tap a step to highlight it, one at a time.</p>
+          </div>
+          <p className="count">{groups.length} technique{groups.length === 1 ? "" : "s"}</p>
+          <section className="grid">
+            {groups.map((g) => <RecipeCard key={g[0].id} group={g} me={me} pantry={pantry} db={db}
+              onOpen={() => setOpenId(g[0].id)} />)}
+          </section>
+          {!groups.length && <div className="empty-state"><BakingIcons variant="empty" /><p>No techniques match those filters.</p><button className="btn" onClick={clearFilters}>Clear all filters</button></div>}
+        </>) : (<>
         {pick && (
           <section className="pick-card" onClick={() => setOpenId(pick.id)}>
             <p className="eyebrow">Bake today</p><h2>{pick.title}</h2>
@@ -204,21 +279,23 @@ export default function Home() {
         me={me} db={db} pantry={pantry} updateMe={updateMe}
         onSwitch={setOpenId} onClose={() => setOpenId(null)} />}
       {sheet === "pantry" && <PantrySheet data={data} me={me} updateMe={updateMe} onClose={() => setSheet(null)} />}
-      {sheet === "profile" && <ProfileSheet db={db} setDb={setDb} data={data} cloud={cloud} onClose={() => setSheet(null)} onOpen={(id) => { setSheet(null); setOpenId(id); }} />}
+      {sheet === "profile" && <ProfileSheet db={db} setDb={setDb} data={data} cloud={cloud} loggedIn={loggedIn} onLogIn={logIn} onLogOut={logOut} onClose={() => setSheet(null)} onOpen={(id) => { setSheet(null); setOpenId(id); }} />}
     </>
   );
 }
 
 
-/** Reel-style vertical snap feed. Real Instagram embeds (no fake video);
- *  only the reel in view (and its neighbours) load their iframe.
- *  Hover reveals summary + tags; click opens the recipe. */
+/** Reel-style vertical snap feed. The reel in view mounts its Instagram
+ *  embed with autoplay requested (allow="autoplay"); Instagram may still
+ *  require a tap inside the embed — then the play overlay is the honest
+ *  fallback, never a fake video. Neighbours stay unmounted. */
 function WatchFeed({ groups, pantry, onOpen, onClearFilters }: {
   groups: Recipe[][]; pantry: Set<string>; onOpen: (id: number) => void; onClearFilters: () => void;
 }) {
   const items = groups.map((g) => g[0]);
   const [active, setActive] = useState(0);
   const [revealed, setRevealed] = useState<number | null>(null);
+  const [playing, setPlaying] = useState<number | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const root = feedRef.current;
@@ -235,25 +312,29 @@ function WatchFeed({ groups, pantry, onOpen, onClearFilters }: {
     return <div className="empty-state"><BakingIcons variant="empty" /><p>Nothing to watch with those filters.</p><button className="btn" onClick={onClearFilters}>Clear all filters</button></div>;
   return (
     <section className="watch-wrap">
-      <p className="count">Watch · {items.length} reels · scroll, hover or tap for tags, tap again to open the recipe</p>
+      <p className="count">Watch · {items.length} reels · scroll to autoplay the reel in view, tap Tags for details</p>
       <div className="watch-feed" ref={feedRef}>
         {items.map((r, i) => {
           const miss = missingIngredients(r.ingredients, pantry);
-          const near = Math.abs(i - active) <= 1;
           return (
-            <article key={r.id} data-i={i} className={`reel${i === active ? " active" : ""}${revealed === r.id ? " revealed" : ""}`}
-              onClick={() => {
-                // Touch: first tap reveals summary/tags, second tap opens.
-                if (window.matchMedia("(hover: none)").matches && revealed !== r.id) { setRevealed(r.id); return; }
-                onOpen(r.id);
-              }} tabIndex={0} role="button" aria-label={`Open ${r.title}`} aria-expanded={revealed === r.id}
+            <article key={r.id} data-i={i} className={`reel${i === active ? " active" : ""}${revealed === r.id ? " revealed" : ""}${playing === r.id ? " playing" : ""}`}
+              tabIndex={0} aria-label={r.title}
               onKeyDown={(e) => { if (e.key === "Enter") onOpen(r.id); }}>
               <div className="reel-media">
-                {r.imageUrl
-                  ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={r.imageUrl} alt="" />
-                  : r.embedUrl && near
-                    ? <iframe src={r.embedUrl} title={r.title} loading="lazy" scrolling="no" tabIndex={-1} />
+                {r.embedUrl && i === active
+                  ? <iframe key={`play-${r.id}-${playing === r.id}`}
+                      src={`${r.embedUrl}${r.embedUrl.includes("?") ? "&" : "?"}autoplay=1`}
+                      title={r.title} loading="eager" scrolling="no"
+                      allow="autoplay; encrypted-media; picture-in-picture" allowFullScreen />
+                  : r.imageUrl
+                    ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={r.imageUrl} alt="" />
                     : <span className="media-initial">{r.title.charAt(0)}</span>}
+                {r.embedUrl && i === active && playing !== r.id && (
+                  <button type="button" className="reel-play" aria-label={`Play ${r.title}`}
+                    onClick={() => setPlaying(r.id)}>
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" /></svg>
+                    <span>Play reel</span>
+                  </button>)}
               </div>
               <div className="reel-shade" aria-hidden="true" />
               <div className="reel-info">
@@ -299,8 +380,15 @@ function avgRating(db: ProfileDB, id: number) {
 function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Profile; pantry: Set<string>; db: ProfileDB; onOpen: () => void }) {
   const r = group[0]; const miss = missingIngredients(r.ingredients, pantry);
   const rating = avgRating(db, r.id);
+  const [revealed, setRevealed] = useState(false);
   return (
-    <article className="card" onClick={onOpen} tabIndex={0} role="button" aria-label={r.title}
+    <article className={`card${revealed ? " revealed" : ""}`} tabIndex={0} role="button"
+      aria-label={r.title} aria-expanded={revealed}
+      onClick={() => {
+        // Touch: first tap reveals the hover preview, second tap opens.
+        if (window.matchMedia("(hover: none)").matches && !revealed) { setRevealed(true); return; }
+        onOpen();
+      }}
       onKeyDown={(e) => { if (e.key === "Enter") onOpen(); }}>
       <div className={`media${r.embedUrl || r.imageUrl ? "" : " noembed"}`}>
         {r.imageUrl
@@ -313,7 +401,14 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
         {me.done[r.id] && <span className="badge done-badge">✓ Done</span>}
         {me.favs.includes(r.id) && <span className="badge fav-badge" aria-label="Favorite"><HeartIcon filled /></span>}
         {r.imported && <span className="badge imported-badge">Imported</span>}
+        {r.imageUrl && r.sourceUrl && (
+          <span className="image-credit">Photo: {(() => { try { return new URL(r.sourceUrl).hostname.replace(/^www\./, ""); } catch { return r.creator; } })()}</span>)}
         <span className="media-fade" aria-hidden="true" />
+        <span className="card-hover-preview" aria-hidden="true">
+          <span className="card-hover-summary">{r.summary}</span>
+          <span className="card-hover-tags">{r.tags.slice(0, 5).map((t) => <span key={t}>{t}</span>)}</span>
+          <span className="card-hover-open">Open recipe</span>
+        </span>
       </div>
       <div className="body">
         <h3>{r.groupLabel && group.length > 1 ? r.groupLabel : r.title}</h3>
@@ -392,6 +487,20 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, onSwitch, 
             onClick={() => updateMe((p) => ({ ...p, favs: p.favs.includes(r.id) ? p.favs.filter((f) => f !== r.id) : [...p.favs, r.id] }))}>
             {me.favs.includes(r.id) ? <><HeartIcon filled /> Saved</> : <><HeartIcon /> Save</>}</button>
           <button className="icon-btn" onClick={() => window.print()}>Print</button>
+          <button className="icon-btn" onClick={() => downloadPdf(
+            r.title.toLowerCase().replace(/[^a-z0-9]+/g, "-"), r.title, [
+              { text: `${r.creator}${r.timeText ? ` · ${r.timeText}` : ""}${r.yieldText ? ` · ${r.yieldText}` : ""}`, size: 11, gap: 6 },
+              ...(r.summary ? [{ text: r.summary, gap: 8 }] : []),
+              { text: "Ingredients", size: 16, bold: true, gap: 4 },
+              ...detail.map((ing) => ({ text: `-  ${ing.amount ? `${metric ? toMetric(scaleAmount(ing.amount, scale)) : scaleAmount(ing.amount, scale)} ` : ""}${displayIngredient(ing.name).name}` })),
+              ...(miss.length ? [{ text: "Need to get", size: 16, bold: true, gap: 4 },
+                ...miss.map((m) => ({ text: `-  ${m}` }))] : []),
+              { text: "Method", size: 16, bold: true, gap: 4 },
+              ...r.method.map((stepText, i) => ({ text: `${i + 1}.  ${stepText}`, gap: 4 })),
+              ...(r.notes ? [{ text: "Notes", size: 16, bold: true, gap: 4 }, { text: r.notes }] : []),
+              { rule: true },
+              { text: `Baking Hub${r.sourceUrl ? ` · Source: ${r.sourceUrl}` : ""}`, size: 10 },
+            ])}>Download PDF</button>
           {r.sourceUrl && <a className="icon-btn link-btn" href={r.sourceUrl} target="_blank" rel="noreferrer">Original ↗</a>}
         </div>
       </div>
@@ -461,11 +570,12 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, onSwitch, 
               ? <><b>Need to get</b><span>{miss.join(", ")}</span>
                   <span className="grocery-actions no-print">
                     <button className="copy-btn" onClick={copyList}>{copied ? "✓ Copied" : "Copy grocery list"}</button>
-                    <button className="copy-btn" onClick={() => {
-                      const blob = new Blob([`${r.title} — grocery list\n` + miss.map((m) => `- ${m}`).join("\n")], { type: "text/plain" });
-                      const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
-                      a.download = "grocery-list.txt"; a.click(); URL.revokeObjectURL(a.href);
-                    }}>Download .txt</button>
+                    <button className="copy-btn" onClick={() => downloadPdf("grocery-list", `${r.title} — grocery list`, [
+                      { text: "Need to get", size: 15, bold: true, gap: 4 },
+                      ...miss.map((m) => ({ text: `-  ${m}` })),
+                      { rule: true },
+                      { text: `Source: ${r.creator}${r.sourceUrl ? ` · ${r.sourceUrl}` : ""}`, size: 10 },
+                    ])}>Download PDF</button>
                   </span></>
               : <b>✓ You have everything in your pantry</b>}
           </div>
@@ -539,11 +649,11 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, onSwitch, 
 function BakingMode({ recipe: r, onExit, initialStep = 0 }: { recipe: Recipe; onExit: () => void; initialStep?: number }) {
   const [step, setStep] = useState(Math.min(initialStep, Math.max(0, r.method.length - 1))); const wake = useRef<{ release: () => void } | null>(null);
   const [timers, setTimers] = useState<{ id: number; label: string; left: number }[]>([]);
-  const [autoRead, setAutoRead] = useState(false); const [rate, setRate] = useState(1);
+  const [autoRead, setAutoRead] = useState(false); const [rate, setRate] = useState(DEFAULT_RATE);
   useEffect(() => {
     (navigator as Navigator & { wakeLock?: { request: (t: string) => Promise<{ release: () => void }> } })
       .wakeLock?.request("screen").then((w) => { wake.current = w; }).catch(() => {});
-    return () => { wake.current?.release(); speechSynthesis?.cancel(); };
+    return () => { wake.current?.release(); stopSpeaking(); };
   }, []);
   useEffect(() => {
     if (!timers.some((t) => t.left > 0)) return;
@@ -557,7 +667,7 @@ function BakingMode({ recipe: r, onExit, initialStep = 0 }: { recipe: Recipe; on
     setTimers((ts) => [...ts, { id: Date.now() + Math.random(), label: label ?? `Step ${step + 1}`, left: mins * 60 }]);
   const speak = () => speakText(`Step ${step + 1}. ${r.method[step]}`, rate);
   const go = (n: number) => { setStep(n);
-    if (autoRead) speakText(`Step ${n + 1}. ${r.method[n]}`, rate); else speechSynthesis?.cancel(); };
+    if (autoRead) speakText(`Step ${n + 1}. ${r.method[n]}`, rate); else stopSpeaking(); };
   const minsInStep = [...r.method[step].matchAll(/(\d+)\s*(?:-|–|to)?\s*\d*\s*(minutes?|mins?|hours?|hrs?)\b/gi)]
     .map((m) => Math.min(180, parseInt(m[1]) * (/h/i.test(m[2]) ? 60 : 1))).filter((n) => n > 0);
   const timerMins = [...new Set(minsInStep)].slice(0, 3);
@@ -589,8 +699,9 @@ function BakingMode({ recipe: r, onExit, initialStep = 0 }: { recipe: Recipe; on
           onChange={(e) => { setAutoRead(e.target.checked); if (e.target.checked) speakText(`Step ${step + 1}. ${r.method[step]}`, rate); }} />
           Auto-read steps</label>
         <label className="speed">Speed <select value={rate} onChange={(e) => setRate(Number(e.target.value))} aria-label="Reading speed">
-          <option value={0.8}>0.8×</option><option value={1}>1×</option><option value={1.25}>1.25×</option><option value={1.5}>1.5×</option>
+          <option value={0.8}>0.8×</option><option value={0.95}>0.95× natural</option><option value={1.1}>1.1×</option><option value={1.25}>1.25×</option><option value={1.5}>1.5×</option>
         </select></label>
+        <VoicePicker />
         {step < r.method.length - 1
           ? <button className="btn btn-primary" onClick={() => go(step + 1)}>Done — next →</button>
           : <button className="btn btn-primary" onClick={onExit}>Finished</button>}
@@ -600,46 +711,59 @@ function BakingMode({ recipe: r, onExit, initialStep = 0 }: { recipe: Recipe; on
   );
 }
 
-/* ---------- read aloud (Web Speech API) ---------- */
-function speakText(text: string, rate: number, onEnd?: () => void) {
-  try {
-    speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text); u.rate = rate;
-    if (onEnd) u.onend = onEnd;
-    speechSynthesis.speak(u);
-  } catch { onEnd?.(); }
+/* ---------- read aloud: ranked natural voices + OpenAI TTS (app/voice.ts) ---------- */
+function VoicePicker() {
+  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [uri, setUri] = useState<string>("");
+  useEffect(() => { loadVoices().then((v) => {
+    setVoices(v.slice(0, 14));
+    setUri(savedVoiceURI() ?? v[0]?.voiceURI ?? "");
+  }); }, []);
+  if (!voices.length) return null;
+  return (
+    <span className="voice-picker">
+      <label className="speed">Voice
+        <select value={uri} aria-label="Reading voice" onChange={(e) => {
+          setUri(e.target.value); saveVoiceURI(e.target.value);
+          const v = voices.find((x) => x.voiceURI === e.target.value);
+          if (v) previewVoice(v);
+        }}>
+          {voices.map((v) => <option key={v.voiceURI} value={v.voiceURI}>{v.name} ({v.lang})</option>)}
+        </select></label>
+      <button type="button" className="btn" onClick={() => {
+        const v = voices.find((x) => x.voiceURI === uri); if (v) previewVoice(v);
+      }}>Preview voice</button>
+    </span>);
 }
 function ListenButton({ recipe: r }: { recipe: Recipe }) {
   const [state, setState] = useState<"idle" | "playing" | "paused">("idle");
-  const [rate, setRate] = useState(1);
-  useEffect(() => () => { try { speechSynthesis.cancel(); } catch { /* noop */ } }, []);
+  const [rate, setRate] = useState(DEFAULT_RATE);
+  useEffect(() => () => stopSpeaking(), []);
   const play = () => {
     const parts = [r.title + ".", r.summary,
       "Ingredients. " + (r.ingredientsDetail?.length
         ? r.ingredientsDetail.map((i) => `${i.amount ?? ""} ${i.name}`).join(". ")
         : r.ingredients.join(". ")),
       ...r.method.map((s, i) => `Step ${i + 1}. ${s}`)];
-    try {
-      speechSynthesis.cancel();
-      parts.forEach((t, i) => {
-        const u = new SpeechSynthesisUtterance(t); u.rate = rate;
-        if (i === parts.length - 1) u.onend = () => setState("idle");
-        speechSynthesis.speak(u);
-      });
-      setState("playing");
-    } catch { setState("idle"); }
+    setState("playing");
+    const speakPart = (i: number) => {
+      if (i >= parts.length) { setState("idle"); return; }
+      speakText(parts[i], rate, () => speakPart(i + 1));
+    };
+    speakPart(0);
   };
   return (
     <span className="listen-bar">
       {state === "idle" && <button className="btn btn-listen" onClick={play}>Listen to recipe</button>}
-      {state === "playing" && <button className="btn btn-listen" onClick={() => { speechSynthesis.pause(); setState("paused"); }}>Pause</button>}
-      {state === "paused" && <button className="btn btn-listen" onClick={() => { speechSynthesis.resume(); setState("playing"); }}>Resume</button>}
-      {state !== "idle" && <button className="btn" onClick={() => { speechSynthesis.cancel(); setState("idle"); }}>Stop</button>}
+      {state === "playing" && <button className="btn btn-listen" onClick={() => { pauseSpeaking(); setState("paused"); }}>Pause</button>}
+      {state === "paused" && <button className="btn btn-listen" onClick={() => { resumeSpeaking(); setState("playing"); }}>Resume</button>}
+      {state !== "idle" && <button className="btn" onClick={() => { stopSpeaking(); setState("idle"); }}>Stop</button>}
       <label className="speed">Speed
         <select value={rate} onChange={(e) => setRate(Number(e.target.value))} aria-label="Reading speed">
-          <option value={0.8}>0.8×</option><option value={1}>1×</option>
-          <option value={1.25}>1.25×</option><option value={1.5}>1.5×</option>
+          <option value={0.8}>0.8×</option><option value={0.95}>0.95× natural</option>
+          <option value={1.1}>1.1×</option><option value={1.25}>1.25×</option><option value={1.5}>1.5×</option>
         </select></label>
+      <VoicePicker />
     </span>
   );
 }
@@ -732,7 +856,7 @@ function Assistant({ recipe: r, step, go, setTimerMins }: {
         <button type="button" className="btn btn-mic" onClick={mic} aria-label="Ask by voice">Voice</button>
         <input value={input} onChange={(e) => setInput(e.target.value)}
           placeholder="Ask about this recipe…" aria-label="Ask about this recipe" />
-        <button className="btn btn-primary" type="submit" disabled={busy}>{busy ? "…" : "Ask"}</button>
+        <button className="btn btn-primary" type="submit" disabled={busy} aria-label={busy ? "Thinking" : "Ask"}>{busy ? <BakingTraceInline label="Thinking" /> : "Ask"}</button>
       </form>
     </section>
   );
@@ -818,7 +942,7 @@ function ImportPanel({ me, updateMe, onSaved }: {
       <div className="import-row">
         <input type="url" value={url} onChange={(e) => setUrl(e.target.value)}
           placeholder="Paste a recipe / reel / Substack link…" aria-label="Recipe link" />
-        <button className="btn btn-primary" onClick={fromUrl} disabled={busy || !url.trim()}>{busy ? "Fetching…" : "Import from link"}</button>
+        <button className="btn btn-primary" onClick={fromUrl} disabled={busy || !url.trim()}>{busy ? <><BakingTraceInline label="Fetching recipe" /> Fetching</> : "Import from link"}</button>
       </div>
       <textarea value={paste} onChange={(e) => setPaste(e.target.value)} rows={6}
         placeholder={"…or paste the caption / recipe text here.\nTip: lines under “Ingredients” and “Instructions” parse best."}
@@ -847,7 +971,7 @@ function ImportPanel({ me, updateMe, onSaved }: {
         <button className="btn" onClick={() => setDraft({ title: "", creator: "Imported by " + me.name, summary: "",
           ingredients: "", method: "", imageUrl: null, sourceUrl: null, timeText: null, yieldText: null })}>Write one manually</button>
       </div>
-      {status && <p className="import-status" role="status">{status}</p>}
+      {status && <p className="import-status" role="status">{busy && <BakingTraceInline label={status} />}{status}</p>}
       {draft && (
         <div className="import-draft">
           <h3>Preview — edit anything</h3>
@@ -897,8 +1021,10 @@ function PantrySheet({ data, me, updateMe, onClose }: { data: BoardData; me: Pro
   );
 }
 
-function ProfileSheet({ db, setDb, data, cloud, onClose, onOpen }: {
-  db: ProfileDB; setDb: (db: ProfileDB) => void; data: BoardData; cloud: boolean; onClose: () => void; onOpen: (id: number) => void;
+function ProfileSheet({ db, setDb, data, cloud, loggedIn, onLogIn, onLogOut, onClose, onOpen }: {
+  db: ProfileDB; setDb: (db: ProfileDB) => void; data: BoardData; cloud: boolean;
+  loggedIn: boolean; onLogIn: (id: string) => void; onLogOut: () => void;
+  onClose: () => void; onOpen: (id: number) => void;
 }) {
   const [name, setName] = useState("");
   const me = db.profiles.find((p) => p.id === db.activeId) ?? db.profiles[0];
@@ -907,44 +1033,240 @@ function ProfileSheet({ db, setDb, data, cloud, onClose, onOpen }: {
     const p: Profile = { id: `p${Date.now()}`, name: name.trim(), emoji: "",
       pantry: [], favs: [], done: {}, ratings: {}, photos: {} };
     setDb({ activeId: p.id, profiles: [...db.profiles, p] }); setName("");
+    onLogIn(p.id);
   };
+  const doneCount = Object.keys(me.done).length;
+  const photoCount = Object.values(me.photos).flat().length;
+  const rated = Object.values(me.ratings).filter((r) => r.stars > 0);
+  const avgRating = rated.length ? (rated.reduce((a, r) => a + r.stars, 0) / rated.length).toFixed(1) : "—";
+  const bakes = Object.entries(me.done)
+    .map(([id, date]) => ({ date, recipe: data.recipes.find((x) => x.id === Number(id)) }))
+    .filter((b) => b.recipe)
+    .sort((a, b) => b.date.localeCompare(a.date));
+  const stats: [string | number, string][] = [
+    [doneCount, doneCount === 1 ? "recipe done" : "recipes done"],
+    [me.favs.length, "favorites"],
+    [avgRating, rated.length ? `avg. rating · ${rated.length} rated` : "avg. rating"],
+    [photoCount, "bake photos"],
+    [me.pantry.length, "pantry items"],
+  ];
   return (
-    <Backdrop onClose={onClose}><div className="sheet">
-      <button className="btn" onClick={onClose}>← Back</button>
-      <h2>Bakers</h2>
-      <p style={{ fontSize: ".92rem", opacity: .8 }}>{cloud ? "Synced to Neon — pantry, done, ratings, reviews and photos are shared across devices. Named profiles, no password yet." : "Profiles are device-local until Neon is connected — no password, not shared across phones yet."}</p>
-      <div className="variant-row">{db.profiles.map((p) => (
-        <button key={p.id} className={p.id === me.id ? "on" : ""} onClick={() => setDb({ ...db, activeId: p.id })}>
-          <span className="monogram">{p.name.charAt(0)}</span> {p.name} · {Object.keys(p.done).length} done</button>))}</div>
-      <form onSubmit={(e) => { e.preventDefault(); add(); }} style={{ display: "flex", gap: 8 }}>
-        <input type="text" value={name} onChange={(e) => setName(e.target.value)} placeholder="New baker name…"
-          style={{ flex: 1, borderRadius: 999, border: "1px solid var(--line,#e8d9c4)", padding: "10px 16px" }} />
-        <button className="btn btn-primary" type="submit">Add baker</button>
-      </form>
-      <div className="profile-grid">
-        <div className="stat"><b>{Object.keys(me.done).length}</b>recipes done</div>
-        <div className="stat"><b>{me.favs.length}</b>favorites</div>
-        <div className="stat"><b>{Object.keys(me.ratings).length}</b>rated</div>
-        <div className="stat"><b>{Object.values(me.photos).flat().length}</b>bake photos</div>
-        <div className="stat"><b>{me.pantry.length}</b>pantry items</div>
+    <Backdrop onClose={onClose}><div className="sheet account-sheet">
+      <div className="account-top">
+        <button className="btn" onClick={onClose}>← Back</button>
+        <span className="account-top-actions">
+          <span className="account-sync">{cloud ? "Synced to Neon" : "On this device"}</span>
+          {loggedIn && <button className="btn" onClick={onLogOut}>Log out</button>}
+        </span>
       </div>
-      <details className="local-note settings-note">
-        <summary><b>Settings / setup</b></summary>
-        <p style={{ margin: "8px 0" }}>One <b>OpenAI API key</b> unlocks full AI: recipe Q&amp;A + substitutions, voice walkthrough, nicer read-aloud, reel transcription, and photo import. Add it in <b>Vercel → your project → Settings → Environment Variables</b> as <code>OPENAI_API_KEY</code> (server-only), then redeploy. Never paste the key in chat or in this page. Without it, everything still works in local recipe mode.</p>
-        <p style={{ margin: "8px 0" }}>Neon database: {cloud ? "connected ✓" : "not connected yet — profiles are device-local until DATABASE_URL is set in Vercel."}</p>
-        <p style={{ margin: "8px 0 0" }}>Roadmap (not built yet): meal planning / calendar, cook-together sharing, grocery delivery handoff.</p>
+
+      <header className="account-header">
+        <span className="account-avatar" aria-hidden="true">{me.name.trim().charAt(0).toUpperCase() || "B"}</span>
+        <div className="account-id">
+          <p className="eyebrow">{loggedIn ? "Baking Hub account" : "Log in to Baking Hub"}</p>
+          <h2>{loggedIn ? me.name : "Who is baking?"}</h2>
+          <p className="account-sub">
+            {!loggedIn
+              ? "Pick your baker profile to log in. Named profiles only — no password, so anyone with this link can switch. Your pantry, favorites, ratings and extractor queue are saved per baker."
+              : doneCount === 0
+              ? "No bakes checked off yet — your first one starts the streak."
+              : `${doneCount} ${doneCount === 1 ? "bake" : "bakes"} done · ${me.favs.length} favorites saved`}
+            {" · "}{cloud
+              ? "Pantry, ratings and photos sync across devices. Named profile, no password yet."
+              : "Saved on this device only, no password yet."}
+          </p>
+        </div>
+      </header>
+
+      <dl className="account-stats" aria-label={`${me.name}'s baking stats`}>
+        {stats.map(([value, label]) => (
+          <div className="account-stat" key={label}><dt>{label}</dt><dd>{value}</dd></div>
+        ))}
+      </dl>
+
+      <section className="account-section" aria-labelledby="account-bakers">
+        <div className="account-section-head">
+          <h3 id="account-bakers">Bakers</h3>
+          <span>{loggedIn ? "Switch account" : "Tap a baker to log in"}</span>
+        </div>
+        <div className="account-bakers">
+          {db.profiles.map((p) => (
+            <button key={p.id} type="button" aria-pressed={p.id === me.id}
+              className={`account-baker${p.id === me.id ? " on" : ""}`}
+              onClick={() => onLogIn(p.id)}>
+              <span className="monogram" aria-hidden="true">{p.name.trim().charAt(0).toUpperCase()}</span>
+              <span className="account-baker-name">{p.name}</span>
+              <span className="account-baker-meta">{Object.keys(p.done).length} done{loggedIn && p.id === me.id ? " · logged in" : " · log in"}</span>
+            </button>
+          ))}
+        </div>
+        <form className="account-add" onSubmit={(e) => { e.preventDefault(); add(); }}>
+          <label className="sr-only" htmlFor="new-baker-name">New baker name</label>
+          <input id="new-baker-name" type="text" value={name} onChange={(e) => setName(e.target.value)}
+            placeholder="New baker name" autoComplete="off" />
+          <button className="btn btn-primary" type="submit" disabled={!name.trim()}>Add baker</button>
+        </form>
+      </section>
+
+      <section className="account-section" aria-labelledby="account-bakes">
+        <div className="account-section-head">
+          <h3 id="account-bakes">{me.name}&apos;s bakes</h3>
+          <span>{bakes.length ? "Most recent first" : "Nothing here yet"}</span>
+        </div>
+        {bakes.length ? (
+          <ul className="account-bakes">
+            {bakes.map(({ date, recipe }) => (
+              <li key={recipe!.id}>
+                <button type="button" onClick={() => onOpen(recipe!.id)}>
+                  <span className="account-bake-title">{recipe!.title}</span>
+                  <span className="account-bake-meta">
+                    {me.ratings[recipe!.id]?.stars ? `${me.ratings[recipe!.id].stars} / 5 · ` : ""}{date}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="account-empty">Nothing checked off yet. Open a recipe, bake it, and tap
+            “I&apos;ve made this” — it will show up here with the date.</p>
+        )}
+      </section>
+
+      <details className="account-settings settings-note">
+        <summary>Settings / setup</summary>
+        <p>One <b>OpenAI API key</b> unlocks full AI: recipe Q&amp;A and substitutions, voice
+          walkthrough, nicer read-aloud, reel transcription, and photo import. Add it in
+          <b> Vercel → your project → Settings → Environment Variables</b> as
+          <code> OPENAI_API_KEY</code> (server-only), then redeploy. Never paste the key in chat
+          or in this page. Without it, everything still works in local recipe mode.</p>
+        <p>Neon database: {cloud ? "connected." : "not connected yet — profiles are device-local until DATABASE_URL is set in Vercel."}</p>
+        <p>Roadmap (not built yet): meal planning / calendar, cook-together sharing, grocery delivery handoff.</p>
       </details>
-      <h3 style={{ fontFamily: "Fraunces,serif" }}>✓ {me.name}&apos;s bakes</h3>
-      {Object.entries(me.done).map(([id, date]) => {
-        const r = data.recipes.find((x) => x.id === Number(id)); if (!r) return null;
-        return <p key={id}><button className="btn" onClick={() => onOpen(r.id)}>{r.title}</button> <span style={{ opacity: .7 }}>{date}</span></p>;
-      })}
-      {!Object.keys(me.done).length && <p>Nothing checked off yet — bake something!</p>}
+
       {db.profiles.length > 1 && (
-        <button className="btn" style={{ marginTop: 16 }} onClick={() => {
-          const profiles = db.profiles.filter((p) => p.id !== me.id);
-          setDb({ profiles, activeId: profiles[0].id });
-        }}>Delete {me.name}&apos;s profile</button>)}
+        <div className="account-danger">
+          <div>
+            <h3>Delete this profile</h3>
+            <p>Removes {me.name}&apos;s pantry, favorites, ratings and photos. This cannot be undone.</p>
+          </div>
+          <button className="btn account-delete" type="button" onClick={() => {
+            if (!window.confirm(`Delete ${me.name}'s profile? This cannot be undone.`)) return;
+            const profiles = db.profiles.filter((p) => p.id !== me.id);
+            setDb({ profiles, activeId: profiles[0].id });
+          }}>Delete profile</button>
+        </div>
+      )}
     </div></Backdrop>
+  );
+}
+
+/* ---------- extractor queue (Crystal processes every 3 hours) ---------- */
+type QueueItem = {
+  id: string; url: string | null; text: string | null; photoUrl: string | null;
+  notes: string; submittedByName: string;
+  status: "pending" | "processing" | "done" | "failed";
+  resultRecipe: Recipe | null; error: string | null; createdAt: string;
+};
+
+function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted }: {
+  me: Profile; loggedIn: boolean; onRequireLogin: () => void;
+  onOpen: (id: number) => void; onExtracted: (recipes: Recipe[]) => void;
+}) {
+  const [url, setUrl] = useState(""); const [text, setText] = useState("");
+  const [photoUrl, setPhotoUrl] = useState(""); const [notes, setNotes] = useState("");
+  const [items, setItems] = useState<QueueItem[]>([]);
+  const [configured, setConfigured] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false); const [status, setStatus] = useState("");
+
+  const refresh = async () => {
+    try {
+      const d = await (await fetch("/api/extractor")).json();
+      setConfigured(Boolean(d.configured));
+      setItems(d.items ?? []);
+      if (d.configured) onExtracted(d.recipes ?? []);
+    } catch { setConfigured(false); }
+  };
+  useEffect(() => { refresh(); }, []); // eslint-disable-line
+
+  const submit = async () => {
+    setBusy(true); setStatus("");
+    try {
+      const res = await fetch("/api/extractor", { method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: url.trim() || undefined, text: text.trim() || undefined,
+          photoUrl: photoUrl.trim() || undefined, notes: notes.trim() || undefined,
+          profileId: me.id, profileName: me.name }) });
+      const d = await res.json();
+      if (!res.ok) { setStatus(d.error ?? "Could not queue that — check the link and try again."); }
+      else {
+        setStatus(d.message ?? "Queued. Crystal checks the extractor queue every 3 hours; the recipe will appear in Recipes when it is done.");
+        setUrl(""); setText(""); setPhotoUrl(""); setNotes("");
+        await refresh();
+      }
+    } catch { setStatus("Could not reach the queue — try again in a moment."); }
+    setBusy(false);
+  };
+
+  return (
+    <section className="extractor-panel">
+      <div className="section-head techniques-head">
+        <h2>Extractor</h2>
+        <p>Paste a reel, recipe link, caption text, or photo link. It goes into
+          {` ${me.name}'s`} queue and Crystal extracts it into a full Baking Hub
+          recipe — checked every 3 hours, then it appears in Recipes.</p>
+      </div>
+
+      <div className="extractor-form">
+        <label>Reel or recipe link
+          <input type="url" value={url} onChange={(e) => setUrl(e.target.value)}
+            placeholder="https://www.instagram.com/reel/…" autoComplete="off" /></label>
+        <label>Or paste the caption / recipe text
+          <textarea rows={5} value={text} onChange={(e) => setText(e.target.value)}
+            placeholder="Paste the full caption here if the link is private or blocked" /></label>
+        <label>Photo link (optional)
+          <input type="url" value={photoUrl} onChange={(e) => setPhotoUrl(e.target.value)}
+            placeholder="https://… link to a photo of the recipe" autoComplete="off" /></label>
+        <label>Notes for Crystal (optional)
+          <input type="text" value={notes} onChange={(e) => setNotes(e.target.value)}
+            placeholder="e.g. make it eggless, this is a technique not a recipe" /></label>
+        <div className="import-row">
+          <button className="btn btn-primary" onClick={() => loggedIn ? submit() : onRequireLogin()}
+            disabled={busy || configured === false || (loggedIn && !url.trim() && !text.trim() && !photoUrl.trim())}>
+            {busy ? <><BakingTraceInline label="Queueing" /> Queueing</> : loggedIn ? "Add to extractor queue" : "Log in to use the extractor"}</button>
+          <button className="btn" onClick={refresh} disabled={busy}>Refresh queue</button>
+        </div>
+        {configured === false && <p className="import-status" role="status">
+          The queue needs Neon connected (DATABASE_URL in Vercel) before it can save submissions.</p>}
+        {status && <p className="import-status" role="status">{busy && <BakingTraceInline label={status} />}{status}</p>}
+      </div>
+
+      <div className="account-section-head extractor-queue-head">
+        <h3>Queue</h3><span>{items.length ? `${items.length} submitted` : "Nothing queued yet"}</span>
+      </div>
+      {items.length ? (
+        <ul className="extractor-queue">
+          {items.map((item) => (
+            <li key={item.id} className="extractor-item">
+              <span className={`queue-status queue-${item.status}`}>{item.status}</span>
+              <span className="extractor-item-main">
+                {item.status === "done" && item.resultRecipe
+                  ? <button type="button" className="extractor-done-link"
+                      onClick={() => onOpen(item.resultRecipe!.id)}>{item.resultRecipe.title}</button>
+                  : <span className="extractor-item-title">
+                      {item.url ?? item.photoUrl ?? (item.text ? item.text.slice(0, 90) : "Untitled submission")}</span>}
+                <span className="extractor-item-meta">
+                  {item.submittedByName} · {new Date(item.createdAt).toLocaleDateString()}
+                  {item.notes ? ` · ${item.notes}` : ""}
+                  {item.status === "failed" && item.error ? ` · ${item.error}` : ""}
+                </span>
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="account-empty">Nothing in the queue. Paste a reel above and it will
+          show here as pending until Crystal extracts it.</p>
+      )}
+    </section>
   );
 }

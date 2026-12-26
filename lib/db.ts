@@ -41,7 +41,17 @@ CREATE TABLE IF NOT EXISTS imported_recipes (
   recipe JSONB NOT NULL, PRIMARY KEY (baker_id, recipe_id));
 CREATE TABLE IF NOT EXISTS bake_photos (
   id SERIAL PRIMARY KEY, baker_id TEXT REFERENCES bakers(id) ON DELETE CASCADE,
-  recipe_id INT, url TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT now());`;
+  recipe_id INT, url TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS extractor_queue (
+  id TEXT PRIMARY KEY,
+  url TEXT, source_text TEXT, photo_url TEXT, notes TEXT DEFAULT '',
+  submitted_by_id TEXT NOT NULL, submitted_by_name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending','processing','done','failed')),
+  result_recipe JSONB, error TEXT,
+  created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS extractor_queue_status_created_idx
+  ON extractor_queue (status, created_at);`;
 
 let schemaReady: Promise<void> | null = null;
 export function ensureSchema() {

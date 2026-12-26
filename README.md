@@ -66,3 +66,44 @@ on push to main.
   first tap reveals summary/tags, second tap (or Open recipe) opens.
 - Active filter pills (search / type / tag / favorites / done), each
   removable, plus Clear all filters (also in empty states).
+
+## Extractor queue (Dec 26, 2026)
+Extractor tab: paste a reel/URL, caption text, and/or photo link + notes.
+Submissions land in Neon table `extractor_queue` (created by
+`ensureSchema()` in `lib/db.ts`):
+
+| column | meaning |
+|---|---|
+| `id` | `ex_...` text id |
+| `url`, `source_text`, `photo_url`, `notes` | submission payload (any of url/text/photo) |
+| `submitted_by_id`, `submitted_by_name` | baker profile (required) |
+| `status` | `pending` → `processing` → `done` / `failed` |
+| `result_recipe` | JSONB standardized Recipe (same shape as `lib/types.ts`) when done |
+| `error` | failure reason when failed |
+| `created_at`, `updated_at` | timestamps |
+
+API (`app/api/extractor/route.ts`):
+- `GET /api/extractor` → `{ configured, items, recipes }`; done
+  `result_recipe`s are merged into the Recipes grid by the client.
+- `POST /api/extractor` `{ url?, text?, photoUrl?, notes?, profileId,
+  profileName }` → enqueue (profile required, http(s) URLs validated,
+  10/hour/IP rate limit, pending duplicates deduped).
+- `PATCH /api/extractor` `{ id, status, resultRecipe?, error? }` with
+  header `x-extractor-token: $EXTRACTOR_ADMIN_TOKEN` (set in Vercel env;
+  without it PATCH returns 503 and the processor must update Neon
+  directly).
+
+Processing: Crystal cron `baking-hub-extractor-queue` runs every 3 hours —
+fetch pending items, extract a standardized recipe (caption/transcript via
+Instagram connector or browser, page scrape via `/api/import` logic incl.
+og:image), mark done with `result_recipe` (unique numeric `id`,
+`imported: true`, category `techniques` if it is a method not a recipe),
+or failed with a reason. Notify Sabrina in main chat only when items were
+processed.
+
+## Recipe images (Dec 26, 2026)
+Import/extractor scrape the actual recipe image: JSON-LD `image`, then
+`og:image` / `twitter:image`, then largest hero `<img>` (srcset-aware),
+absolutized; cards credit the source host. Existing recipes backfilled
+59/59 from source pages (`node scripts/backfill-images.mjs`, `--force` to
+refresh; Instagram CDN URLs are signed and can expire, rerun to refresh).
