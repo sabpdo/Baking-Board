@@ -253,6 +253,8 @@ export default function Home() {
       <main>
         {view === "today" ? (
           <BakeTodayPanel me={me} pantry={pantry} loggedIn={loggedIn}
+            interests={[...new Set(recipesOnly.filter((r) => me.favs.includes(r.id))
+              .flatMap((r) => [r.category, ...r.tags]))].slice(0, 10)}
             onOpen={setOpenId} addState={addState} onAdd={addToBook} />
         ) : view === "extractor" ? (
           <ExtractorPanel me={me} loggedIn={loggedIn} onRequireLogin={requireLogin} onOpen={setOpenId}
@@ -497,8 +499,8 @@ type BakeResult = {
   source: string; timeText: string | null; rating: number | null;
   ratingCount: number | null; recipeId?: number;
 };
-function BakeTodayPanel({ me, pantry, loggedIn, onOpen, addState, onAdd }: {
-  me: Profile; pantry: Set<string>; loggedIn: boolean;
+function BakeTodayPanel({ me, pantry, loggedIn, interests, onOpen, addState, onAdd }: {
+  me: Profile; pantry: Set<string>; loggedIn: boolean; interests: string[];
   onOpen: (id: number) => void;
   addState: (url: string | null | undefined) => AddState;
   onAdd: (url: string, title?: string) => void;
@@ -515,6 +517,7 @@ function BakeTodayPanel({ me, pantry, loggedIn, onOpen, addState, onAdd }: {
     // Interests from her book: favorite categories/tags + pantry staples.
     params.set("pantry", [...pantry].slice(0, 30).join(","));
     params.set("favs", me.favs.join(","));
+    if (interests.length) params.set("interests", interests.join(","));
     try {
       const d = await (await fetch(`/api/bake-today?${params}`)).json();
       setResults(d.results ?? []); setLinks(d.searchLinks ?? []); setSearched(query);
