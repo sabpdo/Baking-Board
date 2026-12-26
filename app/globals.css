@@ -452,3 +452,15 @@ h1,h2,h3,.stat b,.profile-row .pname,.pick-card h2{font-family:var(--font-serif)
 .import-img{width:100%;height:220px;object-fit:cover;border-radius:16px;margin-top:8px}
 .import-draft .btn-bake{justify-self:start;margin-top:18px}
 @media(max-width:640px){.import-panel{padding:24px 18px}.recipe-hero .hero-img{height:400px}}
+.step-list{list-style:none;counter-reset:step;margin:6px 0 26px;padding:0;display:grid;gap:6px}
+.step-list li{counter-increment:step;position:relative;padding:10px 14px 10px 48px;border-radius:14px;
+  color:#a07c58;line-height:1.5;cursor:pointer;transition:all .2s;font-size:.98rem}
+.step-list li::before{content:counter(step);position:absolute;left:12px;top:10px;width:26px;height:26px;
+  border-radius:50%;background:#4a3220;color:#c9a37e;font-weight:700;font-size:.85rem;
+  display:flex;align-items:center;justify-content:center}
+.step-list li.current{background:rgba(255,247,236,.1);color:#fff3e0;font-size:1.05rem}
+.step-list li.current::before{background:#e8a04c;color:#2e1c10}
+.step-list li.done{opacity:.55;text-decoration:line-through}
+.timer-clock{display:inline-flex;gap:8px;align-items:center;font-size:1.25rem}
+.timer-x{border:0;background:none;color:#c9a37e;font-size:1rem;cursor:pointer;padding:2px}
+.grocery-actions{display:flex;gap:8px;flex-wrap:wrap}

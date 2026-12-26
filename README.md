@@ -44,5 +44,26 @@ until Neon Auth is enabled in neon.ts (auth: true) + wired.
 - Reel snapshot photos in Muse blob storage (Instagram embeds instead).
 
 ## GitHub
-Repo: https://github.com/sabpdo/baking-inspiration-board — pushes to `main`
-auto-deploy via Vercel git integration (linked Dec 25, 2026, framework preset Next.js).
+Push blocked: Muse GitHub app can't create repos (403). Sabrina: create empty
+repo `baking-inspiration-board` at github.com/new, select it at
+https://github.com/apps/meta-muse-ai/installations/new — then code can be pushed
+and Vercel linked for auto-deploy.
+
+## AI assistant + import (Dec 25, 2026)
+- **One key: `OPENAI_API_KEY`** in Vercel env vars (server-only, never client,
+  never paste in chat). Covers text Q&A/substitutions/import cleanup (mini
+  models), voice walkthrough (Realtime mini), reel transcription, TTS
+  read-aloud, vision photo import. `ANTHROPIC_API_KEY` also accepted for text.
+  No key = local recipe mode (next/repeat/amounts/ingredients/timers from
+  recipe data) — clearly labeled in UI, never fake AI.
+- **Import tab:** URL (JSON-LD/OpenGraph via `/api/import`), paste caption/text,
+  photo scan (`/api/import-photo`, needs OpenAI key), manual entry. Preview +
+  edit, saved per-baker (`imported_recipes` JSONB in Neon when connected),
+  "Imported" badge, full baking mode/read-aloud/assistant support.
+- **Read-aloud focus:** Listen button on recipe (pause/resume/speed), baking
+  mode auto-read + speed, step list with current highlighted/others dimmed,
+  wake lock, multiple named auto-timers parsed from step text, grocery list
+  copy/download.
+- **Benchmarked vs ReciMe/Paprika/Crouton/Pestle/SideChef/Samsung Food/NYT.**
+  Roadmap (not built, not faked): meal planning/calendar, cook-together/share,
+  grocery delivery handoff, realtime voice (needs key + WebRTC wiring).

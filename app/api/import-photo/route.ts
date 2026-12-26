@@ -1,0 +1,29 @@
+import { NextResponse } from "next/server";
+export const dynamic = "force-dynamic";
+/** Photo-scan import (recipe card / cookbook page / screenshot) via OpenAI
+ * vision when OPENAI_API_KEY is set in Vercel env. No key -> configured:false,
+ * client tells Sabrina to paste text or add the key. Never hardcode keys. */
+export async function POST(req: Request) {
+  const { imageDataUrl } = await req.json().catch(() => ({}));
+  if (!imageDataUrl || !String(imageDataUrl).startsWith("data:image/"))
+    return NextResponse.json({ error: "image required" }, { status: 400 });
+  if (!process.env.OPENAI_API_KEY)
+    return NextResponse.json({ configured: false,
+      hint: "Photo import needs OPENAI_API_KEY in Vercel env vars. Paste the recipe text instead for now." });
+  try {
+    const r = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+      body: JSON.stringify({ model: process.env.OPENAI_MODEL || "gpt-4o-mini", max_tokens: 1500,
+        response_format: { type: "json_object" },
+        messages: [{ role: "user", content: [
+          { type: "text", text: 'Extract this recipe as JSON: {"title":string,"summary":string,"ingredients":string[],"method":string[],"timeText":string|null,"yieldText":string|null}. Only what is visible; do not invent amounts.' },
+          { type: "image_url", image_url: { url: imageDataUrl } },
+        ] }] }),
+    });
+    const d = await r.json();
+    const recipe = JSON.parse(d.choices?.[0]?.message?.content ?? "{}");
+    if (!recipe.title) return NextResponse.json({ configured: true, error: "Couldn't read a recipe in that photo." }, { status: 502 });
+    return NextResponse.json({ configured: true, recipe });
+  } catch (e) { return NextResponse.json({ configured: true, error: String(e) }, { status: 502 }); }
+}

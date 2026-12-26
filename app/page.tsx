@@ -310,7 +310,14 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, onSwitch, 
           <div className={`need-box${miss.length ? "" : " ok"}`}>
             {miss.length
               ? <><b>🧺 Need to get</b><span>{miss.join(", ")}</span>
-                  <button className="copy-btn no-print" onClick={copyList}>{copied ? "✓ Copied" : "Copy list"}</button></>
+                  <span className="grocery-actions no-print">
+                    <button className="copy-btn" onClick={copyList}>{copied ? "✓ Copied" : "Copy grocery list"}</button>
+                    <button className="copy-btn" onClick={() => {
+                      const blob = new Blob([`${r.title} — grocery list\n` + miss.map((m) => `- ${m}`).join("\n")], { type: "text/plain" });
+                      const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
+                      a.download = "grocery-list.txt"; a.click(); URL.revokeObjectURL(a.href);
+                    }}>Download .txt</button>
+                  </span></>
               : <b>✓ You have everything in your pantry</b>}
           </div>
         </aside>
@@ -363,7 +370,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, onSwitch, 
 
 function BakingMode({ recipe: r, onExit }: { recipe: Recipe; onExit: () => void }) {
   const [step, setStep] = useState(0); const wake = useRef<{ release: () => void } | null>(null);
-  const [secsLeft, setSecsLeft] = useState<number | null>(null);
+  const [timers, setTimers] = useState<{ id: number; label: string; left: number }[]>([]);
   const [autoRead, setAutoRead] = useState(false); const [rate, setRate] = useState(1);
   useEffect(() => {
     (navigator as Navigator & { wakeLock?: { request: (t: string) => Promise<{ release: () => void }> } })
@@ -371,18 +378,21 @@ function BakingMode({ recipe: r, onExit }: { recipe: Recipe; onExit: () => void 
     return () => { wake.current?.release(); speechSynthesis?.cancel(); };
   }, []);
   useEffect(() => {
-    if (secsLeft === null) return;
-    if (secsLeft <= 0) { try { speechSynthesis.speak(new SpeechSynthesisUtterance("Timer done!")); } catch { /* no TTS */ } return; }
-    const t = setTimeout(() => setSecsLeft(secsLeft - 1), 1000);
-    return () => clearTimeout(t);
-  }, [secsLeft]);
+    if (!timers.some((t) => t.left > 0)) return;
+    const iv = setInterval(() => setTimers((ts) => ts.map((t) => {
+      if (t.left === 1) speakText(`${t.label} timer done!`, 1);
+      return { ...t, left: Math.max(0, t.left - 1) };
+    })), 1000);
+    return () => clearInterval(iv);
+  }, [timers.length]); // eslint-disable-line
+  const addTimer = (mins: number, label?: string) =>
+    setTimers((ts) => [...ts, { id: Date.now() + Math.random(), label: label ?? `Step ${step + 1}`, left: mins * 60 }]);
   const speak = () => speakText(`Step ${step + 1}. ${r.method[step]}`, rate);
-  const go = (n: number) => { setStep(n); setSecsLeft(null);
+  const go = (n: number) => { setStep(n);
     if (autoRead) speakText(`Step ${n + 1}. ${r.method[n]}`, rate); else speechSynthesis?.cancel(); };
   const minsInStep = [...r.method[step].matchAll(/(\d+)\s*(?:-|–|to)?\s*\d*\s*(minutes?|mins?|hours?|hrs?)\b/gi)]
     .map((m) => Math.min(180, parseInt(m[1]) * (/h/i.test(m[2]) ? 60 : 1))).filter((n) => n > 0);
   const timerMins = [...new Set(minsInStep)].slice(0, 3);
-  const mmss = secsLeft !== null ? `${Math.floor(secsLeft / 60)}:${String(secsLeft % 60).padStart(2, "0")}` : null;
   return (
     <div className="bake-mode">
       <button className="btn bake-exit" onClick={onExit}>← Exit baking mode</button>
@@ -390,13 +400,20 @@ function BakingMode({ recipe: r, onExit }: { recipe: Recipe; onExit: () => void 
       <p className="step-count">Step {step + 1} of {r.method.length}</p>
       <div className="progress"><i style={{ width: `${((step + 1) / r.method.length) * 100}%` }} /></div>
       <p className="step">{r.method[step]}</p>
-      {(timerMins.length > 0 || secsLeft !== null) && (
-        <div className="timer-row">
-          {secsLeft === null
-            ? timerMins.map((m) => <button key={m} className="btn" onClick={() => setSecsLeft(m * 60)}>⏲ {m} min timer</button>)
-            : <><span className={`timer-clock${secsLeft === 0 ? " done" : ""}`}>{secsLeft === 0 ? "⏰ Done!" : `⏲ ${mmss}`}</span>
-                <button className="btn" onClick={() => setSecsLeft(null)}>Clear</button></>}
-        </div>)}
+      <div className="timer-row">
+        {timerMins.map((m) => <button key={m} className="btn" onClick={() => addTimer(m)}>⏲ Start {m} min timer</button>)}
+        {timers.map((t) => (
+          <span key={t.id} className={`timer-clock${t.left === 0 ? " done" : ""}`}>
+            {t.left === 0 ? `⏰ ${t.label} done!` : `⏲ ${t.label} ${Math.floor(t.left / 60)}:${String(t.left % 60).padStart(2, "0")}`}
+            <button className="timer-x" aria-label="Clear timer"
+              onClick={() => setTimers((ts) => ts.filter((x) => x.id !== t.id))}>✕</button>
+          </span>))}
+      </div>
+      <ol className="step-list" aria-label="All steps">
+        {r.method.map((st, i) => (
+          <li key={i} className={i === step ? "current" : i < step ? "done" : ""}
+            onClick={() => go(i)}>{st}</li>))}
+      </ol>
       <div className="bake-nav">
         <button className="btn" disabled={step === 0} onClick={() => go(step - 1)}>← Prev</button>
         <button className="btn btn-listen" onClick={speak}>🔊 Read this step</button>
@@ -410,7 +427,7 @@ function BakingMode({ recipe: r, onExit }: { recipe: Recipe; onExit: () => void 
           ? <button className="btn btn-primary" onClick={() => go(step + 1)}>Done — next →</button>
           : <button className="btn btn-primary" onClick={onExit}>🎉 Finished!</button>}
       </div>
-      <Assistant recipe={r} step={step} go={go} setTimerMins={(m) => setSecsLeft(m * 60)} />
+      <Assistant recipe={r} step={step} go={go} setTimerMins={(m) => addTimer(m, "Assistant")} />
     </div>
   );
 }
@@ -640,6 +657,25 @@ function ImportPanel({ me, updateMe, onSaved }: {
         aria-label="Paste recipe text" />
       <div className="import-row">
         <button className="btn" onClick={fromPaste} disabled={!paste.trim()}>Parse pasted text</button>
+        <label className="btn upload-label">📷 Import from photo
+          <input type="file" accept="image/*" hidden onChange={async (e) => {
+            const f = e.target.files?.[0]; if (!f) return;
+            setBusy(true); setStatus("Reading photo…");
+            const dataUrl = await new Promise<string>((res) => { const rd = new FileReader();
+              rd.onload = () => res(String(rd.result)); rd.readAsDataURL(f); });
+            try {
+              const res = await fetch("/api/import-photo", { method: "POST",
+                headers: { "content-type": "application/json" }, body: JSON.stringify({ imageDataUrl: dataUrl }) });
+              const d = await res.json();
+              if (d.configured && d.recipe) {
+                setDraft({ title: d.recipe.title ?? "", creator: "Photo import", summary: d.recipe.summary ?? "",
+                  ingredients: (d.recipe.ingredients ?? []).join("\n"), method: (d.recipe.method ?? []).join("\n"),
+                  imageUrl: null, sourceUrl: null, timeText: d.recipe.timeText ?? null, yieldText: d.recipe.yieldText ?? null });
+                setStatus("✓ Read from photo — check it over, then save.");
+              } else setStatus(d.hint ?? d.error ?? "Photo import unavailable — paste the text instead.");
+            } catch { setStatus("Photo import failed — paste the text instead."); }
+            setBusy(false);
+          }} /></label>
         <button className="btn" onClick={() => setDraft({ title: "", creator: "Imported by " + me.name, summary: "",
           ingredients: "", method: "", imageUrl: null, sourceUrl: null, timeText: null, yieldText: null })}>✏️ Write one manually</button>
       </div>
@@ -724,6 +760,12 @@ function ProfileSheet({ db, setDb, data, cloud, onClose, onOpen }: {
         <div className="stat"><b>{Object.keys(me.ratings).length}</b>rated</div>
         <div className="stat"><b>{Object.values(me.photos).flat().length}</b>bake photos</div>
         <div className="stat"><b>{me.pantry.length}</b>pantry items</div>
+      </div>
+      <div className="local-note">
+        <b>⚙️ Settings / setup</b>
+        <p style={{ margin: "8px 0" }}>One <b>OpenAI API key</b> unlocks full AI: recipe Q&amp;A + substitutions, voice walkthrough, nicer read-aloud, reel transcription, and photo import. Add it in <b>Vercel → your project → Settings → Environment Variables</b> as <code>OPENAI_API_KEY</code> (server-only), then redeploy. Never paste the key in chat or in this page. Without it, everything still works in local recipe mode.</p>
+        <p style={{ margin: "8px 0" }}>Neon database: {cloud ? "connected ✓" : "not connected yet — profiles are device-local until DATABASE_URL is set in Vercel."}</p>
+        <p style={{ margin: "8px 0 0" }}>Roadmap (not built yet): meal planning / calendar, cook-together sharing, grocery delivery handoff.</p>
       </div>
       <h3 style={{ fontFamily: "Fraunces,serif" }}>✓ {me.name}&apos;s bakes</h3>
       {Object.entries(me.done).map(([id, date]) => {
