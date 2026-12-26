@@ -29,6 +29,15 @@ CREATE TABLE IF NOT EXISTS ratings (
   baker_id TEXT REFERENCES bakers(id) ON DELETE CASCADE, recipe_id INT,
   stars INT CHECK (stars BETWEEN 1 AND 5), review TEXT DEFAULT '',
   PRIMARY KEY (baker_id, recipe_id));
+CREATE TABLE IF NOT EXISTS imported_recipes (
+  baker_id TEXT REFERENCES bakers(id) ON DELETE CASCADE, recipe_id BIGINT,
+  recipe JSONB NOT NULL, PRIMARY KEY (baker_id, recipe_id));
 CREATE TABLE IF NOT EXISTS bake_photos (
   id SERIAL PRIMARY KEY, baker_id TEXT REFERENCES bakers(id) ON DELETE CASCADE,
   recipe_id INT, url TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT now());`;
+
+let schemaReady: Promise<void> | null = null;
+export function ensureSchema() {
+  schemaReady ??= (async () => { const q = sql(); for (const stmt of SCHEMA_SQL.split(";").map(s => s.trim()).filter(Boolean)) await q.query(stmt); })();
+  return schemaReady;
+}

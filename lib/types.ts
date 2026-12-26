@@ -7,6 +7,7 @@ export interface Recipe {
   sourceUrl: string | null; embedUrl: string | null; featured: boolean;
   groupLabel: string | null; variantNote: string | null;
   extractionSource: string | null; sortOrder: number;
+  imageUrl?: string | null; imported?: boolean;
 }
 export interface Idea { id: number; title: string; creator: string; summary: string; tags: string[]; sourceUrl: string | null; embedUrl: string | null; whyFits: string }
 export interface BoardData { recipes: Recipe[]; ideas: Idea[]; pantry: string[]; exportedAt?: string }
@@ -15,6 +16,6 @@ export interface Profile {
   id: string; name: string; emoji: string;
   pantry: string[]; favs: number[];
   done: Record<number, string>; ratings: Record<number, Rating>;
-  photos: Record<number, string[]>;
+  photos: Record<number, string[]>; imported?: Recipe[];
 }
 export interface ProfileDB { activeId: string; profiles: Profile[] }

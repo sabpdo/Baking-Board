@@ -401,3 +401,54 @@ h1,h2,h3,.stat b,.profile-row .pname,.pick-card h2{font-family:var(--font-serif)
   .ingredients-col{position:static;box-shadow:none}
   .recipe-cols{grid-template-columns:1fr 1.4fr;gap:28px}
 }
+
+/* ===== simpler UI + read-aloud + assistant + import ===== */
+.hero-inner{padding:40px 24px 26px}
+.hero h1{font-size:clamp(2.2rem,5vw,3.4rem)}
+.toolbar-actions{border-top:1px dashed var(--line);margin-top:4px;padding-top:8px}
+.card .summary{-webkit-line-clamp:2}
+.card-img,.hero-img{width:100%;height:100%;object-fit:cover;display:block}
+.recipe-hero .hero-img{height:460px}
+.badge.imported-badge{left:12px;top:48px;background:var(--sage);color:#fff}
+.listen-bar{display:inline-flex;gap:8px;align-items:center;flex-wrap:wrap}
+.btn-listen{background:var(--berry);border-color:var(--berry);color:#fff;font-weight:700;
+  box-shadow:0 10px 22px -10px rgba(166,61,87,.7)}
+.btn-listen:hover{background:#8c3049}
+.speed{display:inline-flex;gap:6px;align-items:center;font-size:.88rem;font-weight:600;color:var(--cocoa)}
+.speed select{border:1.5px solid var(--line);border-radius:999px;padding:7px 10px;background:var(--paper);font:inherit}
+.bake-mode .speed{color:#f7e8d4}
+.bake-mode .speed select{background:#4a3220;color:#f7e8d4;border-color:#6b4a30}
+.auto-read{display:inline-flex;gap:8px;align-items:center;font-weight:600;color:#f7e8d4;cursor:pointer}
+.auto-read input{width:19px;height:19px;accent-color:#e8a04c}
+.assistant{margin-top:34px;background:rgba(255,247,236,.07);border:1px solid #6b4a30;
+  border-radius:22px;padding:22px 24px}
+.assistant h3{font-family:var(--font-serif),Fraunces,serif;color:#fff3e0;font-size:1.35rem;margin:0}
+.assistant-note{color:#c9a37e;font-size:.9rem;margin:6px 0 14px}
+.assistant-chips{display:flex;gap:8px;flex-wrap:wrap}
+.assistant-chips .btn,.assistant-form .btn{background:#4a3220;border-color:#6b4a30;color:#f7e8d4;box-shadow:none;padding:9px 16px}
+.assistant-form .btn-primary{background:var(--caramel);border-color:var(--caramel);color:#fff7ec}
+.assistant-log{margin:16px 0 4px;display:grid;gap:8px}
+.assistant-log p{margin:0;line-height:1.5}
+.assistant-log p.you{color:#f0b26b}
+.assistant-form{display:flex;gap:8px;margin-top:16px}
+.assistant-form input{flex:1;min-width:0;border:1.5px solid #6b4a30;border-radius:999px;
+  padding:12px 18px;background:#241408;color:#fff7ec;font:inherit}
+.assistant-form input::placeholder{color:#a07c58}
+.btn-mic{font-size:1.1rem}
+.import-panel{max-width:760px;margin:6px auto 30px;background:var(--paper);border:1px solid var(--line);
+  border-radius:26px;padding:30px 34px;box-shadow:var(--shadow)}
+.import-panel h2{font-size:2rem}
+.import-panel textarea,.import-draft textarea,.import-draft input{width:100%;border:1.5px solid var(--line);
+  border-radius:16px;padding:13px 16px;font:inherit;background:var(--cream);margin-top:12px;resize:vertical}
+.import-row{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}
+.import-row input[type=url]{flex:1;min-width:240px;border:1.5px solid var(--line);border-radius:999px;
+  padding:13px 18px;font:inherit;background:var(--cream)}
+.import-status{color:var(--cocoa);background:var(--butter-soft);border:1px dashed var(--caramel);
+  border-radius:14px;padding:12px 16px;margin-top:18px;font-size:.93rem;line-height:1.55}
+.import-draft{margin-top:24px;border-top:1px dashed var(--line);padding-top:20px;display:grid;gap:4px}
+.import-draft h3{font-size:1.4rem}
+.import-draft label{font-weight:700;font-size:.9rem;color:var(--cocoa);margin-top:10px}
+.import-draft label input,.import-draft label textarea{margin-top:6px;font-weight:400}
+.import-img{width:100%;height:220px;object-fit:cover;border-radius:16px;margin-top:8px}
+.import-draft .btn-bake{justify-self:start;margin-top:18px}
+@media(max-width:640px){.import-panel{padding:24px 18px}.recipe-hero .hero-img{height:400px}}
