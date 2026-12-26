@@ -7,10 +7,17 @@ import { neon } from "@neondatabase/serverless";
  * NOT secure auth). Auth plan: Neon Managed Better Auth (or Clerk) on top
  * of these tables — see README. Never fake security before that exists.
  */
-export const dbConfigured = () => Boolean(process.env.DATABASE_URL);
+const connectionString = () =>
+  process.env.DATABASE_URL ||
+  process.env.POSTGRES_URL ||
+  process.env.DATABASE_URL_UNPOOLED ||
+  process.env.POSTGRES_URL_NON_POOLING ||
+  process.env.POSTGRES_PRISMA_URL;
+export const dbConfigured = () => Boolean(connectionString());
 export function sql() {
-  if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL not set — Neon not connected yet");
-  return neon(process.env.DATABASE_URL);
+  const url = connectionString();
+  if (!url) throw new Error("DATABASE_URL not set — Neon not connected yet");
+  return neon(url);
 }
 export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS bakers (
