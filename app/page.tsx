@@ -45,8 +45,13 @@ export default function Home() {
     fetch("/api/state", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ profiles: db.profiles }) }).catch(() => {}), 800);
     return () => clearTimeout(t); }, [db, cloud]);
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { setOpenId(null); setSheet(null); } };
-    window.addEventListener("keydown", onKey); return () => window.removeEventListener("keydown", onKey);
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { setOpenId(null); setSheet(null); setCatOpen(false); } };
+    const onDown = (e: PointerEvent) => {
+      if (!(e.target as HTMLElement).closest(".cat-menu")) setCatOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("pointerdown", onDown);
+    return () => { window.removeEventListener("keydown", onKey); document.removeEventListener("pointerdown", onDown); };
   }, []);
 
   const me: Profile | undefined = db?.profiles.find((p) => p.id === db.activeId) ?? db?.profiles[0];
@@ -78,6 +83,14 @@ export default function Home() {
     })).sort((a, b) => b.s - a.s);
     setPick(scored[0].r); window.scrollTo({ top: 0, behavior: "smooth" });
   };
+  const clearFilters = () => { setQ(""); setCat("All"); setTag(""); setFavOnly(false); setDoneOnly(false); };
+  const activeFilters: { key: string; label: string; clear: () => void }[] = [
+    ...(q.trim() ? [{ key: "q", label: `Search: \u201c${q.trim()}\u201d`, clear: () => setQ("") }] : []),
+    ...(cat !== "All" ? [{ key: "cat", label: cat[0].toUpperCase() + cat.slice(1), clear: () => setCat("All") }] : []),
+    ...(tag ? [{ key: "tag", label: tag, clear: () => setTag("") }] : []),
+    ...(favOnly ? [{ key: "fav", label: "Favorites", clear: () => setFavOnly(false) }] : []),
+    ...(doneOnly ? [{ key: "done", label: "Done", clear: () => setDoneOnly(false) }] : []),
+  ];
 
   return (
     <>
@@ -100,7 +113,8 @@ export default function Home() {
       <div className="toolbar"><div className="toolbar-inner">
         <div className="toolbar-main">
           <div className={`cat-menu${catOpen ? " open" : ""}`}
-            onMouseEnter={() => setCatOpen(true)} onMouseLeave={() => setCatOpen(false)}>
+            onMouseEnter={() => { if (window.matchMedia("(hover: hover)").matches) setCatOpen(true); }}
+            onMouseLeave={() => { if (window.matchMedia("(hover: hover)").matches) setCatOpen(false); }}>
             <button className="cat-trigger" aria-haspopup="true" aria-expanded={catOpen}
               onClick={() => setCatOpen(!catOpen)}>
               {cat === "All" ? "All recipes" : cat[0].toUpperCase() + cat.slice(1)}
@@ -141,6 +155,14 @@ export default function Home() {
         </nav>
         {showTags && <nav aria-label="Tags">{tags.map((t) => (
           <button key={t} className={t === tag ? "on" : ""} onClick={() => setTag(tag === t ? "" : t)}>{t}</button>))}</nav>}
+        {activeFilters.length > 0 && (
+          <div className="active-filters" aria-label="Active filters">
+            <span className="active-filters-label">Filtered by</span>
+            {activeFilters.map((f) => (
+              <button key={f.key} className="filter-pill" onClick={f.clear}
+                aria-label={`Remove filter ${f.label}`}>{f.label}<span aria-hidden="true">×</span></button>))}
+            <button className="clear-filters" onClick={clearFilters}>Clear all filters</button>
+          </div>)}
       </div></div>
 
       <main>
@@ -148,7 +170,7 @@ export default function Home() {
           <ImportPanel me={me} updateMe={updateMe}
             onSaved={(id) => { setView("recipes"); setOpenId(id); }} />
         ) : view === "watch" ? (
-          <WatchFeed groups={groups} pantry={pantry} onOpen={setOpenId} />
+          <WatchFeed groups={groups} pantry={pantry} onOpen={setOpenId} onClearFilters={clearFilters} />
         ) : (<>
         {pick && (
           <section className="pick-card" onClick={() => setOpenId(pick.id)}>
@@ -162,7 +184,7 @@ export default function Home() {
           {groups.map((g) => <RecipeCard key={g[0].id} group={g} me={me} pantry={pantry} db={db}
             onOpen={() => setOpenId(g[0].id)} />)}
         </section>
-        {!groups.length && <div className="empty-state"><BakingIcons variant="empty" /><p>Nothing matches — clear a filter or two.</p></div>}
+        {!groups.length && <div className="empty-state"><BakingIcons variant="empty" /><p>Nothing matches those filters.</p><button className="btn" onClick={clearFilters}>Clear all filters</button></div>}
 
         <div className="section-head"><h2>Fresh ideas</h2><p>Seasonal picks matched to your taste — not from your saves.</p></div>
         <section className="grid">
@@ -191,11 +213,12 @@ export default function Home() {
 /** Reel-style vertical snap feed. Real Instagram embeds (no fake video);
  *  only the reel in view (and its neighbours) load their iframe.
  *  Hover reveals summary + tags; click opens the recipe. */
-function WatchFeed({ groups, pantry, onOpen }: {
-  groups: Recipe[][]; pantry: Set<string>; onOpen: (id: number) => void;
+function WatchFeed({ groups, pantry, onOpen, onClearFilters }: {
+  groups: Recipe[][]; pantry: Set<string>; onOpen: (id: number) => void; onClearFilters: () => void;
 }) {
   const items = groups.map((g) => g[0]);
   const [active, setActive] = useState(0);
+  const [revealed, setRevealed] = useState<number | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const root = feedRef.current;
@@ -209,17 +232,21 @@ function WatchFeed({ groups, pantry, onOpen }: {
     return () => io.disconnect();
   }, [items.length]);
   if (!items.length)
-    return <div className="empty-state"><BakingIcons variant="empty" /><p>Nothing to watch — clear a filter or two.</p></div>;
+    return <div className="empty-state"><BakingIcons variant="empty" /><p>Nothing to watch with those filters.</p><button className="btn" onClick={onClearFilters}>Clear all filters</button></div>;
   return (
     <section className="watch-wrap">
-      <p className="count">Watch · {items.length} reels · scroll, hover for tags, click to open the recipe</p>
+      <p className="count">Watch · {items.length} reels · scroll, hover or tap for tags, tap again to open the recipe</p>
       <div className="watch-feed" ref={feedRef}>
         {items.map((r, i) => {
           const miss = missingIngredients(r.ingredients, pantry);
           const near = Math.abs(i - active) <= 1;
           return (
-            <article key={r.id} data-i={i} className={`reel${i === active ? " active" : ""}`}
-              onClick={() => onOpen(r.id)} tabIndex={0} role="button" aria-label={`Open ${r.title}`}
+            <article key={r.id} data-i={i} className={`reel${i === active ? " active" : ""}${revealed === r.id ? " revealed" : ""}`}
+              onClick={() => {
+                // Touch: first tap reveals summary/tags, second tap opens.
+                if (window.matchMedia("(hover: none)").matches && revealed !== r.id) { setRevealed(r.id); return; }
+                onOpen(r.id);
+              }} tabIndex={0} role="button" aria-label={`Open ${r.title}`} aria-expanded={revealed === r.id}
               onKeyDown={(e) => { if (e.key === "Enter") onOpen(r.id); }}>
               <div className="reel-media">
                 {r.imageUrl
@@ -237,13 +264,17 @@ function WatchFeed({ groups, pantry, onOpen }: {
                   <p className="reel-summary">{r.summary}</p>
                   <div className="chips">{r.tags.slice(0, 5).map((t) => <span key={t} className="chip">{t}</span>)}</div>
                   <p className="reel-need">{miss.length ? `Need: ${miss.slice(0, 4).join(", ")}` : "Can make now"}</p>
-                  <span className="reel-open">Open recipe
+                  <span className="reel-open">
+                    <button className="reel-open-btn" onClick={(e) => { e.stopPropagation(); onOpen(r.id); }}>Open recipe</button>
                     {r.sourceUrl && (
                       <a href={r.sourceUrl} target="_blank" rel="noreferrer"
                         onClick={(e) => e.stopPropagation()}>Watch original ↗</a>)}
                   </span>
                 </div>
               </div>
+              <button className="reel-tags-btn" aria-expanded={revealed === r.id}
+                onClick={(e) => { e.stopPropagation(); setRevealed(revealed === r.id ? null : r.id); }}>
+                {revealed === r.id ? "Hide tags" : "Tags"}</button>
               <span className="reel-index">{i + 1} / {items.length}</span>
             </article>);
         })}
@@ -631,13 +662,13 @@ function localAnswer(qRaw: string, r: Recipe, step: number): { text: string; act
   if (hit && (howMuch || /much|amount/.test(q)))
     return { text: `${hit.name}: ${hit.amount ?? "amount not stated in the recipe"}.` };
   if (/substitut|instead of|replace|swap|no /.test(q))
-    return { text: "I can only answer from the recipe without full AI — common swaps: butter ↔ coconut oil, buttermilk = milk + 1 tbsp lemon juice, egg = 1 tbsp ground flax + 3 tbsp water. Add an AI key for smarter substitutions (see Import tab note)." };
+    return { text: "Common swaps: butter \u2194 coconut oil, buttermilk = milk + 1 tbsp lemon juice, egg = 1 tbsp ground flax + 3 tbsp water." };
   if (/how long|time|temperature|temp|degrees|oven/.test(q)) {
     const bits = r.method.filter((s) => /\d+\s*(°|degrees|minutes|mins|hours)/i.test(s));
     return { text: (r.timeText ? `Total time: ${r.timeText}. ` : "") + (bits.length ? bits.join(" ") : "No time/temperature stated in the steps.") };
   }
   if (/step|where am i|what now/.test(q)) return { text: `Step ${step + 1} of ${r.method.length}: ${r.method[step]}` };
-  return { text: `I'm in local mode (no AI key yet), so I answer from the recipe itself. Try: "next", "repeat", "how much flour?", "ingredients", or "timer 20 minutes". You're on step ${step + 1}: ${r.method[step]}` };
+  return { text: `Local recipe mode \u2014 I answer from the recipe itself. Try: "next", "repeat", "how much flour?", "ingredients", or "timer 20 minutes". You're on step ${step + 1}: ${r.method[step]}` };
 }
 
 function Assistant({ recipe: r, step, go, setTimerMins }: {
@@ -670,7 +701,7 @@ function Assistant({ recipe: r, step, go, setTimerMins }: {
         setAiMode(`Full AI (${d.provider})`);
         setMsgs((m) => [...m, { who: "ai", text: d.answer }]); speakText(d.answer, 1);
       } else {
-        setAiMode("Local recipe mode — add OPENAI_API_KEY or ANTHROPIC_API_KEY in Vercel for full AI");
+        setAiMode("Local recipe mode");
         setMsgs((m) => [...m, { who: "ai", text: local.text }]); speakText(local.text, 1);
       }
     } catch {
@@ -832,8 +863,7 @@ function ImportPanel({ me, updateMe, onSaved }: {
           <button className="btn btn-primary btn-bake" onClick={save} disabled={!draft.title.trim()}>Save to Baking Hub</button>
         </div>)}
       {(me.imported?.length ?? 0) > 0 && (
-        <p className="import-status">You have {me.imported!.length} imported recipe{me.imported!.length === 1 ? "" : "s"} — they show in the grid with an “Imported” badge, saved to your profile{""} (syncs via Neon once connected).</p>)}
-      <p className="import-status">Full AI assistant: add <code>OPENAI_API_KEY</code> or <code>ANTHROPIC_API_KEY</code> in Vercel → Settings → Environment Variables. Until then the assistant answers locally from each recipe (next / repeat / amounts / timers).</p>
+        <p className="import-status">You have {me.imported!.length} imported recipe{me.imported!.length === 1 ? "" : "s"} — they show in the grid with an “Imported” badge, saved to your profile.</p>)}
     </section>
   );
 }
@@ -898,12 +928,12 @@ function ProfileSheet({ db, setDb, data, cloud, onClose, onOpen }: {
         <div className="stat"><b>{Object.values(me.photos).flat().length}</b>bake photos</div>
         <div className="stat"><b>{me.pantry.length}</b>pantry items</div>
       </div>
-      <div className="local-note">
-        <b>Settings / setup</b>
+      <details className="local-note settings-note">
+        <summary><b>Settings / setup</b></summary>
         <p style={{ margin: "8px 0" }}>One <b>OpenAI API key</b> unlocks full AI: recipe Q&amp;A + substitutions, voice walkthrough, nicer read-aloud, reel transcription, and photo import. Add it in <b>Vercel → your project → Settings → Environment Variables</b> as <code>OPENAI_API_KEY</code> (server-only), then redeploy. Never paste the key in chat or in this page. Without it, everything still works in local recipe mode.</p>
         <p style={{ margin: "8px 0" }}>Neon database: {cloud ? "connected ✓" : "not connected yet — profiles are device-local until DATABASE_URL is set in Vercel."}</p>
         <p style={{ margin: "8px 0 0" }}>Roadmap (not built yet): meal planning / calendar, cook-together sharing, grocery delivery handoff.</p>
-      </div>
+      </details>
       <h3 style={{ fontFamily: "Fraunces,serif" }}>✓ {me.name}&apos;s bakes</h3>
       {Object.entries(me.done).map(([id, date]) => {
         const r = data.recipes.find((x) => x.id === Number(id)); if (!r) return null;

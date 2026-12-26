@@ -57,3 +57,12 @@ on push to main.
 - **Benchmarked vs ReciMe/Paprika/Crouton/Pestle/SideChef/Samsung Food/NYT.**
   Roadmap (not built, not faked): meal planning/calendar, cook-together/share,
   grocery delivery handoff, realtime voice (needs key + WebRTC wiring).
+
+## Quick wins (Dec 26, 2026)
+- AI-key/setup notes hidden from public UI: graceful "Local recipe mode"
+  label only; setup instructions live collapsed under Bakers → Settings / setup.
+- Mobile tap equivalents: recipe-types dropdown tap-to-open/close (hover
+  only on hover-capable devices, outside-tap/Escape closes); Watch reels
+  first tap reveals summary/tags, second tap (or Open recipe) opens.
+- Active filter pills (search / type / tag / favorites / done), each
+  removable, plus Clear all filters (also in empty states).

@@ -9,7 +9,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "image required" }, { status: 400 });
   if (!process.env.OPENAI_API_KEY)
     return NextResponse.json({ configured: false,
-      hint: "Photo import needs OPENAI_API_KEY in Vercel env vars. Paste the recipe text instead for now." });
+      hint: "Photo import isn't available right now \u2014 paste the recipe text instead." });
   try {
     const r = await fetch("https://api.openai.com/v1/chat/completions", {
       method: "POST",

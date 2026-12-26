@@ -36,5 +36,5 @@ export async function POST(req: Request) {
     }
   } catch (e) { return NextResponse.json({ configured: true, error: String(e) }, { status: 502 }); }
   return NextResponse.json({ configured: false,
-    hint: "Set OPENAI_API_KEY or ANTHROPIC_API_KEY in Vercel env to enable full AI. Local recipe answers work without it." });
+    hint: "Local recipe mode." });
 }
