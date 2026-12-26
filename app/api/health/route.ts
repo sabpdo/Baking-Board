@@ -1,10 +1,13 @@
 import { NextResponse } from "next/server";
-import { dbConfigured } from "@/lib/db";
+import { dbConfigured, sql } from "@/lib/db";
 export const dynamic = "force-dynamic";
-export function GET() {
-  return NextResponse.json({
-    ok: true, stack: "Next.js + TypeScript + React",
-    database: dbConfigured() ? "neon-connected" : "not-connected (local profiles)",
-    auth: dbConfigured() ? "ready to enable (Neon Better Auth / Clerk)" : "local profiles only — not secure auth",
-  });
+export async function GET() {
+  let database = "not-connected (local profiles)";
+  if (dbConfigured()) {
+    try { await sql()`SELECT 1`; database = "neon-connected"; }
+    catch { database = "neon-configured-but-unreachable"; }
+  }
+  return NextResponse.json({ ok: true, stack: "Next.js + TypeScript + React", database,
+    auth: "baker accounts with scrypt password hashes + httpOnly session cookie",
+    spoonacularConfigured: Boolean(process.env.SPOONACULAR_API_KEY) });
 }

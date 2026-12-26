@@ -25,11 +25,33 @@ Bake Today generator, NYT-style recipe view with ½×–3× scaler, baking mode
 (step-by-step, wake lock, read-aloud), click-outside/Escape closes modals,
 Instagram embeds, fresh ideas.
 
-## Profiles / logins — status
-Named baker profiles (no password, not secure auth), synced to Neon Postgres
-via `/api/state` (pantry/favorites/done/ratings/reviews/photos/imported
-recipes), with localStorage (`bakingProfilesV1`) as the on-device copy.
-`/api/health` reports `neon-connected` when the database is reachable.
+## Accounts (real passwords, Dec 26, 2026)
+Baker accounts with passwords, stored in Neon Postgres:
+- Passwords are scrypt-hashed with a per-account salt (`lib/auth.ts`,
+  node:crypto; format `scrypt$N$r$p$salt$hash`) — never plaintext.
+- Session: random token in an httpOnly `baking_session` cookie
+  (SameSite=Lax, Secure in production, 30 days); only its SHA-256 hash
+  is stored (`baker_sessions`).
+- **Existing named profiles (Sabrina, Ben, ...) are claimed in place:**
+  tap your name under Log in, set a password, and the same `bakers`
+  row keeps its pantry/favorites/done/ratings/reviews/photos/imported
+  recipes. The on-device copy is union-merged in at claim, so nothing
+  is lost. Claim is first-come (the UPDATE only lands while
+  `password_hash IS NULL`) — claim promptly; until then anyone could
+  set the password for an unclaimed name.
+- Guests browse everything. Pantry, favorites, done, imported recipes
+  and pantry detail are per-account: `/api/state` returns them only to
+  the logged-in owner and POST saves only the caller's own profile.
+  Ratings/reviews and bake photos stay public on recipe pages.
+  Extractor submissions require login and are stamped from the session;
+  the queue list shows only your own submissions (finished recipes are
+  public). Login failures are rate limited (8/15 min per account+IP,
+  25/15 min per IP, IPs stored hashed). Change-password and
+  delete-account (password-confirmed) live under Bakers → Settings.
+- localStorage (`bakingProfilesV1`) remains the on-device cache;
+  logging out clears private fields from the device.
+- Without `DATABASE_URL` (local dev) the app falls back to named local
+  profiles with no passwords — that mode is not used in production.
 
 ## Not carried over
 - Instagram 3-hour auto-refresh (Muse board does it with Sabrina's connected IG).
@@ -145,3 +167,48 @@ refresh; Instagram CDN URLs are signed and can expire, rerun to refresh).
   only, custom confirm + edit dialog, star picker, photo upload/link,
   persisted with the profile), bake-photo delete (own photos, custom
   confirm).
+
+## Spoonacular rated search (Dec 26, 2026)
+Wired into Bake Today, **inactive until `SPOONACULAR_API_KEY` is set**.
+When on, Bake Today mixes in Spoonacular dessert results sorted by
+popularity, showing their score (0–100 shown as x.x/5), likes, and
+ready time. Spoonacular does not return a review count in search
+results, so none is shown or invented. Browsing never extracts;
+extraction happens only when "Add recipe" is tapped (extractor queue).
+`/api/health` reports `spoonacularConfigured`; `/api/bake-today`
+reports `sources.spoonacularStatus` (`off` / `on` / `error`).
+
+**Sabrina, to switch it on (free tier is fine):**
+1. Go to https://spoonacular.com/food-api and create a free account.
+2. Copy the API key from your Spoonacular profile/console.
+3. Open Vercel → project `baking-inspiration-board` → Settings →
+   Environment Variables.
+4. Add `SPOONACULAR_API_KEY` with the key as the value (Production).
+5. Redeploy: Deployments → latest → Redeploy. Rated results then
+   appear in Bake Today automatically; no code change needed.
+The same steps are in the app under Bakers → Settings and help
+(plain language; nothing technical in the main UI).
+
+## Pantry use-it-up (Dec 26, 2026)
+Pantry items can carry an amount ("half a bag") and a use-by date
+(`pantry_items.quantity` / `expires_on`, edited in the Pantry sheet).
+"Use it up" suggestions rank recipes by how much of the pantry they
+use, weighted toward ingredients expiring within 7 days, and list
+what is still missing. Shown in the Pantry sheet (top 6) and as a
+strip in Bake Today when something is expiring (top 3).
+
+## PWA install + timer alerts (Dec 26, 2026)
+- `public/manifest.webmanifest` (standalone, cream theme), drawn-whisk
+  icons (`public/icon.svg` + PNG 192/512/maskable rendered by
+  `app/pwa-icon/[size]/route.ts`, so the repo stays text-only).
+- `public/sw.js`: offline shell (page, recipe data, icons cached;
+  navigations network-first, `/api/*` never cached).
+- Install prompt card (Chrome/Android `beforeinstallprompt`; iOS gets
+  Share → Add to Home Screen instructions), dismissible.
+- Baking-mode timers ask for notification permission on the tap that
+  starts a timer and alert through the service worker, so they show
+  with the tab in the background; in-page timer + spoken alert are the
+  fallback. **True push to a fully closed app is not set up:** that
+  needs Web Push with VAPID keys (`VAPID_PUBLIC_KEY` /
+  `VAPID_PRIVATE_KEY` in Vercel), a push-subscription table, and a
+  server sender — documented here rather than faked in the UI.

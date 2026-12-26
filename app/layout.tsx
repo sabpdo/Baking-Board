@@ -1,12 +1,24 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Fraunces, Inter } from "next/font/google";
 import "./globals.css";
 
 const fraunces = Fraunces({ subsets: ["latin"], style: ["normal", "italic"], variable: "--font-serif", display: "swap" });
 const inter = Inter({ subsets: ["latin"], variable: "--font-sans", display: "swap" });
 
+export const viewport: Viewport = { themeColor: "#faf6ee" };
+
 export const metadata: Metadata = {
   title: "Baking Hub",
+  manifest: "/manifest.webmanifest",
+  appleWebApp: { capable: true, title: "Baking Hub", statusBarStyle: "default" },
+  icons: {
+    icon: [
+      { url: "/icon.svg", type: "image/svg+xml" },
+      { url: "/pwa-icon/192", sizes: "192x192", type: "image/png" },
+      { url: "/pwa-icon/512", sizes: "512x512", type: "image/png" },
+    ],
+    apple: [{ url: "/pwa-icon/192", sizes: "192x192", type: "image/png" }],
+  },
   description:
     "Sabrina's saved baking recipes — tiramisu, brown butter cookies, cakes and more — with pantry matching, baking mode and a daily bake pick.",
   openGraph: {

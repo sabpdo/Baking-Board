@@ -1,62 +1,103 @@
 import { NextResponse } from "next/server";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
+import { sessionBaker } from "@/lib/auth";
 import type { Profile } from "@/lib/types";
 export const dynamic = "force-dynamic";
 
-/** Shared baker state in Neon Postgres. Activates when DATABASE_URL exists
- * (neon deploy / Vercel env). Until then returns configured:false and the
- * client stays in clearly-labeled local-profile mode. No auth yet — profiles
- * are named bakers, not secure logins (Neon Auth is the next step). */
-export async function GET() {
-  if (!dbConfigured()) return NextResponse.json({ configured: false, profiles: [] });
+/**
+ * Baker state in Neon Postgres, per account (Dec 26, 2026).
+ * GET  -> { configured, me, profiles }
+ *   Guests (and other bakers) only ever see public bits: name, claimed,
+ *   star ratings/reviews and bake photos (shown on recipe pages).
+ *   Pantry, favorites, done, imported recipes and pantry detail are
+ *   returned only for the logged-in baker's own profile.
+ * POST { profile } -> saves the logged-in baker's own profile only.
+ *   A session cookie is required and the profile id must match it;
+ *   anything else is rejected, so nobody can overwrite another baker.
+ */
+export async function GET(req: Request) {
+  if (!dbConfigured()) return NextResponse.json({ configured: false, me: null, profiles: [] });
   try {
     await ensureSchema();
+    const me = await sessionBaker(req);
     const q = sql();
     const [bakers, pantry, favs, done, ratings, photos, imported] = await Promise.all([
-      q`SELECT id, name, emoji FROM bakers ORDER BY created_at`,
-      q`SELECT baker_id, ingredient FROM pantry_items`,
+      q`SELECT id, name, emoji, (password_hash IS NOT NULL) AS claimed FROM bakers ORDER BY created_at`,
+      q`SELECT baker_id, ingredient, expires_on::text AS expires_on, quantity FROM pantry_items`,
       q`SELECT baker_id, recipe_id FROM favorites`,
       q`SELECT baker_id, recipe_id, done_at::text AS done_at FROM bakes_done`,
       q`SELECT baker_id, recipe_id, stars, review FROM ratings`,
       q`SELECT baker_id, recipe_id, url FROM bake_photos ORDER BY id`,
       q`SELECT baker_id, recipe FROM imported_recipes ORDER BY recipe_id`,
     ]);
-    const profiles: Profile[] = bakers.map((b: any) => ({
-      id: b.id, name: b.name, emoji: b.emoji ?? "🍰",
-      pantry: pantry.filter((r: any) => r.baker_id === b.id).map((r: any) => r.ingredient),
-      favs: favs.filter((r: any) => r.baker_id === b.id).map((r: any) => r.recipe_id),
-      done: Object.fromEntries(done.filter((r: any) => r.baker_id === b.id).map((r: any) => [r.recipe_id, r.done_at])),
-      ratings: Object.fromEntries(ratings.filter((r: any) => r.baker_id === b.id).map((r: any) => [r.recipe_id, { stars: r.stars, review: r.review ?? "" }])),
-      imported: imported.filter((r: any) => r.baker_id === b.id).map((r: any) => r.recipe),
-      photos: photos.filter((r: any) => r.baker_id === b.id).reduce((m: any, r: any) => ((m[r.recipe_id] ??= []).push(r.url), m), {}),
-    }));
-    return NextResponse.json({ configured: true, profiles });
-  } catch (e) { return NextResponse.json({ configured: true, error: String(e), profiles: [] }, { status: 500 }); }
+    const profiles: Profile[] = bakers.map((b: any) => {
+      const own = me?.id === b.id;
+      const ownPantry = own ? pantry.filter((r: any) => r.baker_id === b.id) : [];
+      return {
+        id: b.id, name: b.name, emoji: b.emoji ?? "", claimed: Boolean(b.claimed),
+        pantry: ownPantry.map((r: any) => r.ingredient),
+        pantryMeta: Object.fromEntries(ownPantry
+          .filter((r: any) => r.expires_on || r.quantity)
+          .map((r: any) => [String(r.ingredient).toLowerCase(),
+            { expires: r.expires_on ?? undefined, quantity: r.quantity || undefined }])),
+        favs: own ? favs.filter((r: any) => r.baker_id === b.id).map((r: any) => r.recipe_id) : [],
+        done: own ? Object.fromEntries(done.filter((r: any) => r.baker_id === b.id).map((r: any) => [r.recipe_id, r.done_at])) : {},
+        ratings: Object.fromEntries(ratings.filter((r: any) => r.baker_id === b.id).map((r: any) => [r.recipe_id, { stars: r.stars, review: r.review ?? "" }])),
+        imported: own ? imported.filter((r: any) => r.baker_id === b.id).map((r: any) => r.recipe) : [],
+        photos: photos.filter((r: any) => r.baker_id === b.id).reduce((m: any, r: any) => ((m[r.recipe_id] ??= []).push(r.url), m), {}),
+      };
+    });
+    return NextResponse.json({ configured: true, me, profiles });
+  } catch (e) { return NextResponse.json({ configured: true, error: String(e), me: null, profiles: [] }, { status: 500 }); }
 }
 
 export async function POST(req: Request) {
   if (!dbConfigured()) return NextResponse.json({ configured: false }, { status: 503 });
-  const { profiles } = (await req.json()) as { profiles: Profile[] };
-  if (!Array.isArray(profiles)) return NextResponse.json({ error: "profiles[] required" }, { status: 400 });
+  const me = await sessionBaker(req);
+  if (!me) return NextResponse.json({ error: "Log in to save your pantry and favorites." }, { status: 401 });
+  const body = await req.json().catch(() => ({}));
+  // Accept the current { profile } shape; tolerate the old { profiles }
+  // shape by picking out only the caller's own entry.
+  const p: Profile | undefined = body.profile
+    ?? (Array.isArray(body.profiles) ? body.profiles.find((x: Profile) => x?.id === me.id) : undefined);
+  if (!p || p.id !== me.id)
+    return NextResponse.json({ error: "You can only save your own profile." }, { status: 403 });
+
   await ensureSchema();
   const q = sql();
-  const queries: any[] = [];
-  for (const p of profiles) {
-    queries.push(q`INSERT INTO bakers (id, name, emoji) VALUES (${p.id}, ${p.name}, ${p.emoji})
-      ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, emoji = EXCLUDED.emoji`);
-    queries.push(q`DELETE FROM pantry_items WHERE baker_id = ${p.id}`);
-    queries.push(q`DELETE FROM favorites WHERE baker_id = ${p.id}`);
-    queries.push(q`DELETE FROM bakes_done WHERE baker_id = ${p.id}`);
-    queries.push(q`DELETE FROM ratings WHERE baker_id = ${p.id}`);
-    queries.push(q`DELETE FROM bake_photos WHERE baker_id = ${p.id}`);
-    queries.push(q`DELETE FROM imported_recipes WHERE baker_id = ${p.id}`);
-    for (const ing of p.pantry ?? []) queries.push(q`INSERT INTO pantry_items VALUES (${p.id}, ${ing}) ON CONFLICT DO NOTHING`);
-    for (const id of p.favs ?? []) queries.push(q`INSERT INTO favorites VALUES (${p.id}, ${id}) ON CONFLICT DO NOTHING`);
-    for (const [id, at] of Object.entries(p.done ?? {})) queries.push(q`INSERT INTO bakes_done VALUES (${p.id}, ${Number(id)}, ${at}) ON CONFLICT DO NOTHING`);
-    for (const [id, r] of Object.entries(p.ratings ?? {})) queries.push(q`INSERT INTO ratings VALUES (${p.id}, ${Number(id)}, ${r.stars}, ${r.review ?? ""}) ON CONFLICT DO NOTHING`);
-    for (const r of p.imported ?? []) queries.push(q`INSERT INTO imported_recipes VALUES (${p.id}, ${r.id}, ${JSON.stringify(r)}::jsonb) ON CONFLICT DO NOTHING`);
-    for (const [id, urls] of Object.entries(p.photos ?? {})) for (const url of urls) queries.push(q`INSERT INTO bake_photos (baker_id, recipe_id, url) VALUES (${p.id}, ${Number(id)}, ${url})`);
+  const queries: any[] = [
+    q`UPDATE bakers SET emoji = ${p.emoji ?? ""} WHERE id = ${me.id}`,
+    q`DELETE FROM pantry_items WHERE baker_id = ${me.id}`,
+    q`DELETE FROM favorites WHERE baker_id = ${me.id}`,
+    q`DELETE FROM bakes_done WHERE baker_id = ${me.id}`,
+    q`DELETE FROM ratings WHERE baker_id = ${me.id}`,
+    q`DELETE FROM bake_photos WHERE baker_id = ${me.id}`,
+    q`DELETE FROM imported_recipes WHERE baker_id = ${me.id}`,
+  ];
+  for (const ing of (p.pantry ?? []).slice(0, 500)) {
+    if (typeof ing !== "string" || !ing.trim()) continue;
+    const meta = p.pantryMeta?.[ing.trim().toLowerCase()] ?? {};
+    queries.push(q`INSERT INTO pantry_items (baker_id, ingredient, expires_on, quantity)
+      VALUES (${me.id}, ${ing.trim().slice(0, 120)},
+        ${/^\d{4}-\d{2}-\d{2}$/.test(meta.expires ?? "") ? meta.expires : null},
+        ${(meta.quantity ?? "").slice(0, 60)})
+      ON CONFLICT (baker_id, ingredient) DO NOTHING`);
   }
+  for (const id of (p.favs ?? []).slice(0, 2000))
+    if (Number.isFinite(id)) queries.push(q`INSERT INTO favorites VALUES (${me.id}, ${Number(id)}) ON CONFLICT DO NOTHING`);
+  for (const [id, at] of Object.entries(p.done ?? {}).slice(0, 2000))
+    if (/^\d{4}-\d{2}-\d{2}/.test(String(at)))
+      queries.push(q`INSERT INTO bakes_done VALUES (${me.id}, ${Number(id)}, ${String(at).slice(0, 10)}) ON CONFLICT DO NOTHING`);
+  for (const [id, r] of Object.entries(p.ratings ?? {}).slice(0, 2000))
+    if (r && r.stars >= 1 && r.stars <= 5)
+      queries.push(q`INSERT INTO ratings VALUES (${me.id}, ${Number(id)}, ${Math.round(r.stars)}, ${String(r.review ?? "").slice(0, 4000)}) ON CONFLICT DO NOTHING`);
+  for (const r of (p.imported ?? []).slice(0, 500))
+    if (r && Number.isFinite(r.id) && r.title)
+      queries.push(q`INSERT INTO imported_recipes VALUES (${me.id}, ${r.id}, ${JSON.stringify(r)}::jsonb) ON CONFLICT DO NOTHING`);
+  for (const [id, urls] of Object.entries(p.photos ?? {}).slice(0, 500))
+    for (const url of (urls ?? []).slice(0, 20))
+      if (typeof url === "string" && url.length < 2_000_000)
+        queries.push(q`INSERT INTO bake_photos (baker_id, recipe_id, url) VALUES (${me.id}, ${Number(id)}, ${url})`);
   await q.transaction(queries);
-  return NextResponse.json({ configured: true, saved: profiles.length });
+  return NextResponse.json({ configured: true, saved: me.id });
 }

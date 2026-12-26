@@ -26,6 +26,68 @@ function loadDB(defaultPantry: string[]): ProfileDB {
   return { activeId: "p1", profiles: [{ id: "p1", name: "Sabrina", emoji: "", pantry: defaultPantry, favs: [], done: {}, ratings: {}, photos: {} }] };
 }
 
+/** Union-merge the on-device copy of a profile into the server copy.
+ *  Used at login/claim so edits made before passwords existed (or on
+ *  this device) are never lost; the server copy wins on conflicts. */
+function mergeProfile(server: Profile, local?: Profile): Profile {
+  if (!local) return server;
+  const photos: Record<number, string[]> = { ...local.photos };
+  for (const [id, urls] of Object.entries(server.photos))
+    photos[Number(id)] = [...new Set([...(photos[Number(id)] ?? []), ...urls])];
+  const imported = [...(local.imported ?? [])];
+  for (const r of server.imported ?? [])
+    if (!imported.some((x) => x.id === r.id)) imported.push(r);
+  return { ...server,
+    pantry: [...new Set([...local.pantry, ...server.pantry])],
+    pantryMeta: { ...(local.pantryMeta ?? {}), ...(server.pantryMeta ?? {}) },
+    favs: [...new Set([...local.favs, ...server.favs])],
+    done: { ...local.done, ...server.done },
+    ratings: { ...local.ratings, ...server.ratings },
+    photos, imported };
+}
+
+/** Pantry use-it-up: recipes using the most of what is on hand,
+ *  weighted toward ingredients expiring within a week. */
+function useItUp(recipes: Recipe[], me: Profile, limit = 6) {
+  const pantryClean = me.pantry.map(cleanIngredient);
+  const daysLeft = (ing: string) => {
+    const exp = me.pantryMeta?.[ing]?.expires;
+    if (!exp) return null;
+    return Math.ceil((new Date(exp + "T12:00:00").getTime() - Date.now()) / 86400000);
+  };
+  const has = (clean: string) => pantryClean.some((pc) => clean.includes(pc) || pc.includes(clean));
+  return recipes.filter((r) => !isTechnique(r)).map((r) => {
+    const ings = [...new Set(r.ingredients.map(cleanIngredient).filter(Boolean))];
+    const matched = ings.filter(has);
+    const missing = ings.filter((i) => !has(i));
+    const expiring = matched.filter((i) => { const d = daysLeft(i); return d !== null && d <= 7; });
+    const coverage = ings.length ? matched.length / ings.length : 0;
+    const score = expiring.length * 4 + matched.length * 1.5 + coverage * 6 - missing.length * 0.4
+      + (me.favs.includes(r.id) ? 1 : 0);
+    return { recipe: r, matched, missing, expiring, coverage, score, daysLeft };
+  }).filter((x) => x.matched.length >= 2 || x.expiring.length >= 1)
+    .sort((a, b) => b.score - a.score).slice(0, limit);
+}
+
+/** Timer alert: service-worker notification when allowed (shows even
+ *  with the tab in the background), plain Notification as a fallback.
+ *  The in-page timer + spoken alert always happen either way. */
+function notifyTimerDone(label: string) {
+  try {
+    if (!("Notification" in window) || Notification.permission !== "granted") return;
+    const title = `${label} timer done`;
+    const body = "Your baking timer finished — back to the oven.";
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.ready
+        .then((reg) => reg.showNotification(title, { body, icon: "/pwa-icon/192",
+          badge: "/pwa-icon/192", tag: `baking-timer-${label}` }))
+        .catch(() => { try { new Notification(title, { body, icon: "/pwa-icon/192" }); } catch { /* in-page only */ } });
+    } else {
+      new Notification(title, { body, icon: "/pwa-icon/192" });
+    }
+  } catch { /* in-page timer still shows it */ }
+}
+
 export default function Home() {
   const [data, setData] = useState<BoardData | null>(null);
   const [db, setDb] = useState<ProfileDB | null>(null);
@@ -39,8 +101,9 @@ export default function Home() {
   const [extracted, setExtracted] = useState<Recipe[]>([]);
   const [catOpen, setCatOpen] = useState(false);
   const [showTags, setShowTags] = useState(false);
-  const [cloud, setCloud] = useState(false);
-  const [loggedIn, setLoggedIn] = useState(true);
+  const [cloud, setCloud] = useState(false); // accounts configured on the server
+  const [loggedIn, setLoggedIn] = useState(false);
+  const [meId, setMeId] = useState<string | null>(null);
 
   useEffect(() => {
     Promise.all(["/data-a.json", "/data-b.json"].map((u) => fetch(u).then((r) => r.json())))
@@ -48,13 +111,41 @@ export default function Home() {
         const d: BoardData = { recipes: [...a.recipes, ...b.recipes], ideas: b.ideas, pantry: b.pantry };
         setData(d);
         const loaded = loadDB(d.pantry ?? []);
-        try {
-          const session = localStorage.getItem(SESSION_KEY);
-          if (session === "out") setLoggedIn(false);
-          else if (session && loaded.profiles.some((p) => p.id === session))
-            loaded.activeId = session;
-        } catch { /* session stays default */ }
         setDb(loaded);
+        // Accounts: the session cookie decides who is logged in. Guests
+        // browse freely; pantry/favorites/reviews belong to the account.
+        fetch("/api/state").then((r) => r.json()).then((s) => {
+          if (!s.configured) {
+            // No database (local dev): fall back to named local profiles.
+            try {
+              const session = localStorage.getItem(SESSION_KEY);
+              if (session !== "out") {
+                setLoggedIn(true);
+                if (session && loaded.profiles.some((p) => p.id === session))
+                  setDb((prev) => prev && ({ ...prev, activeId: session }));
+              }
+            } catch { setLoggedIn(true); }
+            return;
+          }
+          setCloud(true);
+          const serverProfiles: Profile[] = s.profiles ?? [];
+          setDb((prev) => {
+            if (!prev) return prev;
+            const merged = serverProfiles.map((sp) => {
+              const local = prev.profiles.find((p) => p.id === sp.id);
+              // Merge the on-device copy only for my own account or a
+              // profile nobody has claimed yet; a claimed profile's
+              // private data comes from the server alone.
+              return (s.me?.id === sp.id || !sp.claimed) ? mergeProfile(sp, local) : sp;
+            });
+            const localOnly = prev.profiles.filter(
+              (p) => !serverProfiles.some((sp) => sp.id === p.id));
+            return { activeId: s.me?.id ?? prev.activeId,
+              profiles: [...merged, ...localOnly] };
+          });
+          setMeId(s.me?.id ?? null);
+          setLoggedIn(Boolean(s.me));
+        }).catch(() => {});
       });
   }, []);
   // Done extractor-queue recipes join the grid.
@@ -63,14 +154,22 @@ export default function Home() {
     fetch("/api/discover").then(r => r.json()).then(d => { if (live && d.queue) setQueueStatus(d.queue); }).catch(() => {});
     return () => { live = false; }; }, []);
   useEffect(() => { if (db) try { localStorage.setItem(KEY, JSON.stringify(db)); } catch { alert("Storage full — delete some bake photos."); } }, [db]);
-  // Neon sync: cloud profiles win, local-only bakers kept; saves debounced.
-  useEffect(() => { if (!db || cloud) return; let live = true;
-    fetch("/api/state").then(r => r.json()).then(s => { if (!live || !s.configured) return; setCloud(true);
-      if (s.profiles?.length) setDb(prev => prev && ({ ...prev, profiles: [...s.profiles, ...prev.profiles.filter(p => !s.profiles.some((c: Profile) => c.id === p.id))] }));
-    }).catch(() => {}); return () => { live = false; }; }, [!!db]); // eslint-disable-line
-  useEffect(() => { if (!db || !cloud) return; const t = setTimeout(() =>
-    fetch("/api/state", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ profiles: db.profiles }) }).catch(() => {}), 800);
-    return () => clearTimeout(t); }, [db, cloud]);
+  // Save only my own profile, only while logged in. Guests and other
+  // bakers' profiles are never written from this device.
+  useEffect(() => {
+    if (!db || !cloud || !loggedIn || !meId) return;
+    const mine = db.profiles.find((p) => p.id === meId);
+    if (!mine) return;
+    const t = setTimeout(() =>
+      fetch("/api/state", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ profile: mine }) }).catch(() => {}), 800);
+    return () => clearTimeout(t);
+  }, [db, cloud, loggedIn, meId]);
+  // Service worker: offline shell + background timer alerts.
+  useEffect(() => {
+    if ("serviceWorker" in navigator)
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }, []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { setOpenId(null); setSheet(null); setCatOpen(false); } };
     const onDown = (e: PointerEvent) => {
@@ -81,16 +180,38 @@ export default function Home() {
     return () => { window.removeEventListener("keydown", onKey); document.removeEventListener("pointerdown", onDown); };
   }, []);
 
-  const account: Profile | undefined = db?.profiles.find((p) => p.id === db.activeId) ?? db?.profiles[0];
+  const account: Profile | undefined =
+    db?.profiles.find((p) => p.id === (cloud && meId ? meId : db.activeId)) ?? db?.profiles[0];
   const me: Profile | undefined = !db ? undefined : loggedIn ? account : GUEST;
-  const logIn = (id: string) => {
+  // Called after the server confirms login / claim / register.
+  const onAuth = async (id: string) => {
+    setMeId(id); setLoggedIn(true);
+    try { localStorage.setItem(SESSION_KEY, id); } catch { /* noop */ }
+    setDb((prev) => prev && ({ ...prev, activeId: id }));
+    try {
+      const s = await (await fetch("/api/state")).json();
+      if (s.configured && s.profiles?.length)
+        setDb((prev) => prev && ({ activeId: id, profiles: [
+          ...(s.profiles as Profile[]).map((sp) =>
+            sp.id === id ? mergeProfile(sp, prev.profiles.find((p) => p.id === id)) : sp),
+          ...prev.profiles.filter((p) => !(s.profiles as Profile[]).some((sp) => sp.id === p.id)),
+        ] }));
+    } catch { /* local copy still shows */ }
+  };
+  const logInLocal = (id: string) => { // no-database fallback only
     setLoggedIn(true);
     try { localStorage.setItem(SESSION_KEY, id); } catch { /* noop */ }
     setDb((prev) => prev && ({ ...prev, activeId: id }));
   };
-  const logOut = () => {
-    setLoggedIn(false); setSheet(null); setFavOnly(false); setDoneOnly(false);
+  const logOut = async () => {
+    if (cloud) { try { await fetch("/api/auth", { method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "logout" }) }); } catch { /* cookie expires anyway */ } }
+    setLoggedIn(false); setMeId(null); setSheet(null); setFavOnly(false); setDoneOnly(false);
     try { localStorage.setItem(SESSION_KEY, "out"); } catch { /* noop */ }
+    // Clear my private data from this device; the account keeps it all.
+    if (cloud && meId) setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) =>
+      p.id === meId ? { ...p, pantry: [], pantryMeta: {}, favs: [], done: {}, imported: [] } : p) }));
   };
   const requireLogin = () => { setSheet("profile"); };
   const pantry = useMemo(() => new Set(me?.pantry ?? []), [me]);
@@ -148,8 +269,7 @@ export default function Home() {
     try {
       const res = await fetch("/api/extractor", { method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ url, notes: title ? `From Watch/Bake Today: ${title}` : undefined,
-          profileId: me.id, profileName: me.name }) });
+        body: JSON.stringify({ url, notes: title ? `From Watch/Bake Today: ${title}` : undefined }) });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) setQueueStatus((prev) => { const n = { ...prev }; delete n[url]; return n; });
       else if (d.duplicate) setQueueStatus((prev) => ({ ...prev, [url]: d.item?.status ?? "pending" }));
@@ -252,7 +372,7 @@ export default function Home() {
 
       <main>
         {view === "today" ? (
-          <BakeTodayPanel me={me} pantry={pantry} loggedIn={loggedIn}
+          <BakeTodayPanel me={me} pantry={pantry} loggedIn={loggedIn} recipes={recipesOnly}
             interests={[...new Set(recipesOnly.filter((r) => me.favs.includes(r.id))
               .flatMap((r) => [r.category, ...r.tags]))].slice(0, 10)}
             onOpen={setOpenId} addState={addState} onAdd={addToBook} />
@@ -305,13 +425,17 @@ export default function Home() {
         </section>
         </>)}
       </main>
+      <InstallPrompt />
       <footer><p>Baking Hub</p></footer>
 
       {open && <RecipeModal recipe={open} variants={allRecipes.filter((r) => r.groupLabel && r.groupLabel === open.groupLabel)}
         me={me} db={db} pantry={pantry} updateMe={updateMe} loggedIn={loggedIn} onRequireLogin={requireLogin}
         onSwitch={setOpenId} onClose={() => setOpenId(null)} />}
-      {sheet === "pantry" && <PantrySheet data={data} me={me} updateMe={updateMe} onClose={() => setSheet(null)} />}
-      {sheet === "profile" && <ProfileSheet db={db} setDb={setDb} data={data} loggedIn={loggedIn} onLogIn={logIn} onLogOut={logOut} onClose={() => setSheet(null)} onOpen={(id) => { setSheet(null); setOpenId(id); }} />}
+      {sheet === "pantry" && <PantrySheet data={data} me={me} recipes={allRecipes} updateMe={updateMe}
+        onClose={() => setSheet(null)} onOpen={(id) => { setSheet(null); setOpenId(id); }} />}
+      {sheet === "profile" && <ProfileSheet db={db} setDb={setDb} data={data} loggedIn={loggedIn}
+        cloud={cloud} meId={meId} onAuth={onAuth} onLogInLocal={logInLocal} onLogOut={logOut}
+        onClose={() => setSheet(null)} onOpen={(id) => { setSheet(null); setOpenId(id); }} />}
     </>
   );
 }
@@ -497,10 +621,10 @@ type BakeResult = {
   kind: "saved" | "reel" | "web"; id: string; title: string; creator: string;
   summary: string; tags: string[]; imageUrl: string | null; sourceUrl: string | null;
   source: string; timeText: string | null; rating: number | null;
-  ratingCount: number | null; recipeId?: number;
+  ratingCount: number | null; likes: number | null; recipeId?: number;
 };
-function BakeTodayPanel({ me, pantry, loggedIn, interests, onOpen, addState, onAdd }: {
-  me: Profile; pantry: Set<string>; loggedIn: boolean; interests: string[];
+function BakeTodayPanel({ me, pantry, loggedIn, recipes, interests, onOpen, addState, onAdd }: {
+  me: Profile; pantry: Set<string>; loggedIn: boolean; recipes: Recipe[]; interests: string[];
   onOpen: (id: number) => void;
   addState: (url: string | null | undefined) => AddState;
   onAdd: (url: string, title?: string) => void;
@@ -544,6 +668,28 @@ function BakeTodayPanel({ me, pantry, loggedIn, interests, onOpen, addState, onA
           {busy ? <BakingTraceInline label="Searching" /> : <Icon name="search" />} Search</button>
         {searched && <button className="btn" type="button" onClick={() => { setQ(""); load(""); }}>For you</button>}
       </form>
+      {loggedIn && (() => {
+        const picks = useItUp(recipes, me, 3).filter((x) => x.expiring.length);
+        if (!picks.length) return null;
+        return (
+          <section className="use-up" aria-label="Use it up before it expires">
+            <div className="use-up-head">
+              <h3>Use it up</h3>
+              <span>Before these expire: {[...new Set(picks.flatMap((x) => x.expiring))].join(", ")}</span>
+            </div>
+            <div className="use-up-grid">
+              {picks.map(({ recipe: r, matched, missing, expiring }) => (
+                <button key={r.id} type="button" className="use-up-card" onClick={() => onOpen(r.id)}>
+                  <span className="use-up-title">{r.groupLabel || r.title}</span>
+                  <span className="use-up-meta">Uses {matched.length} from your pantry
+                    {" · "}uses up {expiring.join(", ")}</span>
+                  <span className="use-up-missing">{missing.length
+                    ? `Still need: ${missing.slice(0, 4).join(", ")}${missing.length > 4 ? ` +${missing.length - 4} more` : ""}`
+                    : "You have everything"}</span>
+                </button>))}
+            </div>
+          </section>);
+      })()}
       <div className="today-chips" aria-label="Popular searches">
         {["brown butter cookies", "tiramisu", "matcha", "ube", "lemon cake", "banana bread"].map((c) => (
           <button key={c} type="button" className="chip-btn" onClick={() => { setQ(c); load(c); }}>{c}</button>))}
@@ -569,7 +715,7 @@ function BakeTodayPanel({ me, pantry, loggedIn, interests, onOpen, addState, onA
                   <span className="card-hover-summary">{r.summary}</span>
                   <span className="card-hover-tags">{r.tags.slice(0, 5).map((t) => <span key={t}>{t}</span>)}</span>
                   <span className="card-hover-open">
-                    {r.rating ? `Rated ${r.rating.toFixed(1)}${r.ratingCount ? ` · ${r.ratingCount} reviews` : ""} · ` : ""}
+                    {r.rating ? `Score ${r.rating.toFixed(1)}/5${r.likes ? ` · ${r.likes.toLocaleString()} likes` : ""} · ` : ""}
                     {r.timeText ? `${r.timeText} · ` : ""}{r.source}</span>
                 </span>
               </div>
@@ -577,7 +723,7 @@ function BakeTodayPanel({ me, pantry, loggedIn, interests, onOpen, addState, onA
                 <h3>{r.title}</h3>
                 <p className="meta">{r.creator}
                   {r.timeText ? ` · ${r.timeText}` : ""}
-                  {r.rating ? ` · ${r.rating.toFixed(1)}${r.ratingCount ? ` (${r.ratingCount})` : ""}` : ""}</p>
+                  {r.rating ? ` · Score ${r.rating.toFixed(1)}/5${r.likes ? ` · ${r.likes.toLocaleString()} likes` : ""}` : ""}</p>
                 <p className="summary">{r.summary}</p>
                 <div className="chips">{r.tags.slice(0, 4).map((t) => <span key={t} className="chip">{t}</span>)}</div>
                 <div className="idea-actions">
@@ -1023,16 +1169,29 @@ function BakingMode({ recipe: r, onExit, initialStep = 0 }: { recipe: Recipe; on
       .wakeLock?.request("screen").then((w) => { wake.current = w; }).catch(() => {});
     return () => { wake.current?.release(); stopSpeaking(); };
   }, []);
+  const notified = useRef<Set<number>>(new Set());
   useEffect(() => {
     if (!timers.some((t) => t.left > 0)) return;
     const iv = setInterval(() => setTimers((ts) => ts.map((t) => {
-      if (t.left === 1) speakText(`${t.label} timer done!`, 1);
+      if (t.left === 1 && !notified.current.has(t.id)) {
+        notified.current.add(t.id);
+        speakText(`${t.label} timer done!`, 1);
+        notifyTimerDone(t.label);
+      }
       return { ...t, left: Math.max(0, t.left - 1) };
     })), 1000);
     return () => clearInterval(iv);
   }, [timers.length]); // eslint-disable-line
-  const addTimer = (mins: number, label?: string) =>
+  const addTimer = (mins: number, label?: string) => {
+    // Ask once, on the tap that starts a timer, so the alert can show
+    // even if the tab goes to the background. Declining is fine: the
+    // on-screen timer and spoken alert still work.
+    try {
+      if ("Notification" in window && Notification.permission === "default")
+        Notification.requestPermission().catch(() => {});
+    } catch { /* notifications unsupported here */ }
     setTimers((ts) => [...ts, { id: Date.now() + Math.random(), label: label ?? `Step ${step + 1}`, left: mins * 60 }]);
+  };
   const speak = () => speakText(`Step ${step + 1}. ${r.method[step]}`, rate);
   const go = (n: number) => { setStep(n);
     if (autoRead) speakText(`Step ${n + 1}. ${r.method[n]}`, rate); else stopSpeaking(); };
@@ -1052,7 +1211,7 @@ function BakingMode({ recipe: r, onExit, initialStep = 0 }: { recipe: Recipe; on
           <span key={t.id} className={`timer-clock${t.left === 0 ? " done" : ""}`}>
             {t.left === 0 ? `${t.label} done!` : `${t.label} ${Math.floor(t.left / 60)}:${String(t.left % 60).padStart(2, "0")}`}
             <button className="timer-x" aria-label="Clear timer"
-              onClick={() => setTimers((ts) => ts.filter((x) => x.id !== t.id))}>✕</button>
+              onClick={() => setTimers((ts) => ts.filter((x) => x.id !== t.id))}><Icon name="x" /></button>
           </span>))}
       </div>
       <ol className="step-list" aria-label="All steps">
@@ -1360,7 +1519,11 @@ function ImportPanel({ me, updateMe, onSaved }: {
   );
 }
 
-function PantrySheet({ data, me, updateMe, onClose }: { data: BoardData; me: Profile; updateMe: (fn: (p: Profile) => Profile) => void; onClose: () => void }) {
+function PantrySheet({ data, me, recipes, updateMe, onClose, onOpen }: {
+  data: BoardData; me: Profile; recipes: Recipe[];
+  updateMe: (fn: (p: Profile) => Profile) => void;
+  onClose: () => void; onOpen: (id: number) => void;
+}) {
   const [custom, setCustom] = useState("");
   const all = useMemo(() => {
     const counts = new Map<string, number>();
@@ -1368,41 +1531,201 @@ function PantrySheet({ data, me, updateMe, onClose }: { data: BoardData; me: Pro
       counts.set(i, (counts.get(i) ?? 0) + 1);
     return [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 80);
   }, [data]);
-  const toggle = (ing: string) => updateMe((p) => ({
-    ...p, pantry: p.pantry.map(cleanIngredient).includes(ing)
-      ? p.pantry.filter((x) => cleanIngredient(x) !== ing) : [...p.pantry, ing] }));
+  const mine = me.pantry.map(cleanIngredient);
+  const toggle = (ing: string) => updateMe((p) => {
+    const has = p.pantry.map(cleanIngredient).includes(ing);
+    const pantryMeta = { ...(p.pantryMeta ?? {}) };
+    if (has) delete pantryMeta[ing];
+    return { ...p, pantryMeta,
+      pantry: has ? p.pantry.filter((x) => cleanIngredient(x) !== ing) : [...p.pantry, ing] };
+  });
+  const setMeta = (ing: string, patch: { expires?: string; quantity?: string }) =>
+    updateMe((p) => ({ ...p, pantryMeta: { ...(p.pantryMeta ?? {}),
+      [ing]: { ...(p.pantryMeta?.[ing] ?? {}), ...patch } } }));
+  const picks = useItUp(recipes, me, 6);
+  const soon = mine
+    .map((ing) => ({ ing, exp: me.pantryMeta?.[ing]?.expires }))
+    .filter((x) => x.exp)
+    .map((x) => ({ ...x, days: Math.ceil((new Date(x.exp + "T12:00:00").getTime() - Date.now()) / 86400000) }))
+    .filter((x) => x.days <= 7)
+    .sort((a, b) => a.days - b.days);
   return (
     <Backdrop onClose={onClose}><div className="sheet">
       <button className="btn" onClick={onClose}>← Back</button>
       <h2 style={{ fontFamily: "Fraunces,serif" }}>{me.name}&apos;s pantry</h2>
       <p>Tap what you have at home — cards update with what you still need to get. ({me.pantry.length} items)</p>
+
+      {soon.length > 0 && (
+        <p className="pantry-soon" role="status">
+          <Icon name="clock" /> Use soon: {soon.map((x) =>
+            `${x.ing} (${x.days < 0 ? "past its date" : x.days === 0 ? "today" : x.days === 1 ? "tomorrow" : `in ${x.days} days`})`).join(", ")}
+        </p>)}
+
+      {picks.length > 0 && (
+        <section className="use-up" aria-label="Use it up suggestions">
+          <div className="use-up-head">
+            <h3>Use it up</h3>
+            <span>Recipes that use the most of your pantry{soon.length ? ", expiring things first" : ""}</span>
+          </div>
+          <div className="use-up-grid">
+            {picks.map(({ recipe: r, matched, missing, expiring }) => (
+              <button key={r.id} type="button" className="use-up-card" onClick={() => onOpen(r.id)}>
+                <span className="use-up-title">{r.groupLabel || r.title}</span>
+                <span className="use-up-meta">Uses {matched.length} of {matched.length + missing.length} ingredients from your pantry
+                  {expiring.length ? ` · uses up ${expiring.join(", ")}` : ""}</span>
+                <span className="use-up-missing">{missing.length
+                  ? `Still need: ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ` +${missing.length - 5} more` : ""}`
+                  : "You have everything"}</span>
+              </button>))}
+          </div>
+        </section>)}
+
+      <h3 className="pantry-subhead">What you have</h3>
       <div className="variant-row">{all.map(([ing, n]) => (
-        <button key={ing} className={me.pantry.map(cleanIngredient).includes(ing) ? "on" : ""} onClick={() => toggle(ing)}>
+        <button key={ing} className={mine.includes(ing) ? "on" : ""} onClick={() => toggle(ing)}>
           {ing} <span style={{ opacity: .65 }}>{n}</span></button>))}</div>
       <form onSubmit={(e) => { e.preventDefault(); if (custom.trim()) { toggle(cleanIngredient(custom)); setCustom(""); } }}
-        style={{ display: "flex", gap: 8 }}>
+        className="pantry-add">
         <input type="text" value={custom} onChange={(e) => setCustom(e.target.value)} placeholder="Add ingredient…"
-          style={{ flex: 1, borderRadius: 999, border: "1px solid var(--line,#e8d9c4)", padding: "10px 16px" }} />
+          aria-label="Add ingredient" />
         <button className="btn btn-primary" type="submit">Add</button>
       </form>
+
+      {me.pantry.length > 0 && (<>
+        <h3 className="pantry-subhead">Amounts and use-by dates</h3>
+        <p className="pantry-note">Optional — add a use-by date and Baking Hub will
+          suggest recipes that use the ingredient up in time.</p>
+        <ul className="pantry-detail">
+          {[...me.pantry].sort((a, b) => a.localeCompare(b)).map((raw) => {
+            const ing = cleanIngredient(raw);
+            const meta = me.pantryMeta?.[ing] ?? {};
+            return (
+              <li key={raw}>
+                <span className="pantry-detail-name">{ing}</span>
+                <label>Amount
+                  <input type="text" value={meta.quantity ?? ""} placeholder="e.g. half a bag"
+                    onChange={(e) => setMeta(ing, { quantity: e.target.value })} /></label>
+                <label>Use by
+                  <input type="date" value={meta.expires ?? ""}
+                    onChange={(e) => setMeta(ing, { expires: e.target.value || undefined })} /></label>
+                <button type="button" className="mini-btn" aria-label={`Remove ${ing} from pantry`}
+                  onClick={() => toggle(ing)}><Icon name="x" /></button>
+              </li>);
+          })}
+        </ul>
+      </>)}
     </div></Backdrop>
   );
 }
 
-function ProfileSheet({ db, setDb, data, loggedIn, onLogIn, onLogOut, onClose, onOpen }: {
+/* ---------- install prompt (PWA) ---------- */
+type InstallEvent = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> };
+function InstallPrompt() {
+  const [deferred, setDeferred] = useState<InstallEvent | null>(null);
+  const [show, setShow] = useState(false);
+  const [ios, setIos] = useState(false);
+  useEffect(() => {
+    try {
+      if (localStorage.getItem("bakingInstallDismissed")) return;
+      const standalone = window.matchMedia("(display-mode: standalone)").matches
+        || (navigator as Navigator & { standalone?: boolean }).standalone;
+      if (standalone) return;
+      if (/iphone|ipad|ipod/i.test(navigator.userAgent)) { setIos(true); setShow(true); }
+    } catch { /* no storage */ }
+    const onPrompt = (e: Event) => { e.preventDefault(); setDeferred(e as InstallEvent); setShow(true); };
+    const onInstalled = () => setShow(false);
+    window.addEventListener("beforeinstallprompt", onPrompt);
+    window.addEventListener("appinstalled", onInstalled);
+    return () => { window.removeEventListener("beforeinstallprompt", onPrompt);
+      window.removeEventListener("appinstalled", onInstalled); };
+  }, []);
+  if (!show) return null;
+  const dismiss = () => { setShow(false);
+    try { localStorage.setItem("bakingInstallDismissed", "1"); } catch { /* noop */ } };
+  return (
+    <aside className="install-card" aria-label="Install Baking Hub">
+      <span className="install-mark" aria-hidden="true"><Icon name="whisk" /></span>
+      <div className="install-text">
+        <h3>Keep Baking Hub on your home screen</h3>
+        <p>{ios
+          ? "Tap Share in Safari, then \u201cAdd to Home Screen\u201d. It opens full-screen, works offline, and timer alerts can reach you."
+          : "Install it like an app — full-screen, works offline, and timer alerts can reach you while you bake."}</p>
+      </div>
+      <div className="install-actions">
+        {!ios && deferred && (
+          <button type="button" className="btn btn-primary" onClick={async () => {
+            await deferred.prompt();
+            const choice = await deferred.userChoice.catch(() => null);
+            if (choice?.outcome === "accepted") setShow(false); else dismiss();
+          }}>Install</button>)}
+        <button type="button" className="btn" onClick={dismiss}>Not now</button>
+      </div>
+    </aside>);
+}
+
+/* ---------- accounts: claim, log in, settings ---------- */
+function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInLocal, onLogOut, onClose, onOpen }: {
   db: ProfileDB; setDb: (db: ProfileDB) => void; data: BoardData;
-  loggedIn: boolean; onLogIn: (id: string) => void; onLogOut: () => void;
-  onClose: () => void; onOpen: (id: number) => void;
+  loggedIn: boolean; cloud: boolean; meId: string | null;
+  onAuth: (id: string) => void; onLogInLocal: (id: string) => void;
+  onLogOut: () => void; onClose: () => void; onOpen: (id: number) => void;
 }) {
   const [name, setName] = useState("");
-  const me = db.profiles.find((p) => p.id === db.activeId) ?? db.profiles[0];
-  const add = () => {
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [status, setStatus] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [spoonOn, setSpoonOn] = useState<boolean | null>(null);
+  const [currentPw, setCurrentPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [deletePw, setDeletePw] = useState("");
+  const me = db.profiles.find((p) => p.id === (cloud && meId ? meId : db.activeId)) ?? db.profiles[0];
+  const selected = db.profiles.find((p) => p.id === selectedId) ?? null;
+
+  useEffect(() => {
+    fetch("/api/health").then((r) => r.json())
+      .then((d) => setSpoonOn(Boolean(d.spoonacularConfigured))).catch(() => {});
+  }, []);
+
+  const authCall = async (body: Record<string, unknown>) => {
+    setBusy(true); setStatus("");
+    try {
+      const res = await fetch("/api/auth", { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) { setStatus(d.error ?? "That did not work — try again."); return null; }
+      return d;
+    } catch { setStatus("Could not reach Baking Hub — check your connection and try again."); return null; }
+    finally { setBusy(false); }
+  };
+
+  const submitSelected = async () => {
+    if (!selected) return;
+    if (selected.claimed) {
+      const d = await authCall({ action: "login", profileId: selected.id, password });
+      if (d?.me) { setPassword(""); onAuth(d.me.id); }
+    } else {
+      if (password !== confirm) { setStatus("Those passwords do not match."); return; }
+      const d = await authCall({ action: "claim", profileId: selected.id, name: selected.name,
+        password, snapshot: selected });
+      if (d?.me) { setPassword(""); setConfirm(""); onAuth(d.me.id); }
+    }
+  };
+  const register = async () => {
+    if (!name.trim()) return;
+    if (password !== confirm) { setStatus("Those passwords do not match."); return; }
+    const d = await authCall({ action: "register", name: name.trim(), password });
+    if (d?.me) { setName(""); setPassword(""); setConfirm(""); onAuth(d.me.id); }
+  };
+  const addLocal = () => { // no-database fallback only
     if (!name.trim()) return;
     const p: Profile = { id: `p${Date.now()}`, name: name.trim(), emoji: "",
       pantry: [], favs: [], done: {}, ratings: {}, photos: {} };
     setDb({ activeId: p.id, profiles: [...db.profiles, p] }); setName("");
-    onLogIn(p.id);
+    onLogInLocal(p.id);
   };
+
   const doneCount = Object.keys(me.done).length;
   const photoCount = Object.values(me.photos).flat().length;
   const rated = Object.values(me.ratings).filter((r) => r.stars > 0);
@@ -1423,95 +1746,199 @@ function ProfileSheet({ db, setDb, data, loggedIn, onLogIn, onLogOut, onClose, o
       <div className="account-top">
         <button className="btn" onClick={onClose}>← Back</button>
         <span className="account-top-actions">
-          
           {loggedIn && <button className="btn" onClick={onLogOut}>Log out</button>}
         </span>
       </div>
 
       <header className="account-header">
-        <span className="account-avatar" aria-hidden="true">{me.name.trim().charAt(0).toUpperCase() || "B"}</span>
+        <span className="account-avatar" aria-hidden="true">
+          {(loggedIn ? me.name : "B").trim().charAt(0).toUpperCase() || "B"}</span>
         <div className="account-id">
           <p className="eyebrow">{loggedIn ? "Baking Hub account" : "Log in to Baking Hub"}</p>
           <h2>{loggedIn ? me.name : "Who is baking?"}</h2>
           <p className="account-sub">
             {!loggedIn
-              ? "Pick your name to keep your pantry and favorites."
+              ? "Log in for your pantry, favorites, reviews and added recipes. Browsing is open to everyone."
               : doneCount === 0
               ? "No bakes checked off yet."
               : `${doneCount} ${doneCount === 1 ? "bake" : "bakes"} done · ${me.favs.length} favorites`}
-            
           </p>
         </div>
       </header>
 
-      <dl className="account-stats" aria-label={`${me.name}'s baking stats`}>
-        {stats.map(([value, label]) => (
-          <div className="account-stat" key={label}><dt>{label}</dt><dd>{value}</dd></div>
-        ))}
-      </dl>
-
-      <section className="account-section" aria-labelledby="account-bakers">
-        <div className="account-section-head">
-          <h3 id="account-bakers">Bakers</h3>
-          <span>{loggedIn ? "Switch account" : "Tap a baker to log in"}</span>
-        </div>
-        <div className="account-bakers">
-          {db.profiles.map((p) => (
-            <button key={p.id} type="button" aria-pressed={p.id === me.id}
-              className={`account-baker${p.id === me.id ? " on" : ""}`}
-              onClick={() => onLogIn(p.id)}>
-              <span className="monogram" aria-hidden="true">{p.name.trim().charAt(0).toUpperCase()}</span>
-              <span className="account-baker-name">{p.name}</span>
-              <span className="account-baker-meta">{Object.keys(p.done).length} done{loggedIn && p.id === me.id ? " · logged in" : " · log in"}</span>
-            </button>
+      {loggedIn && (
+        <dl className="account-stats" aria-label={`${me.name}'s baking stats`}>
+          {stats.map(([value, label]) => (
+            <div className="account-stat" key={label}><dt>{label}</dt><dd>{value}</dd></div>
           ))}
-        </div>
-        <form className="account-add" onSubmit={(e) => { e.preventDefault(); add(); }}>
-          <label className="sr-only" htmlFor="new-baker-name">New baker name</label>
-          <input id="new-baker-name" type="text" value={name} onChange={(e) => setName(e.target.value)}
-            placeholder="New baker name" autoComplete="off" />
-          <button className="btn btn-primary" type="submit" disabled={!name.trim()}>Add baker</button>
-        </form>
-      </section>
+        </dl>)}
 
-      <section className="account-section" aria-labelledby="account-bakes">
-        <div className="account-section-head">
-          <h3 id="account-bakes">{me.name}&apos;s bakes</h3>
-          <span>{bakes.length ? "Most recent first" : "Nothing here yet"}</span>
-        </div>
-        {bakes.length ? (
-          <ul className="account-bakes">
-            {bakes.map(({ date, recipe }) => (
-              <li key={recipe!.id}>
-                <button type="button" onClick={() => onOpen(recipe!.id)}>
-                  <span className="account-bake-title">{recipe!.title}</span>
-                  <span className="account-bake-meta">
-                    {me.ratings[recipe!.id]?.stars ? `${me.ratings[recipe!.id].stars} / 5 · ` : ""}{date}
-                  </span>
-                </button>
-              </li>
+      {!loggedIn && cloud && (
+        <section className="account-section" aria-labelledby="account-bakers">
+          <div className="account-section-head">
+            <h3 id="account-bakers">Bakers</h3>
+            <span>Tap your name</span>
+          </div>
+          <div className="account-bakers">
+            {db.profiles.map((p) => (
+              <button key={p.id} type="button" aria-pressed={p.id === selectedId}
+                className={`account-baker${p.id === selectedId ? " on" : ""}`}
+                onClick={() => { setSelectedId(p.id); setStatus(""); }}>
+                <span className="monogram" aria-hidden="true">{p.name.trim().charAt(0).toUpperCase()}</span>
+                <span className="account-baker-name">{p.name}</span>
+                <span className="account-baker-meta">{p.claimed ? "log in" : "set a password"}</span>
+              </button>
             ))}
-          </ul>
-        ) : (
-          <p className="account-empty">Nothing checked off yet. Open a recipe, bake it, and tap
-            “I&apos;ve made this” — it will show up here with the date.</p>
-        )}
-      </section>
+          </div>
+          {selected && (
+            <form className="auth-form" onSubmit={(e) => { e.preventDefault(); submitSelected(); }}>
+              <p className="auth-note">{selected.claimed
+                ? `Welcome back, ${selected.name}.`
+                : `First time with a password, ${selected.name}? Set one now — your pantry, favorites, ratings and photos stay exactly as they are.`}</p>
+              <label>Password
+                <input type="password" value={password} autoComplete={selected.claimed ? "current-password" : "new-password"}
+                  onChange={(e) => setPassword(e.target.value)} placeholder="Your password" /></label>
+              {!selected.claimed && (
+                <label>Password again
+                  <input type="password" value={confirm} autoComplete="new-password"
+                    onChange={(e) => setConfirm(e.target.value)} placeholder="Same password again" /></label>)}
+              <button className="btn btn-primary" type="submit" disabled={busy || !password}>
+                {busy ? "One moment…" : selected.claimed ? `Log in as ${selected.name}` : `Set password and log in`}</button>
+            </form>)}
+          <form className="auth-form auth-new" onSubmit={(e) => { e.preventDefault(); register(); }}>
+            <h3>New here?</h3>
+            <label>Your name
+              <input type="text" value={name} autoComplete="name"
+                onChange={(e) => setName(e.target.value)} placeholder="New baker name" /></label>
+            <label>Password
+              <input type="password" value={selected ? "" : password} autoComplete="new-password"
+                onChange={(e) => { setSelectedId(null); setPassword(e.target.value); }}
+                placeholder="At least 8 characters" /></label>
+            <label>Password again
+              <input type="password" value={selected ? "" : confirm} autoComplete="new-password"
+                onChange={(e) => { setSelectedId(null); setConfirm(e.target.value); }}
+                placeholder="Same password again" /></label>
+            <button className="btn btn-primary" type="submit" disabled={busy || !name.trim() || !password}>
+              Create my account</button>
+          </form>
+          {status && <p className="import-status" role="status">{status}</p>}
+        </section>)}
 
+      {!loggedIn && !cloud && (
+        <section className="account-section" aria-labelledby="account-bakers-local">
+          <div className="account-section-head">
+            <h3 id="account-bakers-local">Bakers</h3>
+            <span>Tap a baker to log in</span>
+          </div>
+          <div className="account-bakers">
+            {db.profiles.map((p) => (
+              <button key={p.id} type="button" className="account-baker"
+                onClick={() => onLogInLocal(p.id)}>
+                <span className="monogram" aria-hidden="true">{p.name.trim().charAt(0).toUpperCase()}</span>
+                <span className="account-baker-name">{p.name}</span>
+                <span className="account-baker-meta">log in</span>
+              </button>
+            ))}
+          </div>
+          <form className="account-add" onSubmit={(e) => { e.preventDefault(); addLocal(); }}>
+            <label className="sr-only" htmlFor="new-baker-name">New baker name</label>
+            <input id="new-baker-name" type="text" value={name} onChange={(e) => setName(e.target.value)}
+              placeholder="New baker name" autoComplete="off" />
+            <button className="btn btn-primary" type="submit" disabled={!name.trim()}>Add baker</button>
+          </form>
+        </section>)}
 
-      {db.profiles.length > 1 && (
+      {loggedIn && (
+        <section className="account-section" aria-labelledby="account-bakes">
+          <div className="account-section-head">
+            <h3 id="account-bakes">{me.name}&apos;s bakes</h3>
+            <span>{bakes.length ? "Most recent first" : "Nothing here yet"}</span>
+          </div>
+          {bakes.length ? (
+            <ul className="account-bakes">
+              {bakes.map(({ date, recipe }) => (
+                <li key={recipe!.id}>
+                  <button type="button" onClick={() => onOpen(recipe!.id)}>
+                    <span className="account-bake-title">{recipe!.title}</span>
+                    <span className="account-bake-meta">
+                      {me.ratings[recipe!.id]?.stars ? `${me.ratings[recipe!.id].stars} / 5 · ` : ""}{date}
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="account-empty">Nothing checked off yet. Open a recipe, bake it, and tap
+              “I&apos;ve made this” — it will show up here with the date.</p>
+          )}
+        </section>)}
+
+      <details className="account-settings">
+        <summary>Settings and help</summary>
+        <div className="settings-body">
+          <h4>Rated recipes from around the web</h4>
+          <p>{spoonOn
+            ? "On — Bake today mixes in rated recipes with scores and likes."
+            : "Not switched on yet. Bake today still searches your book, reels, and free recipe sites."}</p>
+          {!spoonOn && (
+            <ol className="settings-steps">
+              <li>Go to spoonacular.com/food-api and make a free account.</li>
+              <li>Copy the API key it gives you.</li>
+              <li>Open the Baking Hub project on Vercel, then Settings, then Environment Variables.</li>
+              <li>Add one named SPOONACULAR_API_KEY and paste the key as its value.</li>
+              <li>Redeploy (Deployments, then the top one, then Redeploy). Rated recipes appear in Bake today on their own.</li>
+            </ol>)}
+          <h4>Timer alerts</h4>
+          <p>Start a timer in baking mode and Baking Hub will ask to send alerts.
+            They arrive while the app is open or in the background. Alerts after
+            fully closing the app are not set up yet.</p>
+          <h4>Install the app</h4>
+          <p>Use your browser menu&apos;s “Install” or “Add to Home Screen” to keep
+            Baking Hub on your home screen. It opens full-screen and works offline.</p>
+          {loggedIn && cloud && (<>
+            <h4>Change password</h4>
+            <form className="auth-form" onSubmit={async (e) => {
+              e.preventDefault();
+              const d = await authCall({ action: "change-password",
+                currentPassword: currentPw, newPassword: newPw });
+              if (d) { setCurrentPw(""); setNewPw(""); setStatus("Password changed. Other devices are signed out."); }
+            }}>
+              <label>Current password
+                <input type="password" value={currentPw} autoComplete="current-password"
+                  onChange={(e) => setCurrentPw(e.target.value)} /></label>
+              <label>New password
+                <input type="password" value={newPw} autoComplete="new-password"
+                  onChange={(e) => setNewPw(e.target.value)} placeholder="At least 8 characters" /></label>
+              <button className="btn" type="submit" disabled={busy || !currentPw || !newPw}>
+                Change password</button>
+            </form>
+            {status && <p className="import-status" role="status">{status}</p>}
+          </>)}
+        </div>
+      </details>
+
+      {loggedIn && cloud && (
         <div className="account-danger">
           <div>
-            <h3>Delete this profile</h3>
-            <p>Removes {me.name}&apos;s pantry, favorites, ratings and photos. This cannot be undone.</p>
+            <h3>Delete my account</h3>
+            <p>Removes your pantry, favorites, ratings and photos. This cannot be undone.</p>
           </div>
-          <button className="btn account-delete" type="button" onClick={() => {
-            if (!window.confirm(`Delete ${me.name}'s profile? This cannot be undone.`)) return;
-            const profiles = db.profiles.filter((p) => p.id !== me.id);
-            setDb({ profiles, activeId: profiles[0].id });
-          }}>Delete profile</button>
-        </div>
-      )}
+          <form className="auth-form delete-form" onSubmit={async (e) => {
+            e.preventDefault();
+            const d = await authCall({ action: "delete-account", password: deletePw });
+            if (d) {
+              setDb({ ...db, profiles: db.profiles.filter((p) => p.id !== me.id),
+                activeId: db.profiles.find((p) => p.id !== me.id)?.id ?? db.activeId });
+              onLogOut();
+            }
+          }}>
+            <label>Your password
+              <input type="password" value={deletePw} autoComplete="current-password"
+                onChange={(e) => setDeletePw(e.target.value)} /></label>
+            <button className="btn account-delete" type="submit" disabled={busy || !deletePw}>
+              Delete account</button>
+          </form>
+        </div>)}
     </div></Backdrop>
   );
 }
@@ -1550,8 +1977,7 @@ function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted }: {
       const res = await fetch("/api/extractor", { method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ url: url.trim() || undefined, text: text.trim() || undefined,
-          photoUrl: photoUrl.trim() || undefined, notes: notes.trim() || undefined,
-          profileId: me.id, profileName: me.name }) });
+          photoUrl: photoUrl.trim() || undefined, notes: notes.trim() || undefined }) });
       const d = await res.json();
       if (!res.ok) { setStatus(d.error ?? "Could not queue that — check the link and try again."); }
       else {

@@ -1,11 +1,10 @@
 import { neon } from "@neondatabase/serverless";
 
 /**
- * Neon Postgres layer — ready, activates automatically once Sabrina connects
- * the Neon database resource in Vercel (adds DATABASE_URL). Until then the
- * app runs in local-profile mode (browser localStorage, clearly labeled,
- * NOT secure auth). Auth plan: Neon Managed Better Auth (or Clerk) on top
- * of these tables — see README. Never fake security before that exists.
+ * Neon Postgres layer — activates when DATABASE_URL exists (connected in
+ * Vercel). Real accounts live in lib/auth.ts: scrypt password hashes on
+ * the bakers row + hashed session tokens. Named profiles created before
+ * passwords existed are claimed in place (same row, no data loss).
  */
 const connectionString = () =>
   process.env.DATABASE_URL ||
@@ -63,10 +62,26 @@ CREATE TABLE IF NOT EXISTS discover_reels (
   search_query TEXT NOT NULL DEFAULT '',
   discovered_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS discover_reels_discovered_idx
-  ON discover_reels (discovered_at DESC);`;
+  ON discover_reels (discovered_at DESC);
+ALTER TABLE bakers ADD COLUMN IF NOT EXISTS password_hash TEXT;
+ALTER TABLE bakers ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
+ALTER TABLE pantry_items ADD COLUMN IF NOT EXISTS expires_on DATE;
+ALTER TABLE pantry_items ADD COLUMN IF NOT EXISTS quantity TEXT DEFAULT '';
+CREATE TABLE IF NOT EXISTS baker_sessions (
+  token_hash TEXT PRIMARY KEY,
+  baker_id TEXT NOT NULL REFERENCES bakers(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  expires_at TIMESTAMPTZ NOT NULL);
+CREATE INDEX IF NOT EXISTS baker_sessions_baker_idx ON baker_sessions (baker_id);
+CREATE TABLE IF NOT EXISTS login_attempts (
+  id SERIAL PRIMARY KEY, ip_hash TEXT NOT NULL, baker_id TEXT NOT NULL,
+  attempted_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS login_attempts_ip_time_idx
+  ON login_attempts (ip_hash, attempted_at);`;
 
 let schemaReady: Promise<void> | null = null;
 export function ensureSchema() {
-  schemaReady ??= (async () => { const q = sql(); for (const stmt of SCHEMA_SQL.split(";").map(s => s.trim()).filter(Boolean)) await q.query(stmt); })();
+  schemaReady ??= (async () => { const q = sql(); for (const stmt of SCHEMA_SQL.split(";").map(s => s.trim()).filter(Boolean)) await q.query(stmt); })()
+    .catch((e) => { schemaReady = null; throw e; });
   return schemaReady;
 }

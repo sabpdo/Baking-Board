@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { cleanReel, insertReels, listReels } from "@/lib/discover";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
+import { sessionBaker } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
@@ -17,17 +18,23 @@ export const dynamic = "force-dynamic";
  *      Vercel, the cron instead appends to lib/discover-seed.json and
  *      pushes — GET merges the seed into Neon on read.
  */
-export async function GET() {
+export async function GET(req: Request) {
   try {
     const { configured, reels } = await listReels();
     const queue: Record<string, string> = {};
     if (dbConfigured()) {
       await ensureSchema();
       const q = sql();
+      // "Added" (done) is public; who queued what is per-account, so
+      // pending/processing only shows for the baker who submitted it.
+      const me = await sessionBaker(req);
       const rows = await q`
-        SELECT url, status FROM extractor_queue
+        SELECT url, status, submitted_by_id FROM extractor_queue
         WHERE url IS NOT NULL ORDER BY created_at DESC LIMIT 300`;
-      for (const r of rows as any[]) if (!(r.url in queue)) queue[r.url] = r.status;
+      for (const r of rows as any[]) {
+        if (r.url in queue) continue;
+        if (r.status === "done" || (me && r.submitted_by_id === me.id)) queue[r.url] = r.status;
+      }
     }
     return NextResponse.json({ configured, count: reels.length, reels, queue });
   } catch (e) {

@@ -17,9 +17,12 @@ export const dynamic = "force-dynamic";
  *    query match, interest tags/categories, pantry coverage, favorites.
  *  - Discovery reels (discover_reels / seed), ranked by query match.
  *  - TheMealDB (free, no key): dessert search. No ratings/times — blank.
- *  - Spoonacular, only when SPOONACULAR_API_KEY is set in Vercel:
- *    complexSearch sorted by popularity, with spoonacularScore/likes
- *    and readyInMinutes when the API returns them.
+ *  - Spoonacular, only when SPOONACULAR_API_KEY is set in Vercel
+ *    (inactive until then; setup steps in README + Bakers > Settings):
+ *    complexSearch sorted by popularity. Its score (0-100) is shown as
+ *    a 0-5 rating and aggregateLikes as likes — Spoonacular does not
+ *    return a review count here, so none is invented. Browsing these
+ *    results never extracts; extraction happens only on "Add recipe".
  *  - Curated source search links as the web fallback (no scraping of
  *    search engines; DuckDuckGo HTML returned nothing usable and
  *    scraping it would breach its terms).
@@ -29,7 +32,7 @@ type Result = {
   id: string; title: string; creator: string; summary: string;
   tags: string[]; imageUrl: string | null; sourceUrl: string | null;
   source: string; timeText: string | null;
-  rating: number | null; ratingCount: number | null; score: number;
+  rating: number | null; ratingCount: number | null; likes: number | null; score: number;
   recipeId?: number;
 };
 
@@ -64,7 +67,7 @@ async function mealDb(q: string): Promise<Result[]> {
           tags: String(m.strTags ?? "").split(",").map((t: string) => t.trim()).filter(Boolean).slice(0, 4),
           imageUrl: m.strMealThumb ?? null,
           sourceUrl: m.strSource || `https://www.themealdb.com/meal/${m.idMeal}`,
-          source: "TheMealDB", timeText: null, rating: null, ratingCount: null, score: 0,
+          source: "TheMealDB", timeText: null, rating: null, ratingCount: null, likes: null, score: 0,
         });
       }
     } catch { /* source down — others still serve */ }
@@ -72,9 +75,9 @@ async function mealDb(q: string): Promise<Result[]> {
   return out;
 }
 
-async function spoonacular(q: string): Promise<Result[]> {
+async function spoonacular(q: string): Promise<{ results: Result[]; status: "off" | "on" | "error" }> {
   const key = process.env.SPOONACULAR_API_KEY;
-  if (!key) return [];
+  if (!key) return { results: [], status: "off" };
   try {
     const params = new URLSearchParams({
       apiKey: key, number: "12", sort: "popularity", addRecipeInformation: "true",
@@ -82,9 +85,9 @@ async function spoonacular(q: string): Promise<Result[]> {
     });
     const res = await fetch(`https://api.spoonacular.com/recipes/complexSearch?${params}`,
       { signal: AbortSignal.timeout(8000) });
-    if (!res.ok) return [];
+    if (!res.ok) return { results: [], status: "error" };
     const d = await res.json();
-    return (d.results ?? []).map((r: any) => ({
+    return { status: "on", results: (d.results ?? []).map((r: any) => ({
       kind: "web" as const, id: `spoon-${r.id}`, title: r.title,
       creator: r.sourceName ?? "Spoonacular",
       summary: String(r.summary ?? "").replace(/<[^>]+>/g, "").slice(0, 220),
@@ -93,10 +96,11 @@ async function spoonacular(q: string): Promise<Result[]> {
       source: "Spoonacular",
       timeText: r.readyInMinutes ? `${r.readyInMinutes} min` : null,
       rating: typeof r.spoonacularScore === "number" ? Math.round(r.spoonacularScore) / 20 : null,
-      ratingCount: typeof r.aggregateLikes === "number" ? r.aggregateLikes : null,
+      ratingCount: null,
+      likes: typeof r.aggregateLikes === "number" ? r.aggregateLikes : null,
       score: 0,
-    }));
-  } catch { return []; }
+    })) };
+  } catch { return { results: [], status: "error" }; }
 }
 
 export async function GET(req: Request) {
@@ -123,7 +127,7 @@ export async function GET(req: Request) {
         title: r.groupLabel || r.title, creator: r.creator, summary: r.summary ?? "",
         tags: (r.tags ?? []).slice(0, 4), imageUrl: r.imageUrl ?? null,
         sourceUrl: r.sourceUrl ?? null, source: "Your recipe book",
-        timeText: r.timeText ?? null, rating: null, ratingCount: null, score,
+        timeText: r.timeText ?? null, rating: null, ratingCount: null, likes: null, score,
         _qm: qm,
       } as Result & { _qm: number };
     })
@@ -141,7 +145,7 @@ export async function GET(req: Request) {
         kind: "reel" as const, id: `reel-${r.shortcode}`, title: r.title,
         creator: r.creator, summary: r.caption, tags: [r.searchQuery].filter(Boolean),
         imageUrl: r.thumbnailUrl ?? null, sourceUrl: r.url,
-        source: "Instagram reel", timeText: null, rating: null, ratingCount: null,
+        source: "Instagram reel", timeText: null, rating: null, ratingCount: null, likes: null,
         score: qm * 10 + interestHits * 3, _qm: qm,
       } as Result & { _qm: number };
     })
@@ -149,9 +153,10 @@ export async function GET(req: Request) {
     .sort((a, b) => b.score - a.score)
     .slice(0, q ? 8 : 8);
 
-  const [meal, spoon] = await Promise.all([mealDb(q), spoonacular(q)]);
+  const [meal, spoonRes] = await Promise.all([mealDb(q), spoonacular(q)]);
+  const spoon = spoonRes.results;
   const web = [...spoon, ...meal]
-    .map((r) => ({ ...r, score: (r.rating ?? 0) * 2 + Math.min(6, (r.ratingCount ?? 0) / 200) }))
+    .map((r) => ({ ...r, score: (r.rating ?? 0) * 2 + Math.min(6, (r.likes ?? 0) / 200) }))
     .sort((a, b) => b.score - a.score)
     .slice(0, 10);
 
@@ -177,6 +182,7 @@ export async function GET(req: Request) {
       saved: saved.length, reels: reelResults.length,
       themealdb: meal.length, spoonacular: spoon.length,
       spoonacularConfigured: Boolean(process.env.SPOONACULAR_API_KEY),
+      spoonacularStatus: spoonRes.status,
     },
     results, searchLinks,
   });

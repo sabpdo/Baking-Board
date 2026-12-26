@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
+import { sessionBaker } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
@@ -8,11 +9,13 @@ export const dynamic = "force-dynamic";
  * processes it into a standardized recipe.
  *
  * GET  /api/extractor            -> { configured, items[], recipes[] }
- *      items: queue rows (newest first, max 100); recipes: result_recipe
- *      of done items, merged into the Recipes grid by the client.
+ *      items: the logged-in baker's own queue rows (guests see none);
+ *      recipes: result_recipe of done items, merged into the Recipes
+ *      grid by the client (finished recipes are public).
  * POST /api/extractor            -> enqueue. Body: { url?, text?,
- *      photoUrl?, notes?, profileId, profileName }. Profile selection
- *      required, URLs validated http(s), 10 submissions/hour/IP.
+ *      photoUrl?, notes? }. Login required (session cookie); the
+ *      submitter is taken from the session, never from the body.
+ *      URLs validated http(s), 10 submissions/hour/IP.
  * PATCH /api/extractor           -> cron processing update. Requires
  *      header x-extractor-token === EXTRACTOR_ADMIN_TOKEN (Vercel env).
  *      Body: { id, status, resultRecipe?, error? }.
@@ -47,7 +50,7 @@ function validUrl(value: unknown): string | null {
 const clip = (v: unknown, max: number) =>
   typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null;
 
-export async function GET() {
+export async function GET(req: Request) {
   if (!dbConfigured()) return NextResponse.json({ configured: false, items: [], recipes: [] });
   try {
     await ensureSchema();
@@ -65,9 +68,10 @@ export async function GET() {
       resultRecipe: r.result_recipe ?? null, error: r.error ?? null,
       createdAt: r.created_at, updatedAt: r.updated_at,
     }));
+    const me = await sessionBaker(req);
     return NextResponse.json({
       configured: true,
-      items,
+      items: me ? items.filter((i) => i.submittedById === me.id) : [],
       recipes: items.filter((i) => i.status === "done" && i.resultRecipe).map((i) => i.resultRecipe),
     });
   } catch (e) {
@@ -77,16 +81,17 @@ export async function GET() {
 
 export async function POST(req: Request) {
   if (!dbConfigured())
-    return NextResponse.json({ configured: false, error: "Neon is not connected yet, so the queue cannot save." }, { status: 503 });
+    return NextResponse.json({ configured: false, error: "Saving is unavailable right now — try again in a little while." }, { status: 503 });
   const ip = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
   if (rateLimited(ip))
     return NextResponse.json({ error: "Too many submissions this hour — try again later." }, { status: 429 });
 
+  const me = await sessionBaker(req);
+  if (!me)
+    return NextResponse.json({ error: "Log in to add recipes to your book." }, { status: 401 });
   const body = await req.json().catch(() => ({}));
-  const profileId = clip(body.profileId, 80);
-  const profileName = clip(body.profileName, 80);
-  if (!profileId || !profileName)
-    return NextResponse.json({ error: "Pick a baker profile first, then submit." }, { status: 400 });
+  const profileId = me.id;
+  const profileName = me.name;
 
   const url = body.url ? validUrl(body.url) : null;
   const photoUrl = body.photoUrl ? validUrl(body.photoUrl) : null;

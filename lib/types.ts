@@ -12,10 +12,16 @@ export interface Recipe {
 export interface Idea { id: number; title: string; creator: string; summary: string; tags: string[]; sourceUrl: string | null; embedUrl: string | null; whyFits: string; imageUrl?: string | null; imageCredit?: string | null }
 export interface BoardData { recipes: Recipe[]; ideas: Idea[]; pantry: string[]; exportedAt?: string }
 export interface Rating { stars: number; review: string }
+/** Per-ingredient pantry detail for use-it-up suggestions. */
+export interface PantryMeta { expires?: string; quantity?: string }
 export interface Profile {
   id: string; name: string; emoji: string;
   pantry: string[]; favs: number[];
   done: Record<number, string>; ratings: Record<number, Rating>;
   photos: Record<number, string[]>; imported?: Recipe[];
+  /** Keyed by cleaned ingredient name; expiry date (yyyy-mm-dd) + amount on hand. */
+  pantryMeta?: Record<string, PantryMeta>;
+  /** True once the profile has a password (claimed); set by the server. */
+  claimed?: boolean;
 }
 export interface ProfileDB { activeId: string; profiles: Profile[] }
