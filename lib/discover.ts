@@ -39,7 +39,9 @@ export async function insertReels(reels: DiscoverReel[]): Promise<number> {
   await ensureSchema();
   const q = sql();
   let added = 0;
-  for (const r of reels.slice(0, 50)) {
+  // Cap covers the full bundled seed (pruned to 200 by the daily cron);
+  // the POST route separately limits incoming batches to 50.
+  for (const r of reels.slice(0, 250)) {
     const rows = await q`
       INSERT INTO discover_reels
         (shortcode, url, embed_url, title, creator, caption, thumbnail_url, search_query)
