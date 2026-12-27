@@ -21,7 +21,7 @@ export async function GET(req: Request) {
     await ensureSchema();
     const me = await sessionBaker(req);
     const q = sql();
-    const [bakers, pantry, favs, done, ratings, photos, imported] = await Promise.all([
+    const [bakers, pantry, favs, done, ratings, photos, imported, extras] = await Promise.all([
       q`SELECT id, name, emoji, (password_hash IS NOT NULL) AS claimed FROM bakers ORDER BY created_at`,
       q`SELECT baker_id, ingredient, expires_on::text AS expires_on, quantity FROM pantry_items`,
       q`SELECT baker_id, recipe_id FROM favorites`,
@@ -29,6 +29,7 @@ export async function GET(req: Request) {
       q`SELECT baker_id, recipe_id, stars, review FROM ratings`,
       q`SELECT baker_id, recipe_id, url FROM bake_photos ORDER BY id`,
       q`SELECT baker_id, recipe FROM imported_recipes ORDER BY recipe_id`,
+      q`SELECT baker_id, data FROM baker_extras`,
     ]);
     const profiles: Profile[] = bakers.map((b: any) => {
       const own = me?.id === b.id;
@@ -45,6 +46,10 @@ export async function GET(req: Request) {
         ratings: Object.fromEntries(ratings.filter((r: any) => r.baker_id === b.id).map((r: any) => [r.recipe_id, { stars: r.stars, review: r.review ?? "" }])),
         imported: own ? imported.filter((r: any) => r.baker_id === b.id).map((r: any) => r.recipe) : [],
         photos: photos.filter((r: any) => r.baker_id === b.id).reduce((m: any, r: any) => ((m[r.recipe_id] ??= []).push(r.url), m), {}),
+        ...(own ? (() => { const x = extras.find((r: any) => r.baker_id === b.id)?.data ?? {};
+          return { checkedIngredients: x.checkedIngredients ?? {},
+            reelCollections: Array.isArray(x.reelCollections) ? x.reelCollections : [],
+            skippedReels: Array.isArray(x.skippedReels) ? x.skippedReels : [] }; })() : {}),
       };
     });
     return NextResponse.json({ configured: true, me, profiles });
@@ -98,6 +103,17 @@ export async function POST(req: Request) {
     for (const url of (urls ?? []).slice(0, 20))
       if (typeof url === "string" && url.length < 2_000_000)
         queries.push(q`INSERT INTO bake_photos (baker_id, recipe_id, url) VALUES (${me.id}, ${Number(id)}, ${url})`);
+  const extras = {
+    checkedIngredients: Object.fromEntries(Object.entries(p.checkedIngredients ?? {}).slice(0, 500)
+      .map(([k, v]) => [k, (Array.isArray(v) ? v : []).filter((x) => typeof x === "string").slice(0, 80).map((x) => x.slice(0, 120))])),
+    reelCollections: (p.reelCollections ?? []).slice(0, 60)
+      .filter((c) => c && typeof c.name === "string")
+      .map((c) => ({ id: String(c.id ?? "").slice(0, 60), name: c.name.slice(0, 80),
+        urls: (Array.isArray(c.urls) ? c.urls : []).filter((u) => typeof u === "string").slice(0, 500) })),
+    skippedReels: (p.skippedReels ?? []).filter((u) => typeof u === "string").slice(0, 1000),
+  };
+  queries.push(q`INSERT INTO baker_extras (baker_id, data) VALUES (${me.id}, ${JSON.stringify(extras)}::jsonb)
+    ON CONFLICT (baker_id) DO UPDATE SET data = EXCLUDED.data`);
   await q.transaction(queries);
   return NextResponse.json({ configured: true, saved: me.id });
 }

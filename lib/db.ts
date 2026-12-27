@@ -77,7 +77,10 @@ CREATE TABLE IF NOT EXISTS login_attempts (
   id SERIAL PRIMARY KEY, ip_hash TEXT NOT NULL, baker_id TEXT NOT NULL,
   attempted_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS login_attempts_ip_time_idx
-  ON login_attempts (ip_hash, attempted_at);`;
+  ON login_attempts (ip_hash, attempted_at);
+CREATE TABLE IF NOT EXISTS baker_extras (
+  baker_id TEXT PRIMARY KEY REFERENCES bakers(id) ON DELETE CASCADE,
+  data JSONB NOT NULL DEFAULT '{}'::jsonb);`;
 
 let schemaReady: Promise<void> | null = null;
 export function ensureSchema() {

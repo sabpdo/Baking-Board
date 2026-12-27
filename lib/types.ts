@@ -14,6 +14,7 @@ export interface BoardData { recipes: Recipe[]; ideas: Idea[]; pantry: string[];
 export interface Rating { stars: number; review: string }
 /** Per-ingredient pantry detail for use-it-up suggestions. */
 export interface PantryMeta { expires?: string; quantity?: string }
+export interface ReelCollection { id: string; name: string; urls: string[] }
 export interface Profile {
   id: string; name: string; emoji: string;
   pantry: string[]; favs: number[];
@@ -21,6 +22,12 @@ export interface Profile {
   photos: Record<number, string[]>; imported?: Recipe[];
   /** Keyed by cleaned ingredient name; expiry date (yyyy-mm-dd) + amount on hand. */
   pantryMeta?: Record<string, PantryMeta>;
+  /** Checked (= have) ingredient names per recipe id; unchecked = grocery list. */
+  checkedIngredients?: Record<number, string[]>;
+  /** Named collections of saved reel URLs (Watch). */
+  reelCollections?: ReelCollection[];
+  /** Reel URLs skipped in Watch (hidden until un-skipped). */
+  skippedReels?: string[];
   /** True once the profile has a password (claimed); set by the server. */
   claimed?: boolean;
 }

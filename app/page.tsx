@@ -43,6 +43,10 @@ function mergeProfile(server: Profile, local?: Profile): Profile {
     favs: [...new Set([...local.favs, ...server.favs])],
     done: { ...local.done, ...server.done },
     ratings: { ...local.ratings, ...server.ratings },
+    checkedIngredients: { ...(local.checkedIngredients ?? {}), ...(server.checkedIngredients ?? {}) },
+    reelCollections: [...(local.reelCollections ?? []),
+      ...(server.reelCollections ?? []).filter((c) => !(local.reelCollections ?? []).some((x) => x.id === c.id))],
+    skippedReels: [...new Set([...(local.skippedReels ?? []), ...(server.skippedReels ?? [])])],
     photos, imported };
 }
 
@@ -100,6 +104,8 @@ export default function Home() {
   const [queueStatus, setQueueStatus] = useState<Record<string, string>>({});
   const [extracted, setExtracted] = useState<Recipe[]>([]);
   const [catOpen, setCatOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [cookbookOpen, setCookbookOpen] = useState(false);
   const [showTags, setShowTags] = useState(false);
   const [cloud, setCloud] = useState(false); // accounts configured on the server
   const [loggedIn, setLoggedIn] = useState(false);
@@ -171,7 +177,9 @@ export default function Home() {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
   }, []);
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { setOpenId(null); setSheet(null); setCatOpen(false); } };
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setSearchOpen((v) => !v); }
+      if (e.key === "Escape") { setOpenId(null); setSheet(null); setCatOpen(false); setSearchOpen(false); setCookbookOpen(false); } };
     const onDown = (e: PointerEvent) => {
       if (!(e.target as HTMLElement).closest(".cat-menu")) setCatOpen(false);
     };
@@ -211,7 +219,7 @@ export default function Home() {
     try { localStorage.setItem(SESSION_KEY, "out"); } catch { /* noop */ }
     // Clear my private data from this device; the account keeps it all.
     if (cloud && meId) setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) =>
-      p.id === meId ? { ...p, pantry: [], pantryMeta: {}, favs: [], done: {}, imported: [] } : p) }));
+      p.id === meId ? { ...p, pantry: [], pantryMeta: {}, favs: [], done: {}, imported: [], checkedIngredients: {}, reelCollections: [], skippedReels: [] } : p) }));
   };
   const requireLogin = () => { setSheet("profile"); };
   const pantry = useMemo(() => new Set(me?.pantry ?? []), [me]);
@@ -298,6 +306,8 @@ export default function Home() {
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
             <input type="search" placeholder="Search flavor, creator, recipe…" value={q} onChange={(e) => setQ(e.target.value)} />
           </label>
+          <button className="btn" onClick={() => setSearchOpen(true)} aria-label="Search recipes, techniques and reels">
+            <Icon name="search" /> Search everything <span className="kbd-hint">Ctrl K</span></button>
           <button className="btn btn-primary" onClick={bakeToday}><Icon name="sparkle" /> Bake today</button>
           <button className={`btn${view === "import" ? " on" : ""}`} onClick={() => setView(view === "import" ? "recipes" : "import")}><Icon name="plus" /> Import a recipe</button>
         </div>
@@ -344,6 +354,7 @@ export default function Home() {
         </div>
         <nav aria-label="Your stuff" className="toolbar-actions">
           <button onClick={() => loggedIn ? setSheet("pantry") : requireLogin()}><Icon name="jar" /> Pantry{loggedIn ? ` (${me.pantry.length})` : ""}</button>
+          <button onClick={() => setCookbookOpen(true)}><Icon name="printer" /> Cookbook</button>
           <button className={favOnly ? "on" : ""} onClick={() => loggedIn ? setFavOnly(!favOnly) : requireLogin()}><HeartIcon filled={favOnly} /> Favorites</button>
           <button className={doneOnly ? "on" : ""} onClick={() => loggedIn ? setDoneOnly(!doneOnly) : requireLogin()}><Icon name="check" /> Done</button>
           <button className={showTags ? "on" : ""} aria-expanded={showTags} onClick={() => setShowTags(!showTags)}><Icon name="sliders" /> {showTags ? "Hide filters" : "More filters"}</button>
@@ -371,6 +382,21 @@ export default function Home() {
       </div></div>
 
       <main>
+        {loggedIn && (() => {
+          const soon = me.pantry.map(cleanIngredient)
+            .map((ing) => ({ ing, exp: me.pantryMeta?.[ing]?.expires }))
+            .filter((x) => x.exp)
+            .map((x) => ({ ...x, days: Math.ceil((new Date(x.exp + "T12:00:00").getTime() - Date.now()) / 86400000) }))
+            .filter((x) => x.days <= 7).sort((a, b) => a.days - b.days);
+          if (!soon.length) return null;
+          return (
+            <button type="button" className="expiry-banner" onClick={() => setSheet("pantry")}>
+              <Icon name="clock" />
+              <span><b>Use soon:</b> {soon.map((x) =>
+                `${x.ing} (${x.days < 0 ? "past its date" : x.days === 0 ? "today" : x.days === 1 ? "tomorrow" : `in ${x.days} days`})`).join(", ")}
+                {" "}— tap for recipes that use {soon.length === 1 ? "it" : "them"} up.</span>
+            </button>);
+        })()}
         {view === "today" ? (
           <BakeTodayPanel me={me} pantry={pantry} loggedIn={loggedIn} recipes={recipesOnly}
             interests={[...new Set(recipesOnly.filter((r) => me.favs.includes(r.id))
@@ -383,7 +409,7 @@ export default function Home() {
           <ImportPanel me={me} updateMe={updateMe}
             onSaved={(id) => { setView("recipes"); setOpenId(id); }} />
         ) : view === "watch" ? (
-          <WatchFeed saved={recipesOnly} onOpen={setOpenId} addState={addState} onAdd={addToBook} loggedIn={loggedIn} />
+          <WatchFeed saved={recipesOnly} onOpen={setOpenId} addState={addState} onAdd={addToBook} loggedIn={loggedIn} me={me} updateMe={updateMe} onRequireLogin={requireLogin} />
         ) : view === "techniques" ? (<>
           <div className="section-head techniques-head">
             <h2>Techniques</h2>
@@ -436,6 +462,11 @@ export default function Home() {
       {sheet === "profile" && <ProfileSheet db={db} setDb={setDb} data={data} loggedIn={loggedIn}
         cloud={cloud} meId={meId} onAuth={onAuth} onLogInLocal={logInLocal} onLogOut={logOut}
         onClose={() => setSheet(null)} onOpen={(id) => { setSheet(null); setOpenId(id); }} />}
+      {searchOpen && <GlobalSearch recipes={recipesOnly} techniques={techniques} ideas={data.ideas}
+        onClose={() => setSearchOpen(false)}
+        onOpenRecipe={(id) => { setSearchOpen(false); setOpenId(id); }}
+        onWatch={() => { setSearchOpen(false); setView("watch"); }} />}
+      {cookbookOpen && <CookbookSheet recipes={recipesOnly} me={me} onClose={() => setCookbookOpen(false)} />}
     </>
   );
 }
@@ -499,11 +530,21 @@ type DiscoverReel = {
   shortcode: string; url: string; embedUrl: string; title: string;
   creator: string; caption: string; thumbnailUrl: string | null; searchQuery: string;
 };
-function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn }: {
+function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onRequireLogin }: {
   saved: Recipe[]; onOpen: (id: number) => void;
   addState: (url: string | null | undefined) => AddState;
   onAdd: (url: string, title?: string) => void; loggedIn: boolean;
+  me: Profile; updateMe: (fn: (p: Profile) => Profile) => void;
+  onRequireLogin: () => void;
 }) {
+  const [collectionFilter, setCollectionFilter] = useState("");
+  const [saveTarget, setSaveTarget] = useState("");
+  const [newCollection, setNewCollection] = useState("");
+  const [drag, setDrag] = useState<{ key: string; dx: number } | null>(null);
+  const [toast, setToast] = useState("");
+  const dragStart = useRef<{ x: number; y: number; key: string } | null>(null);
+  const collections = me.reelCollections ?? [];
+  const skipped = new Set(me.skippedReels ?? []);
   const [tab, setTab] = useState<"discover" | "saved">("discover");
   const [reels, setReels] = useState<DiscoverReel[] | null>(null);
   const [active, setActive] = useState(0);
@@ -535,7 +576,44 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn }: {
         searchQuery: r.category,
       };
     });
-  const items = tab === "discover" ? (reels ?? []) : savedReels;
+  const collectionUrls = new Set(collections.flatMap((c) => c.urls));
+  const savedAll = [...savedReels,
+    ...(reels ?? []).filter((r) => collectionUrls.has(r.url) &&
+      !savedReels.some((x) => x.url === r.url))];
+  const activeCollection = collections.find((c) => c.id === collectionFilter);
+  const items = tab === "discover"
+    ? (reels ?? []).filter((r) => !skipped.has(r.url))
+    : activeCollection
+      ? savedAll.filter((r) => activeCollection.urls.includes(r.url))
+      : savedAll;
+
+  const showToast = (msg: string) => { setToast(msg); setTimeout(() => setToast(""), 2600); };
+  const assignToCollection = (url: string, collectionId: string) => {
+    if (!collectionId) return;
+    updateMe((p) => ({ ...p, reelCollections: (p.reelCollections ?? []).map((c) =>
+      c.id === collectionId && !c.urls.includes(url) ? { ...c, urls: [...c.urls, url] } : c) }));
+  };
+  const saveReel = (r: DiscoverReel, i: number) => {
+    if (!loggedIn) { onRequireLogin(); return; }
+    onAdd(r.url, r.title);
+    assignToCollection(r.url, saveTarget);
+    const name = collections.find((c) => c.id === saveTarget)?.name;
+    showToast(name ? `Saved to ${name}` : "Saved to your recipe book");
+    scrollTo(Math.min(items.length - 1, i + 1));
+  };
+  const skipReel = (r: DiscoverReel) => {
+    if (!loggedIn) { onRequireLogin(); return; }
+    updateMe((p) => ({ ...p, skippedReels: [...new Set([...(p.skippedReels ?? []), r.url])] }));
+    showToast("Skipped — it will not show in Discover again");
+  };
+  const createCollection = () => {
+    const name = newCollection.trim(); if (!name) return;
+    if (!loggedIn) { onRequireLogin(); return; }
+    const id = `c${Date.now().toString(36)}`;
+    updateMe((p) => ({ ...p, reelCollections: [...(p.reelCollections ?? []), { id, name, urls: [] }] }));
+    setNewCollection(""); setSaveTarget(id); setCollectionFilter(id);
+    showToast(`Collection “${name}” created — saves will go there`);
+  };
 
   useEffect(() => { setActive(0); setPausedFor(null); feedRef.current?.scrollTo({ top: 0 }); }, [tab]);
   useEffect(() => {
@@ -567,8 +645,32 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn }: {
             <Icon name="bookmark" /> Your saves</button>
         </div>
         <p className="watch-note">{tab === "discover"
-          ? "New baking reels every day. Tap one to play; add the ones you love."
-          : "Reels from your recipe book."}</p>
+          ? "Swipe right (or tap Save) to keep a reel, swipe left to skip it. Tap a reel to play."
+          : "Reels from your recipe book and your collections."}</p>
+        <div className="collection-bar" aria-label="Reel collections">
+          <button type="button" className={`chip-btn${!collectionFilter ? " on" : ""}`}
+            onClick={() => { setCollectionFilter(""); setSaveTarget(""); }}>All saves</button>
+          {collections.map((c) => (
+            <button key={c.id} type="button"
+              className={`chip-btn${collectionFilter === c.id ? " on" : ""}`}
+              onClick={() => { setCollectionFilter(c.id); setSaveTarget(c.id); if (tab === "discover") showToast(`Saves will go to ${c.name}`); }}>
+              {c.name} <span className="n">{c.urls.length}</span></button>))}
+          {activeCollection && (
+            <button type="button" className="chip-btn danger-chip" onClick={() => {
+              updateMe((p) => ({ ...p, reelCollections: (p.reelCollections ?? []).filter((c) => c.id !== activeCollection.id) }));
+              setCollectionFilter(""); setSaveTarget("");
+            }}>Delete “{activeCollection.name}”</button>)}
+          <form className="collection-new" onSubmit={(e) => { e.preventDefault(); createCollection(); }}>
+            <input type="text" value={newCollection} onChange={(e) => setNewCollection(e.target.value)}
+              placeholder="New collection, e.g. Weekend bakes" aria-label="New collection name" />
+            <button type="submit" className="btn"><Icon name="plus" /> Create</button>
+          </form>
+          {(me.skippedReels?.length ?? 0) > 0 && tab === "discover" && (
+            <button type="button" className="chip-btn" onClick={() =>
+              updateMe((p) => ({ ...p, skippedReels: [] }))}>
+              Bring back {me.skippedReels!.length} skipped</button>)}
+        </div>
+        {toast && <p className="watch-toast" role="status">{toast}</p>}
       </div>
       {tab === "discover" && reels === null ? (
         <div className="empty-state"><BakingTraceInline label="Finding reels" /><p>Finding today&apos;s reels…</p></div>
@@ -580,6 +682,10 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn }: {
           onKeyDown={(e) => {
             if (e.key === "ArrowDown") { e.preventDefault(); scrollTo(Math.min(items.length - 1, active + 1)); }
             if (e.key === "ArrowUp") { e.preventDefault(); scrollTo(Math.max(0, active - 1)); }
+            if (tab === "discover" && items[active]) {
+              if (e.key === "ArrowRight") { e.preventDefault(); saveReel(items[active], active); }
+              if (e.key === "ArrowLeft") { e.preventDefault(); skipReel(items[active]); }
+            }
           }}>
           {items.map((r, i) => {
             const state = addState(r.url);
@@ -590,7 +696,32 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn }: {
             return (
               <article key={r.shortcode} data-i={i}
                 className={`reel${isActive ? " active" : ""}${showPlayer ? " playing" : ""}`}
-                aria-label={r.title}>
+                aria-label={r.title}
+                style={drag?.key === reelKey ? { transform: `translateX(${drag.dx}px)` } : undefined}
+                onPointerDown={(e) => {
+                  if (tab !== "discover") return;
+                  if ((e.target as HTMLElement).closest("button,a,select,input,iframe")) return;
+                  dragStart.current = { x: e.clientX, y: e.clientY, key: reelKey };
+                }}
+                onPointerMove={(e) => {
+                  const st = dragStart.current;
+                  if (!st || st.key !== reelKey) return;
+                  const dx = e.clientX - st.x, dy = e.clientY - st.y;
+                  if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.4)
+                    setDrag({ key: reelKey, dx: Math.max(-160, Math.min(160, dx)) });
+                }}
+                onPointerUp={(e) => {
+                  const st = dragStart.current; dragStart.current = null; setDrag(null);
+                  if (!st || st.key !== reelKey || tab !== "discover") return;
+                  const dx = e.clientX - st.x;
+                  if (dx > 90) saveReel(r, i);
+                  else if (dx < -90) skipReel(r);
+                }}
+                onPointerCancel={() => { dragStart.current = null; setDrag(null); }}>
+                {drag?.key === reelKey && drag.dx > 24 && (
+                  <span className="swipe-badge save"><Icon name="bookmark" filled /> Save</span>)}
+                {drag?.key === reelKey && drag.dx < -24 && (
+                  <span className="swipe-badge skip"><Icon name="x" /> Skip</span>)}
                 <div className="reel-media">
                   {showPlayer
                     ? <iframe key={reelKey}
@@ -616,8 +747,34 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn }: {
                   <p className="reel-creator">{r.creator}</p>
                   <h3>{r.title}</h3>
                   {r.caption && r.caption !== r.title && <p className="reel-caption">{r.caption}</p>}
-                  <AddToBookButton url={r.url} title={r.title} state={state} onAdd={onAdd} />
-                  {!loggedIn && state === "add" && <span className="reel-login-note">Log in to add</span>}
+                  <div className="reel-actions">
+                    {tab === "discover" ? (<>
+                      <button type="button" className="add-book-btn reel-skip-btn"
+                        onClick={() => skipReel(r)}><Icon name="x" /> Skip</button>
+                      <button type="button" className="add-book-btn" disabled={state === "queued"}
+                        onClick={() => saveReel(r, i)}>
+                        <Icon name={state === "add" ? "bookmark" : "check"} filled={state !== "add"} />
+                        {state === "added" ? "In your book" : state === "queued" ? "Queued" : "Save reel"}</button>
+                    </>) : (
+                      <AddToBookButton url={r.url} title={r.title} state={state} onAdd={onAdd} />)}
+                    {collections.length > 0 && (
+                      <label className="reel-collection-pick">Collection
+                        <select aria-label={`Collection for ${r.title}`}
+                          value={collections.find((c) => c.urls.includes(r.url))?.id ?? ""}
+                          onChange={(e) => {
+                            const id = e.target.value;
+                            if (!loggedIn) { onRequireLogin(); return; }
+                            updateMe((p) => ({ ...p, reelCollections: (p.reelCollections ?? []).map((c) => ({
+                              ...c, urls: c.id === id
+                                ? [...new Set([...c.urls, r.url])]
+                                : c.urls.filter((u) => u !== r.url) })) }));
+                            if (id) showToast(`Added to ${collections.find((c) => c.id === id)?.name}`);
+                          }}>
+                          <option value="">None</option>
+                          {collections.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                        </select></label>)}
+                  </div>
+                  {!loggedIn && state === "add" && <span className="reel-login-note">Log in to save reels and collections</span>}
                 </div>
                 <div className="reel-rail">
                   <button type="button" className="rail-btn" aria-pressed={isPaused}
@@ -652,7 +809,8 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn }: {
           })}
         </div>)}
       <p className="watch-footnote">Tap a reel to play or pause it in Instagram&apos;s player.
-        Use the arrows to move between reels; the pause button stops a reel completely.</p>
+        Swipe right on the title area to save, left to skip — or use the Save and Skip
+        buttons, or the left and right arrow keys. Up and down move between reels.</p>
     </section>
   );
 }
@@ -850,10 +1008,12 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
     <article className={`card${revealed ? " revealed" : ""}`} tabIndex={0} role="button"
       aria-label={r.title} aria-expanded={revealed}
       onClick={() => {
-        // Touch: first tap reveals the hover preview, second tap opens.
+        // Touch: first tap (or long-press) reveals time/difficulty/source,
+        // second tap opens.
         if (window.matchMedia("(hover: none)").matches && !revealed) { setRevealed(true); return; }
         onOpen();
       }}
+      onContextMenu={(e) => { if (window.matchMedia("(hover: none)").matches) { e.preventDefault(); setRevealed(true); } }}
       onKeyDown={(e) => { if (e.key === "Enter") onOpen(); }}>
       <div className={`media${r.embedUrl || r.imageUrl ? "" : " noembed"}`}>
         {r.imageUrl
@@ -870,19 +1030,23 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
           <span className="image-credit">Photo: {(() => { try { return new URL(r.sourceUrl).hostname.replace(/^www\./, ""); } catch { return r.creator; } })()}</span>)}
         <span className="media-fade" aria-hidden="true" />
         <span className="card-hover-preview" aria-hidden="true">
+          <span className="card-hover-meta">
+            {r.timeText && <span><Icon name="clock" /> {r.timeText}</span>}
+            <span>{difficultyOf(r)}</span>
+            <span>{sourceLabel(r)}</span>
+          </span>
           <span className="card-hover-summary">{r.summary}</span>
-          <span className="card-hover-tags">{r.tags.slice(0, 5).map((t) => <span key={t}>{t}</span>)}</span>
-          <span className="card-hover-open">Open recipe</span>
+          <span className={`card-hover-need${miss.length ? "" : " ok"}`}>{miss.length
+            ? `Need: ${miss.slice(0, 4).join(", ")}${miss.length > 4 ? ` +${miss.length - 4} more` : ""}`
+            : "Can make now"}</span>
+          <span className="card-hover-open">{revealed ? "Tap again to open" : "Open recipe"}</span>
         </span>
       </div>
-      <div className="body">
+      <div className="body card-body-slim">
         <h3>{r.groupLabel && group.length > 1 ? r.groupLabel : r.title}</h3>
-        <p className="meta">{r.creator}{r.timeText ? ` · ${r.timeText}` : ""}</p>
-        {rating && <p className="stars"><Stars value={Math.round(rating.avg)} /> <span className="who">{rating.avg.toFixed(1)} ({rating.n})</span></p>}
-        <p className="summary">{r.summary}</p>
-        <p className={`need${miss.length ? "" : " ok"}`}>{miss.length
-          ? `Need: ${miss.slice(0, 4).join(", ")}${miss.length > 4 ? ` +${miss.length - 4} more` : ""}` : "Can make now"}</p>
-        <div className="chips">{r.tags.slice(0, 4).map((t) => <span key={t} className="chip">{t}</span>)}</div>
+        <p className="meta card-meta-min">{r.creator}
+          {r.timeText ? ` · ${r.timeText}` : ""} · {difficultyOf(r)}
+          {rating ? ` · ${rating.avg.toFixed(1)} stars` : ""}</p>
       </div>
     </article>
   );
@@ -907,7 +1071,31 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
   updateMe: (fn: (p: Profile) => Profile) => void; loggedIn: boolean;
   onRequireLogin: () => void; onSwitch: (id: number) => void; onClose: () => void;
 }) {
-  const [scale, setScale] = useState(1); const [checked, setChecked] = useState<Set<number>>(new Set());
+  const [scale, setScale] = useState(1);
+  // Checked = "I have it", unchecked = on the grocery list. Starts from
+  // what you saved last time, or from your pantry the first time.
+  const detail0 = r.ingredientsDetail?.length ? r.ingredientsDetail
+    : r.ingredients.map((name) => ({ amount: null, name }));
+  const [checked, setChecked] = useState<Set<string>>(() => {
+    const saved = me.checkedIngredients?.[r.id];
+    if (saved) return new Set(saved);
+    const missing = new Set(missingIngredients(r.ingredients, pantry));
+    return new Set(detail0.map((d) => cleanIngredient(d.name)).filter((n) => n && !missing.has(n)));
+  });
+  const [modalTimers, setModalTimers] = useState<{ id: number; label: string; left: number }[]>([]);
+  useEffect(() => {
+    if (!modalTimers.some((t) => t.left > 0)) return;
+    const iv = setInterval(() => setModalTimers((ts) => ts.map((t) => {
+      if (t.left === 1) { speakText(`${t.label} timer done!`, 1); notifyTimerDone(t.label); }
+      return { ...t, left: Math.max(0, t.left - 1) };
+    })), 1000);
+    return () => clearInterval(iv);
+  }, [modalTimers.length]); // eslint-disable-line
+  const startModalTimer = (sec: number, label: string) => {
+    try { if ("Notification" in window && Notification.permission === "default")
+      Notification.requestPermission().catch(() => {}); } catch { /* in-page only */ }
+    setModalTimers((ts) => [...ts, { id: Date.now() + Math.random(), label, left: sec }]);
+  };
   const [baking, setBaking] = useState(false);
   const [reviewEdit, setReviewEdit] = useState(false);
   const [draftStars, setDraftStars] = useState(0);
@@ -916,8 +1104,20 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
   const [confirm, setConfirm] = useState<null | { kind: "review" } | { kind: "photo"; index: number }>(null);
   const [metric, setMetric] = useState(false); const [copied, setCopied] = useState(false);
   const [activeStep, setActiveStep] = useState<number | null>(null);
-  const miss = missingIngredients(r.ingredients, pantry);
-  const detail = r.ingredientsDetail?.length ? r.ingredientsDetail : r.ingredients.map((name) => ({ amount: null, name }));
+  const detail = detail0;
+  // Grocery list = everything not checked off, in recipe order.
+  const miss = [...new Set(detail.map((d) => cleanIngredient(d.name))
+    .filter((n) => n && !checked.has(n)))];
+  const saveChecked = (next: Set<string>) => {
+    setChecked(next);
+    if (loggedIn) updateMe((p) => ({ ...p,
+      checkedIngredients: { ...(p.checkedIngredients ?? {}), [r.id]: [...next] } }));
+  };
+  const toggleIngredient = (name: string) => {
+    const next = new Set(checked);
+    if (next.has(name)) next.delete(name); else next.add(name);
+    saveChecked(next);
+  };
   const rating = avgRating(db, r.id);
   const toggleDone = () => updateMe((p) => {
     const done = { ...p.done }; if (done[r.id]) delete done[r.id]; else done[r.id] = new Date().toISOString().slice(0, 10);
@@ -1044,15 +1244,19 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
               <button className={metric ? "on" : ""} onClick={() => setMetric(true)}>Metric</button>
             </span>
           </h3>
-          {checked.size > 0 && <p className="ing-progress no-print">{checked.size} of {detail.length} gathered
-            <button onClick={() => setChecked(new Set())}>reset</button></p>}
+          <p className="ing-progress no-print">{checked.size} of {detail.length} have it
+            {" · "}{miss.length} on your grocery list
+            <button onClick={() => saveChecked(new Set(detail.map((d) => cleanIngredient(d.name)).filter(Boolean)))}>I have everything</button>
+            <button onClick={() => saveChecked(new Set())}>reset</button></p>
+          <p className="ing-hint no-print">Check what you have — anything left unchecked stays on your grocery list below{loggedIn ? ", saved for next time" : ""}.</p>
           <ul className="ingredients">
             {detail.map((ing, i) => { const d = displayIngredient(ing.name);
               const amt = ing.amount ? scaleAmount(ing.amount, scale) : null; return (
-              <li key={i} className={checked.has(i) ? "done" : ""}>
+              <li key={i} className={checked.has(cleanIngredient(ing.name)) ? "done" : ""}>
                 <label>
-                  <input type="checkbox" checked={checked.has(i)} onChange={() =>
-                    setChecked((prev) => { const n = new Set(prev); if (n.has(i)) n.delete(i); else n.add(i); return n; })} />
+                  <input type="checkbox" checked={checked.has(cleanIngredient(ing.name))}
+                    aria-label={`I have ${displayIngredient(ing.name).name}`}
+                    onChange={() => toggleIngredient(cleanIngredient(ing.name))} />
                   <span>{amt && <span className="amt">{metric ? toMetric(amt) : amt} </span>}
                     {d.name}{d.note && <span className="note">, {d.note}</span>}</span>
                 </label>
@@ -1060,7 +1264,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
           </ul>
           <div className={`need-box${miss.length ? "" : " ok"}`}>
             {miss.length
-              ? <><b>Need to get</b><span>{miss.join(", ")}</span>
+              ? <><b>Your grocery list</b><span>{miss.join(", ")}</span>
                   <span className="grocery-actions no-print">
                     <button className="copy-btn" onClick={copyList}>{copied ? "Copied" : "Copy grocery list"}</button>
                     <button className="copy-btn" onClick={() => downloadPdf("grocery-list", `${r.title} — grocery list`, [
@@ -1070,16 +1274,30 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                       { text: `Source: ${r.creator}${r.sourceUrl ? ` · ${r.sourceUrl}` : ""}`, size: 10 },
                     ])}>Download PDF</button>
                   </span></>
-              : <b>You have everything in your pantry</b>}
+              : <b>You have everything — grocery list is empty</b>}
           </div>
         </aside>
 
         <section className="method-col">
           <h3>Method</h3>
-          <p className="method-hint no-print">Select a step to highlight it — arrow keys move, one at a time.</p>
+          <p className="method-hint no-print">Select a step to highlight it — arrow keys move. Tap a time in any step to start a timer.</p>
+          {modalTimers.length > 0 && (
+            <div className="timer-row modal-timers no-print" aria-live="polite">
+              {modalTimers.map((t) => (
+                <span key={t.id} className={`timer-clock${t.left === 0 ? " done" : ""}`}>
+                  <Icon name="clock" /> {t.left === 0 ? `${t.label} done!`
+                    : `${t.label} · ${Math.floor(t.left / 60)}:${String(t.left % 60).padStart(2, "0")}`}
+                  <button className="timer-x" aria-label="Clear timer"
+                    onClick={() => setModalTimers((ts) => ts.filter((x) => x.id !== t.id))}><Icon name="x" /></button>
+                </span>))}
+            </div>)}
           {activeStep !== null && (
             <div className="step-bar no-print">
               <span>Step {activeStep + 1} of {r.method.length}</span>
+              <span className="step-progress" role="progressbar" aria-valuenow={activeStep + 1}
+                aria-valuemin={1} aria-valuemax={r.method.length}
+                aria-label={`Step ${activeStep + 1} of ${r.method.length}`}>
+                <i style={{ width: `${((activeStep + 1) / r.method.length) * 100}%` }} /></span>
               <button className="icon-btn" disabled={activeStep === 0}
                 onClick={() => setActiveStep(activeStep - 1)}>← Prev</button>
               <button className="icon-btn" disabled={activeStep === r.method.length - 1}
@@ -1094,7 +1312,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                 className={activeStep === i ? "active" : ""}
                 onClick={() => setActiveStep(activeStep === i ? null : i)}
                 onKeyDown={(e) => { if (e.key === "Enter") setActiveStep(activeStep === i ? null : i); }}>
-                {s}</li>))}
+                <StepText text={s} onTimer={startModalTimer} /></li>))}
           </ol>
           {r.notes && (
             <section className="notes-box" aria-label="Notes">
@@ -1233,24 +1451,35 @@ function BakingMode({ recipe: r, onExit, initialStep = 0 }: { recipe: Recipe; on
     } catch { /* notifications unsupported here */ }
     setTimers((ts) => [...ts, { id: Date.now() + Math.random(), label: label ?? `Step ${step + 1}`, left: mins * 60 }]);
   };
+  const addTimerSec = (sec: number, label: string) => {
+    try { if ("Notification" in window && Notification.permission === "default")
+      Notification.requestPermission().catch(() => {}); } catch { /* in-page only */ }
+    setTimers((ts) => [...ts, { id: Date.now() + Math.random(),
+      label: `Step ${step + 1} · ${label}`, left: sec }]);
+  };
   const speak = () => speakText(`Step ${step + 1}. ${r.method[step]}`, rate);
   const go = (n: number) => { setStep(n);
     if (autoRead) speakText(`Step ${n + 1}. ${r.method[n]}`, rate); else stopSpeaking(); };
-  const minsInStep = [...r.method[step].matchAll(/(\d+)\s*(?:-|–|to)?\s*\d*\s*(minutes?|mins?|hours?|hrs?)\b/gi)]
-    .map((m) => Math.min(180, parseInt(m[1]) * (/h/i.test(m[2]) ? 60 : 1))).filter((n) => n > 0);
-  const timerMins = [...new Set(minsInStep)].slice(0, 3);
+  const secsInStep = [...r.method[step].matchAll(DURATION_RE)]
+    .map(durationSeconds).filter((n) => n >= 10);
+  const timerSecs = [...new Set(secsInStep)].slice(0, 3);
   return (
     <div className="bake-mode">
       <button className="btn bake-exit" onClick={onExit}>← Exit baking mode</button>
       <h2>{r.title}</h2>
-      <p className="step-count">Step {step + 1} of {r.method.length}</p>
-      <div className="progress"><i style={{ width: `${((step + 1) / r.method.length) * 100}%` }} /></div>
-      <p className="step">{r.method[step]}</p>
+      <p className="step-count">Step {step + 1} of {r.method.length}
+        <span className="step-count-pct"> · {Math.round(((step + 1) / r.method.length) * 100)}%</span></p>
+      <div className="progress" role="progressbar" aria-valuenow={step + 1} aria-valuemin={1}
+        aria-valuemax={r.method.length} aria-label={`Step ${step + 1} of ${r.method.length}`}>
+        <i style={{ width: `${((step + 1) / r.method.length) * 100}%` }} /></div>
+      <p className="step"><StepText text={r.method[step]} onTimer={addTimerSec} /></p>
+      {timerSecs.length > 0 && <p className="timer-hint">Tap a time in the step, or start one here:</p>}
       <div className="timer-row">
-        {timerMins.map((m) => <button key={m} className="btn" onClick={() => addTimer(m)}>Start {m} min timer</button>)}
+        {timerSecs.map((sec) => <button key={sec} className="btn" onClick={() => addTimerSec(sec, fmtDuration(sec))}>
+          <Icon name="clock" /> Start {fmtDuration(sec)} timer</button>)}
         {timers.map((t) => (
           <span key={t.id} className={`timer-clock${t.left === 0 ? " done" : ""}`}>
-            {t.left === 0 ? `${t.label} done!` : `${t.label} ${Math.floor(t.left / 60)}:${String(t.left % 60).padStart(2, "0")}`}
+            {t.left === 0 ? `${t.label} done!` : `${t.label} ${t.left >= 3600 ? `${Math.floor(t.left / 3600)}:${String(Math.floor((t.left % 3600) / 60)).padStart(2, "0")}:${String(t.left % 60).padStart(2, "0")}` : `${Math.floor(t.left / 60)}:${String(t.left % 60).padStart(2, "0")}`}`}
             <button className="timer-x" aria-label="Clear timer"
               onClick={() => setTimers((ts) => ts.filter((x) => x.id !== t.id))}><Icon name="x" /></button>
           </span>))}
@@ -1560,6 +1789,145 @@ function ImportPanel({ me, updateMe, onSaved }: {
   );
 }
 
+/* ---------- pantry scan: receipt / shelf photo, read on this device ---------- */
+type ScanCandidate = { name: string; known: boolean; keep: boolean };
+const RECEIPT_JUNK = /\b(total|subtotal|tax|change|cash|card|visa|mastercard|amex|debit|credit|balance|receipt|store|thank|welcome|member|savings|discount|coupon|refund|tender|approved|auth|terminal|register|cashier|phone|www\.|http|order|invoice|qty|price|amount|due|paid|points|rewards)\b/i;
+function parseScanText(text: string, known: Set<string>): ScanCandidate[] {
+  const out = new Map<string, ScanCandidate>();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine
+      .replace(/[$£€]\s?\d+[.,]\d{2}/g, " ")
+      .replace(/\b\d{5,}\b/g, " ")
+      .replace(/^\s*\d+\s*[x×]\s*/i, " ")
+      .replace(/[^a-zA-ZÀ-ÿ'&\- ]/g, " ")
+      .replace(/\s+/g, " ").trim().toLowerCase();
+    if (line.length < 3 || line.length > 48 || RECEIPT_JUNK.test(line)) continue;
+    if (!/[a-z]{3}/.test(line)) continue;
+    // Prefer a known baking ingredient mentioned in the line.
+    let matched: string | null = null;
+    for (const k of known) if (k.length >= 3 && line.includes(k) &&
+      (!matched || k.length > matched.length)) matched = k;
+    const name = matched ?? cleanIngredient(line);
+    if (!name || name.length < 3 || out.has(name)) continue;
+    out.set(name, { name, known: Boolean(matched), keep: Boolean(matched) });
+    if (out.size >= 40) break;
+  }
+  return [...out.values()];
+}
+function PantryScan({ data, me, updateMe }: {
+  data: BoardData; me: Profile; updateMe: (fn: (p: Profile) => Profile) => void;
+}) {
+  const [photoUrl, setPhotoUrl] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [status, setStatus] = useState("");
+  const [candidates, setCandidates] = useState<ScanCandidate[] | null>(null);
+  const [rawText, setRawText] = useState("");
+  const [manual, setManual] = useState("");
+  const [showRaw, setShowRaw] = useState(false);
+  const known = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of data.recipes) for (const i of r.ingredients) {
+      const c = cleanIngredient(i); if (c) set.add(c);
+    }
+    return set;
+  }, [data]);
+  const scan = async (file: File) => {
+    setPhotoUrl((prev) => { if (prev) URL.revokeObjectURL(prev); return URL.createObjectURL(file); });
+    setBusy(true); setProgress(0); setCandidates(null); setRawText("");
+    setStatus("Reading your photo on this device… the first scan takes a little longer.");
+    try {
+      const { default: Tesseract } = await import("tesseract.js");
+      const result = await Tesseract.recognize(file, "eng", {
+        logger: (m: { status: string; progress: number }) => {
+          if (m.status === "recognizing text") setProgress(Math.round(m.progress * 100));
+        },
+      });
+      const text = result.data.text ?? "";
+      setRawText(text);
+      const found = parseScanText(text, known);
+      setCandidates(found);
+      setStatus(found.length
+        ? `Found ${found.length} possible item${found.length === 1 ? "" : "s"}. Check the ones to add — nothing is added until you tap Add.`
+        : "Could not read any items from that photo. Try a straighter, brighter photo, or type the items below.");
+    } catch {
+      setStatus("Reading the photo did not work here. Your photo is kept above — type or paste the items below instead.");
+      setCandidates([]);
+    }
+    setBusy(false);
+  };
+  const addPicked = () => {
+    const picked = (candidates ?? []).filter((c) => c.keep && c.name.trim())
+      .map((c) => cleanIngredient(c.name)).filter(Boolean);
+    if (!picked.length) return;
+    updateMe((p) => ({ ...p, pantry: [...new Set([...p.pantry, ...picked])] }));
+    setStatus(`Added ${picked.length} item${picked.length === 1 ? "" : "s"} to your pantry.`);
+    setCandidates(null); setManual("");
+  };
+  return (
+    <section className="pantry-scan" aria-label="Scan a receipt or photo">
+      <h3 className="pantry-subhead">Scan a receipt or pantry photo</h3>
+      <p className="pantry-note">Take or choose a photo and Baking Hub reads the words
+        on this device, then shows you a list to check. Nothing is added until you confirm.</p>
+      <div className="pantry-scan-actions">
+        <label className="btn upload-label">
+          <Icon name="camera" /> {busy ? "Reading…" : "Choose a photo"}
+          <input type="file" accept="image/*" capture="environment" className="sr-only-file"
+            aria-label="Choose a receipt or pantry photo" disabled={busy}
+            onChange={(e) => { const f = e.target.files?.[0]; if (f) scan(f); e.target.value = ""; }} />
+        </label>
+        {busy && <span className="scan-progress" role="status">
+          <span className="step-progress"><i style={{ width: `${progress}%` }} /></span>
+          Reading… {progress}%</span>}
+      </div>
+      {photoUrl && (
+        /* eslint-disable-next-line @next/next/no-img-element */
+        <img src={photoUrl} alt="Your receipt or pantry photo" className="scan-preview" />)}
+      {status && <p className="pantry-note" role="status">{status}</p>}
+      {candidates && candidates.length > 0 && (
+        <>
+          <ul className="scan-candidates">
+            {candidates.map((c, i) => (
+              <li key={`${c.name}-${i}`}>
+                <label>
+                  <input type="checkbox" checked={c.keep}
+                    aria-label={`Add ${c.name} to pantry`}
+                    onChange={() => setCandidates((prev) => prev!.map((x, j) =>
+                      j === i ? { ...x, keep: !x.keep } : x))} />
+                  <input type="text" value={c.name} aria-label="Item name"
+                    onChange={(e) => setCandidates((prev) => prev!.map((x, j) =>
+                      j === i ? { ...x, name: e.target.value } : x))} />
+                </label>
+                <span className="meta">{c.known ? "in your recipes" : "check the spelling"}
+                  {me.pantry.map(cleanIngredient).includes(cleanIngredient(c.name)) ? " · already in pantry" : ""}</span>
+              </li>))}
+          </ul>
+          <button type="button" className="btn btn-primary" onClick={addPicked}
+            disabled={!(candidates ?? []).some((c) => c.keep)}>
+            <Icon name="check" /> Add checked items to pantry</button>
+        </>)}
+      {rawText && (
+        <p className="pantry-note">
+          <button type="button" className="clear-filters" onClick={() => setShowRaw(!showRaw)}>
+            {showRaw ? "Hide" : "Show"} everything read from the photo</button>
+          {showRaw && <span className="scan-raw">{rawText}</span>}
+        </p>)}
+      <form className="pantry-manual" onSubmit={(e) => {
+        e.preventDefault();
+        const found = parseScanText(manual, known)
+          .map((c) => ({ ...c, keep: true }));
+        setCandidates(found);
+        setStatus(found.length ? "Check the list, then tap Add."
+          : "Type one item per line, then tap Make my list.");
+      }}>
+        <label className="field-label">Or type / paste items, one per line
+          <textarea value={manual} onChange={(e) => setManual(e.target.value)} rows={3}
+            placeholder={"butter\nbrown sugar\nvanilla extract"} /></label>
+        <button type="submit" className="btn">Make my list</button>
+      </form>
+    </section>);
+}
+
 function PantrySheet({ data, me, recipes, updateMe, onClose, onOpen }: {
   data: BoardData; me: Profile; recipes: Recipe[];
   updateMe: (fn: (p: Profile) => Profile) => void;
@@ -1595,6 +1963,7 @@ function PantrySheet({ data, me, recipes, updateMe, onClose, onOpen }: {
       <button className="btn" onClick={onClose}>← Back</button>
       <h2 style={{ fontFamily: "Fraunces,serif" }}>{me.name}&apos;s pantry</h2>
       <p>Tap what you have at home — cards update with what you still need to get. ({me.pantry.length} items)</p>
+      <PantryScan data={data} me={me} updateMe={updateMe} />
 
       {soon.length > 0 && (
         <p className="pantry-soon" role="status">
@@ -1985,6 +2354,248 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
         </div>)}
     </div></Backdrop>
   );
+}
+
+/* ---------- helpers: difficulty, source, step timers ---------- */
+function difficultyOf(r: Recipe): string {
+  const score = r.method.length + Math.ceil(r.ingredients.length / 3);
+  return score <= 9 ? "Easy" : score <= 16 ? "Moderate" : "A project";
+}
+function sourceLabel(r: Recipe): string {
+  if (r.sourceUrl) { try { return new URL(r.sourceUrl).hostname.replace(/^www\./, ""); } catch { /* fall through */ } }
+  return r.creator;
+}
+/** Durations written in a step: "25 minutes", "2-3 minutes" (uses the
+ *  longer end), "1 hour", "30 seconds", "1 hour 15 minutes". */
+const DURATION_RE = /(\d+(?:\.\d+)?)\s*(?:-|–|to)\s*(\d+(?:\.\d+)?)\s*(hours?|hrs?|minutes?|mins?|seconds?|secs?)\b|(\d+(?:\.\d+)?)\s*(hours?|hrs?|minutes?|mins?|seconds?|secs?)\b/gi;
+function durationSeconds(m: RegExpMatchArray): number {
+  const unit = (m[3] ?? m[5] ?? "").toLowerCase();
+  const mult = unit.startsWith("h") ? 3600 : unit.startsWith("s") ? 1 : 60;
+  const n = m[2] ? parseFloat(m[2]) : parseFloat(m[4]);
+  return Math.min(6 * 3600, Math.round(n * mult));
+}
+function fmtDuration(sec: number): string {
+  if (sec < 60) return `${sec} sec`;
+  if (sec % 3600 === 0) return `${sec / 3600} hr`;
+  if (sec > 3600) return `${Math.floor(sec / 3600)} hr ${Math.round((sec % 3600) / 60)} min`;
+  return `${Math.round(sec / 60)} min`;
+}
+/** Step text with each written duration as a tap-to-start timer. */
+function StepText({ text, onTimer }: { text: string; onTimer?: (sec: number, label: string) => void }) {
+  const parts: React.ReactNode[] = [];
+  let last = 0; let k = 0;
+  for (const m of text.matchAll(DURATION_RE)) {
+    const i = m.index ?? 0;
+    if (i > last) parts.push(text.slice(last, i));
+    const sec = durationSeconds(m);
+    parts.push(onTimer && sec >= 10
+      ? <button key={k++} type="button" className="inline-timer"
+          aria-label={`Start a ${fmtDuration(sec)} timer`}
+          title={`Start a ${fmtDuration(sec)} timer`}
+          onClick={(e) => { e.stopPropagation(); onTimer(sec, fmtDuration(sec)); }}>
+          <Icon name="clock" /> {m[0]}</button>
+      : <span key={k++}>{m[0]}</span>);
+    last = i + m[0].length;
+  }
+  if (last < text.length) parts.push(text.slice(last));
+  return <>{parts}</>;
+}
+
+/* ---------- one search everywhere (Ctrl/Cmd+K) ---------- */
+type SearchHit = { key: string; title: string; sub: string; img: string | null;
+  act: () => void };
+function GlobalSearch({ recipes, techniques, ideas, onClose, onOpenRecipe, onWatch }: {
+  recipes: Recipe[]; techniques: Recipe[];
+  ideas: BoardData["ideas"]; onClose: () => void;
+  onOpenRecipe: (id: number) => void; onWatch: () => void;
+}) {
+  const [q, setQ] = useState("");
+  const [reels, setReels] = useState<DiscoverReel[]>([]);
+  const [cursor, setCursor] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => { inputRef.current?.focus(); }, []);
+  useEffect(() => { let live = true;
+    fetch("/api/discover").then((r) => r.json())
+      .then((d) => { if (live) setReels(d.reels ?? []); }).catch(() => {});
+    return () => { live = false; }; }, []);
+  const query = q.trim().toLowerCase();
+  const match = (...fields: (string | null | undefined)[]) =>
+    !query || query.split(/\s+/).every((w) =>
+      fields.filter(Boolean).join(" ").toLowerCase().includes(w));
+  const recipeHits: SearchHit[] = recipes
+    .filter((r) => match(r.title, r.creator, r.category, r.tags.join(" "), r.summary, r.ingredients.join(" ")))
+    .slice(0, query ? 8 : 5)
+    .map((r) => ({ key: `r${r.id}`, title: r.groupLabel || r.title,
+      sub: [r.creator, r.timeText, difficultyOf(r)].filter(Boolean).join(" · "),
+      img: r.imageUrl ?? null, act: () => onOpenRecipe(r.id) }));
+  const techniqueHits: SearchHit[] = techniques
+    .filter((r) => match(r.title, r.creator, r.tags.join(" "), r.summary))
+    .slice(0, query ? 6 : 3)
+    .map((r) => ({ key: `t${r.id}`, title: r.title, sub: r.creator,
+      img: r.imageUrl ?? null, act: () => onOpenRecipe(r.id) }));
+  const savedReelHits: SearchHit[] = recipes
+    .filter((r) => (r.embedUrl || r.sourceUrl?.includes("instagram.com")) &&
+      match(r.title, r.creator, r.tags.join(" ")))
+    .slice(0, 4)
+    .map((r) => ({ key: `s${r.id}`, title: r.groupLabel || r.title,
+      sub: `${r.creator} · in your book`, img: r.imageUrl ?? null,
+      act: () => onOpenRecipe(r.id) }));
+  const discoverHits: SearchHit[] = reels
+    .filter((r) => match(r.title, r.creator, r.caption, r.searchQuery))
+    .slice(0, query ? 8 : 5)
+    .map((r) => ({ key: `d${r.shortcode}`, title: r.title,
+      sub: `${r.creator} · reel`, img: r.thumbnailUrl,
+      act: () => { onWatch(); window.open(r.url, "_blank", "noreferrer"); } }));
+  const ideaHits: SearchHit[] = ideas
+    .filter((i) => match(i.title, i.creator, i.tags.join(" "), i.summary))
+    .slice(0, 4)
+    .map((i) => ({ key: `i${i.id}`, title: i.title, sub: `${i.creator} · fresh idea`,
+      img: i.imageUrl ?? null,
+      act: () => { if (i.sourceUrl) window.open(i.sourceUrl, "_blank", "noreferrer"); onClose(); } }));
+  const groups: { label: string; hits: SearchHit[] }[] = [
+    { label: "Recipes", hits: recipeHits },
+    { label: "Techniques", hits: techniqueHits },
+    { label: "Reels", hits: [...savedReelHits, ...discoverHits].slice(0, 8) },
+    { label: "Fresh ideas", hits: ideaHits },
+  ].filter((g) => g.hits.length);
+  const flat = groups.flatMap((g) => g.hits);
+  useEffect(() => { setCursor(0); }, [q]);
+  return (
+    <div className="dialog-backdrop search-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className="global-search" role="dialog" aria-modal="true" aria-label="Search everything">
+        <label className="global-search-box">
+          <Icon name="search" />
+          <input ref={inputRef} type="search" value={q} onChange={(e) => setQ(e.target.value)}
+            placeholder="Search recipes, techniques, reels…"
+            aria-label="Search recipes, techniques and reels"
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown") { e.preventDefault(); setCursor((c) => Math.min(flat.length - 1, c + 1)); }
+              if (e.key === "ArrowUp") { e.preventDefault(); setCursor((c) => Math.max(0, c - 1)); }
+              if (e.key === "Enter" && flat[cursor]) { e.preventDefault(); flat[cursor].act(); }
+              if (e.key === "Escape") onClose();
+            }} />
+          <button type="button" className="mini-btn" onClick={onClose}>Close</button>
+        </label>
+        <div className="global-search-results">
+          {!flat.length && <p className="empty-note">Nothing matches “{q}” yet — try a flavor, a creator, or a bake.</p>}
+          {groups.map((g) => (
+            <section key={g.label} aria-label={g.label}>
+              <h3>{g.label}</h3>
+              {g.hits.map((h) => {
+                const idx = flat.indexOf(h);
+                return (
+                  <button key={h.key} type="button"
+                    className={`search-hit${idx === cursor ? " cursor" : ""}`}
+                    onMouseEnter={() => setCursor(idx)} onClick={h.act}>
+                    <span className="search-hit-thumb">
+                      {h.img ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={h.img} alt="" loading="lazy" />
+                        : <span className="media-initial">{h.title.charAt(0)}</span>}
+                    </span>
+                    <span className="search-hit-text">
+                      <span className="search-hit-title">{h.title}</span>
+                      <span className="search-hit-sub">{h.sub}</span>
+                    </span>
+                  </button>);
+              })}
+            </section>))}
+        </div>
+        <p className="global-search-foot">Arrow keys to move, Enter to open. Press Ctrl K anywhere to search.</p>
+      </div>
+    </div>);
+}
+
+/* ---------- print cookbook: pick recipes, cream editorial PDF ---------- */
+function CookbookSheet({ recipes, me, onClose }: {
+  recipes: Recipe[]; me: Profile; onClose: () => void;
+}) {
+  const [title, setTitle] = useState(`${me.name === "Guest" ? "My" : `${me.name}'s`} Baking Book`);
+  const [filter, setFilter] = useState("");
+  const [picked, setPicked] = useState<Set<number>>(() =>
+    new Set(recipes.filter((r) => me.favs.includes(r.id)).map((r) => r.id)));
+  const shown = recipes.filter((r) => !filter.trim() ||
+    `${r.title} ${r.creator} ${r.category} ${r.tags.join(" ")}`.toLowerCase()
+      .includes(filter.trim().toLowerCase()));
+  const toggle = (id: number) => setPicked((prev) => {
+    const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  const chosen = recipes.filter((r) => picked.has(r.id));
+  const make = () => {
+    const lines: import("@/lib/pdf").PdfLine[] = [
+      { text: "In this book", size: 18, bold: true, gap: 6 },
+      ...chosen.map((r, i) => ({ text: `${i + 1}.  ${r.title} — ${r.creator}` })),
+    ];
+    for (const r of chosen) {
+      const detail = r.ingredientsDetail?.length ? r.ingredientsDetail
+        : r.ingredients.map((name) => ({ amount: null, name }));
+      lines.push(
+        { pageBreak: true },
+        { text: r.category.toUpperCase(), size: 10, bold: true, gap: 2 },
+        { text: r.title, size: 26, bold: true, gap: 4 },
+        { text: `by ${r.creator}${r.timeText ? ` · ${r.timeText}` : ""}${r.yieldText ? ` · ${r.yieldText}` : ""} · ${difficultyOf(r)}`,
+          size: 11, italic: true, gap: 6 },
+        ...(r.summary ? [{ text: r.summary, italic: true, gap: 8 }] : []),
+        { text: "Ingredients", size: 16, bold: true, gap: 4 },
+        ...detail.map((ing) => ({ text: `-  ${ing.amount ? `${ing.amount} ` : ""}${displayIngredient(ing.name).name}` })),
+        { spacer: 10 },
+        { text: "Method", size: 16, bold: true, gap: 4 },
+        ...r.method.map((stepText, i) => ({ text: `${i + 1}.  ${stepText}`, gap: 5 })),
+        ...(r.notes ? [{ spacer: 6 }, { text: "Notes", size: 16, bold: true, gap: 4 }, { text: r.notes }] : []),
+        { rule: true },
+        { text: `Source: ${r.creator}${r.sourceUrl ? ` · ${r.sourceUrl}` : ""}`, size: 10 },
+      );
+    }
+    downloadPdf(title.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "cookbook",
+      title, lines, { cover: { title,
+        subtitle: `${chosen.length} recipe${chosen.length === 1 ? "" : "s"} from Baking Hub`,
+        note: new Date().toLocaleDateString(undefined,
+          { year: "numeric", month: "long", day: "numeric" }) } });
+  };
+  return (
+    <Backdrop onClose={onClose}><div className="sheet cookbook-sheet">
+      <button className="btn" onClick={onClose}>← Back</button>
+      <h2>Make a cookbook</h2>
+      <p className="pantry-note">Pick the recipes you want, give the book a name, and
+        download a print-ready PDF with a cover, contents, and one recipe per page.</p>
+      <div className="cookbook-controls">
+        <label className="field-label">Book title
+          <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} /></label>
+        <label className="field-label">Find a recipe
+          <input type="search" value={filter} onChange={(e) => setFilter(e.target.value)}
+            placeholder="Search your book…" /></label>
+      </div>
+      <div className="cookbook-quick">
+        <button type="button" className="chip-btn" onClick={() =>
+          setPicked(new Set(recipes.filter((r) => me.favs.includes(r.id)).map((r) => r.id)))}>
+          My favorites ({me.favs.length})</button>
+        <button type="button" className="chip-btn" onClick={() =>
+          setPicked(new Set(recipes.filter((r) => me.done[r.id]).map((r) => r.id)))}>
+          Ones I have made</button>
+        <button type="button" className="chip-btn" onClick={() =>
+          setPicked(new Set(shown.map((r) => r.id)))}>Everything shown</button>
+        <button type="button" className="chip-btn" onClick={() => setPicked(new Set())}>Clear</button>
+      </div>
+      <ul className="cookbook-list">
+        {shown.map((r) => (
+          <li key={r.id}>
+            <label>
+              <input type="checkbox" checked={picked.has(r.id)} onChange={() => toggle(r.id)} />
+              <span className="cookbook-thumb">
+                {r.imageUrl ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={r.imageUrl} alt="" loading="lazy" />
+                  : <span className="media-initial">{r.title.charAt(0)}</span>}
+              </span>
+              <span className="cookbook-item-text">
+                <span>{r.groupLabel || r.title}</span>
+                <span className="meta">{r.creator}{r.timeText ? ` · ${r.timeText}` : ""} · {difficultyOf(r)}</span>
+              </span>
+            </label>
+          </li>))}
+      </ul>
+      {!shown.length && <p className="empty-note">No recipes match that search.</p>}
+      <div className="cookbook-foot">
+        <span>{chosen.length} recipe{chosen.length === 1 ? "" : "s"} picked</span>
+        <button type="button" className="btn btn-primary" disabled={!chosen.length} onClick={make}>
+          <Icon name="download" /> Download cookbook PDF</button>
+      </div>
+    </div></Backdrop>);
 }
 
 /* ---------- add-from-reel queue (processed every 3 hours) ---------- */

@@ -215,3 +215,39 @@ strip in Bake Today when something is expiring (top 3).
   needs Web Push with VAPID keys (`VAPID_PUBLIC_KEY` /
   `VAPID_PRIVATE_KEY` in Vercel), a push-subscription table, and a
   server sender — documented here rather than faked in the UI.
+
+## Improvements (Dec 26, 2026)
+- **Search everything** (Ctrl/Cmd+K or the header button): one overlay
+  searching recipes, techniques, saved + Discover reels, and fresh ideas,
+  grouped, arrow keys + Enter, click opens the recipe or reel.
+- **Cook mode**: step x/y with percent + progress bar; durations written
+  in a step ("25 minutes", "2-3 hours", "30 seconds") are tap-to-start
+  timers inline in the step text (also in the recipe page method).
+  Ingredient checkboxes mean "I have it"; unchecked items are the grocery
+  list (copy/PDF), saved per baker (`checkedIngredients` in
+  `baker_extras` JSONB) and restored next visit; first visit seeds from
+  the pantry.
+- **Slimmer cards**: title + creator · time · difficulty only; hover,
+  keyboard focus, first tap, or long-press reveals time / difficulty
+  (Easy/Moderate/A project from steps+ingredients) / source, summary,
+  and what is still needed. Second tap opens.
+- **Watch**: swipe right on the title/thumbnail area (or Save button /
+  right-arrow key) saves a reel to the book; swipe left (Skip /
+  left-arrow) hides it from Discover (bring-back button included).
+  Named reel collections: create in Watch, saves go to the chosen
+  collection, per-reel collection picker, collection filter under
+  Your saves. Collections + skips persist in `baker_extras`. Note:
+  swipes cannot start on Instagram's own player (cross-origin iframe),
+  so swipe the title area or use the buttons — tap-to-play unchanged.
+- **Pantry scan**: receipt/shelf photo read on-device with tesseract.js
+  (lazy-loaded; first scan downloads its reader, a few MB). Parsed lines
+  are matched against known recipe ingredients, receipt junk (totals,
+  tax, card lines) filtered, and shown as an editable checklist —
+  nothing is added until the baker confirms. OCR failure keeps the
+  photo and offers type/paste-a-list. Use-by-soon banner now also shows
+  on the home page, linking to the pantry's use-it-up picks.
+- **Cookbook PDF**: Cookbook button → pick recipes (favorites / made /
+  search / all), name the book, download a cream editorial PDF (cover,
+  contents, one recipe per page with ingredients, method, source, page
+  numbers) via the dependency-free writer in `lib/pdf.ts` (now with
+  cover/center/italic/page-break support).
