@@ -60,6 +60,27 @@ function findRecipe(node: any): any | null {
 const asText = (v: any): string[] => !v ? [] : Array.isArray(v) ? v.flatMap(asText)
   : typeof v === "string" ? [v] : asText(v.text ?? v.name ?? v.itemListElement ?? []);
 
+/** schema.org duration -> labelled card time. Total stays total;
+ *  cook-only is bake time, prep-only is prep time. Never guessed. */
+function labelledDuration(value: unknown, label: "total" | "bake" | "prep"): string | null {
+  const raw = String(value ?? "").trim();
+  if (!raw) return null;
+  const iso = raw.match(/^P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?)?$/i);
+  if (iso && (iso[1] || iso[2] || iso[3])) {
+    const mins = Math.round(
+      parseFloat(iso[1] ?? "0") * 24 * 60
+      + parseFloat(iso[2] ?? "0") * 60
+      + parseFloat(iso[3] ?? "0"),
+    );
+    if (!mins) return null;
+    const hours = Math.floor(mins / 60);
+    const rest = mins % 60;
+    const duration = hours ? (rest ? `${hours} hr ${rest} min` : `${hours} hr`) : `${rest} min`;
+    return `${duration} ${label}`;
+  }
+  return /\b(total|bake|baking|cook|prep)\b/i.test(raw) ? raw : `${raw} ${label}`;
+}
+
 export async function POST(req: Request) {
   const { url } = await req.json().catch(() => ({}));
   let u: URL;
@@ -94,7 +115,9 @@ export async function POST(req: Request) {
           .replace(/\b(pillowy|fragrant|silky|decadent|luscious|heavenly|dreamy|irresistible|delicious|amazing|ultimate|perfect)\s+/gi, "")
           .replace(/\s+([,.])/g, "$1").trim(); })(),
       ingredients, method, imageUrl: image, imageCredit: u.hostname.replace(/^www\./, ""),
-      timeText: ld?.totalTime ? String(ld.totalTime).replace(/^PT/, "").replace(/H/, "h ").replace(/M/, "m").trim() : null,
+      timeText: labelledDuration(ld?.totalTime, "total")
+        ?? labelledDuration(ld?.cookTime, "bake")
+        ?? labelledDuration(ld?.prepTime, "prep"),
       yieldText: asText(ld?.recipeYield)[0] ?? null, sourceUrl: u.toString(),
       // raw text helps the client prefill paste-edit when no structured recipe exists
       rawText: ld ? "" : lines.slice(0, 120).join("\n").slice(0, 6000),

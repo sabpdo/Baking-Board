@@ -9,6 +9,7 @@ import { DEFAULT_RATE, loadVoices, pauseSpeaking, previewVoice, resumeSpeaking,
   savedVoiceURI, saveVoiceURI, speakText, stopSpeaking } from "./voice";
 import { downloadPdf } from "@/lib/pdf";
 import { cleanIngredient, displayIngredient, missingIngredients, scaleAmount } from "@/lib/ingredients";
+import { cardTime } from "@/lib/recipe-time";
 
 const KEY = "bakingProfilesV1";
 const SESSION_KEY = "bakingHubSession"; // profile id, or "out" when logged out
@@ -681,30 +682,6 @@ function plainSummary(raw: string | null | undefined): string {
   return t ? t.charAt(0).toUpperCase() + t.slice(1) : t;
 }
 
-/** Short card time: "1 hr 50 min" instead of the full breakdown, which
- *  stays inside the recipe. Sums the stated durations (upper end of a
- *  range); overnight stays overnight. */
-function shortTime(raw: string | null | undefined): string | null {
-  const t = String(raw ?? "").trim();
-  if (!t) return null;
-  if (/overnight/i.test(t) && !/\d/.test(t)) return "Overnight chill";
-  const stated = t.match(/\((\d+(?:\.\d+)?)\s*(hours?|hrs?|minutes?|mins?)\s+total\)/i);
-  const tt = stated ? `${stated[1]} ${stated[2]}`
-    : t.replace(/\ba couple of hours\b/gi, "2 hours").replace(/\bless than an hour\b/gi, "1 hour");
-  let mins = 0; let found = false;
-  for (const m of tt.matchAll(/(\d+(?:\.\d+)?)(?:\s*[-–]\s*(\d+(?:\.\d+)?))?\s*(hours?|hrs?|minutes?|mins?)\b/gi)) {
-    found = true;
-    const n = parseFloat(m[2] ?? m[1]);
-    mins += /h/i.test(m[3]) ? n * 60 : n;
-  }
-  if (!found) return t.length <= 24 ? t : null;
-  mins = Math.round(mins);
-  if (/or up to overnight/i.test(t)) return `${Math.floor(mins / 60)} hr or overnight`;
-  if (/overnight/i.test(t)) return `${Math.floor(mins / 60) ? `${Math.floor(mins / 60)} hr ` : ""}${mins % 60 ? `${mins % 60} min ` : ""}+ overnight`.trim();
-  const h = Math.floor(mins / 60), m = mins % 60;
-  return h ? (m ? `${h} hr ${m} min` : `${h} hr`) : `${m} min`;
-}
-
 /** Inspiration-only: most ingredients have no quantities, so scaling and
  *  unit conversion would be pretending. Label it and hide those tools. */
 const isInspiration = (r: Recipe) => {
@@ -873,7 +850,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
                   </span>
                   <span className="discover-entry-text">
                     <strong>{recipe.groupLabel || recipe.title}</strong>
-                    <span>{recipe.creator}{shortTime(recipe.timeText) ? ` · ${shortTime(recipe.timeText)}` : ""}</span>
+                    <span>{recipe.creator} · {cardTime(recipe.timeText).label}</span>
                     {rating?.stars ? <span className="discover-stars" aria-label={`${rating.stars} out of 5 stars`}>
                       {"★".repeat(rating.stars)}{"☆".repeat(5 - rating.stars)}</span> : null}
                     {rating?.review?.trim() && <span className="discover-review">“{rating.review.trim()}”</span>}
@@ -1464,19 +1441,18 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
                 {r.imageUrl
                   ? <SafeImage src={r.imageUrl} className="card-img" label={r.title} loading="lazy" />
                   : <span className="media-initial">{r.title.charAt(0)}</span>}
-                <span className="badge">{r.kind === "saved" ? (loggedIn ? "Your book" : "Sabrina's pick") : r.kind === "reel" ? "Reel" : r.source}</span>
+                <span className={`badge${r.kind === "reel" ? " badge-reel" : ""}`}>{r.kind === "saved" ? (loggedIn ? "Your book" : "Sabrina's pick") : r.kind === "reel" ? "Reel" : r.source}</span>
                 <span className="card-hover-preview" aria-hidden="true">
                   <span className="card-hover-summary">{plainSummary(r.summary)}</span>
                   <span className="card-hover-tags">{r.tags.slice(0, 5).map((t) => <span key={t}>{t}</span>)}</span>
                   <span className="card-hover-open">
                     {r.rating ? `Score ${r.rating.toFixed(1)}/5${r.ratingCount ? ` (${r.ratingCount.toLocaleString()} reviews)` : ""}${r.likes ? ` · ${r.likes.toLocaleString()} likes` : ""} · ` : ""}
-                    {shortTime(r.timeText) ? `${shortTime(r.timeText)} · ` : ""}{r.source}</span>
+                    {cardTime(r.timeText).label} · {r.source}</span>
                 </span>
               </div>
               <div className="body">
                 <h3>{r.title}</h3>
-                <p className="meta">{r.creator}
-                  {shortTime(r.timeText) ? ` · ${shortTime(r.timeText)}` : ""}
+                <p className="meta">{r.creator} · {cardTime(r.timeText).label}
                   {r.rating ? ` · Score ${r.rating.toFixed(1)}/5${r.ratingCount ? ` (${r.ratingCount.toLocaleString()} reviews)` : ""}${r.likes ? ` · ${r.likes.toLocaleString()} likes` : ""}` : ""}</p>
                 <p className="summary">{plainSummary(r.summary)}</p>
                 <div className="chips">{r.tags.slice(0, 4).map((t) => <span key={t} className="chip">{t}</span>)}</div>
@@ -1558,6 +1534,7 @@ function avgRating(db: ProfileDB, id: number) {
 function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Profile; pantry: Set<string>; db: ProfileDB; onOpen: () => void }) {
   const r = group[0]; const miss = missingIngredients(r.ingredients, pantry);
   const rating = avgRating(db, r.id);
+  const time = isTechnique(r) ? null : cardTime(r.timeText);
   const [revealed, setRevealed] = useState(false);
   return (
     <article className={`card${revealed ? " revealed" : ""}`} tabIndex={0} role="button"
@@ -1586,7 +1563,7 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
         <span className="media-fade" aria-hidden="true" />
         <span className="card-hover-preview" aria-hidden="true">
           <span className="card-hover-meta">
-            {shortTime(r.timeText) && <span><Icon name="clock" /> {shortTime(r.timeText)}</span>}
+            {time && <span><Icon name="clock" /> {time.label}</span>}
             <span>{difficultyOf(r)}</span>
             <span>{sourceLabel(r)}</span>
           </span>
@@ -1600,7 +1577,7 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
       <div className="body card-body-slim">
         <h3>{r.title}</h3>
         <p className="meta card-meta-min">{group.length > 1 && r.groupLabel ? `${r.groupLabel} · ` : ""}{r.creator}
-          {shortTime(r.timeText) ? ` · ${shortTime(r.timeText)}` : ""} · {difficultyOf(r)}
+          {time ? ` · ${time.label}` : ""} · {difficultyOf(r)}
           {rating ? ` · ${rating.avg.toFixed(1)} stars` : ""}</p>
       </div>
     </article>
@@ -3240,7 +3217,7 @@ function GlobalSearch({ recipes, techniques, ideas, onClose, onOpenRecipe, onWat
     .filter((r) => match(r.title, r.creator, r.category, r.tags.join(" "), r.summary, r.ingredients.join(" ")))
     .slice(0, query ? 8 : 5)
     .map((r) => ({ key: `r${r.id}`, title: r.groupLabel || r.title,
-      sub: [r.creator, r.timeText, difficultyOf(r)].filter(Boolean).join(" · "),
+      sub: [r.creator, cardTime(r.timeText).label, difficultyOf(r)].join(" · "),
       img: r.imageUrl ?? null, act: () => onOpenRecipe(r.id) }));
   const techniqueHits: SearchHit[] = techniques
     .filter((r) => match(r.title, r.creator, r.tags.join(" "), r.summary))
@@ -3396,7 +3373,7 @@ function CookbookSheet({ recipes, me, onClose }: {
               </span>
               <span className="cookbook-item-text">
                 <span>{r.groupLabel || r.title}</span>
-                <span className="meta">{r.creator}{shortTime(r.timeText) ? ` · ${shortTime(r.timeText)}` : ""} · {difficultyOf(r)}</span>
+                <span className="meta">{r.creator} · {cardTime(r.timeText).label} · {difficultyOf(r)}</span>
               </span>
             </label>
           </li>))}

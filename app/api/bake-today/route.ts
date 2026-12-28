@@ -105,7 +105,7 @@ async function spoonacular(q: string): Promise<{ results: Result[]; status: "off
       tags: [...(r.dishTypes ?? []), ...(r.diets ?? [])].slice(0, 4),
       imageUrl: r.image ?? null, sourceUrl: r.sourceUrl ?? null,
       source: "Spoonacular",
-      timeText: r.readyInMinutes ? `${r.readyInMinutes} min` : null,
+      timeText: r.readyInMinutes ? `${r.readyInMinutes} min total` : null,
       rating: typeof r.spoonacularScore === "number" ? Math.round(r.spoonacularScore) / 20 : null,
       ratingCount: null,
       likes: typeof r.aggregateLikes === "number" ? r.aggregateLikes : null,

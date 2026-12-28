@@ -17,7 +17,7 @@ export async function POST(req: Request) {
       body: JSON.stringify({ model: process.env.OPENAI_MODEL || "gpt-4o-mini", max_tokens: 1500,
         response_format: { type: "json_object" },
         messages: [{ role: "user", content: [
-          { type: "text", text: 'Extract this recipe as JSON: {"title":string,"summary":string,"ingredients":string[],"method":string[],"timeText":string|null,"yieldText":string|null}. Summary: one plain short sentence saying what the dish is, no adjectives like pillowy, fragrant, or silky, and no reasons it was picked. Only what is visible; do not invent amounts.' },
+          { type: "text", text: 'Extract this recipe as JSON: {"title":string,"summary":string,"ingredients":string[],"method":string[],"timeText":string|null,"yieldText":string|null}. Summary: one plain short sentence saying what the dish is, no adjectives like pillowy, fragrant, or silky, and no reasons it was picked. Only what is visible; do not invent amounts or times. Label timeText total, bake, or prep exactly as shown; use null when no time is shown.' },
           { type: "image_url", image_url: { url: imageDataUrl } },
         ] }] }),
     });
