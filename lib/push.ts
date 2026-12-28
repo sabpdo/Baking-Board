@@ -1,4 +1,7 @@
-import webpush from "web-push";
+import { createRequire } from "module";
+// web-push is CommonJS; a default ESM import resolves to undefined
+// under Next's bundling, so load it through require instead.
+const webpush = createRequire(import.meta.url)("web-push") as typeof import("web-push");
 import { timingSafeEqual } from "crypto";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 
