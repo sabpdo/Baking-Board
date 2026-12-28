@@ -266,7 +266,7 @@ export default function Home() {
     const list = base.filter((r) =>
       (cat === "All" || r.category === cat) && (!tag || r.tags.includes(tag)) &&
       (!favOnly || me.favs.includes(r.id)) && (!doneOnly || me.done[r.id]) &&
-      (!query || `${r.title} ${r.creator} ${r.tags.join(" ")} ${r.summary}`.toLowerCase().includes(query)));
+      (!query || `${r.title} ${r.groupLabel ?? ""} ${r.creator} ${r.tags.join(" ")} ${r.summary}`.toLowerCase().includes(query)));
     const m = new Map<string, Recipe[]>();
     for (const r of list) { const k = r.groupLabel || r.title; m.set(k, [...(m.get(k) ?? []), r]); }
     return [...m.values()];
@@ -511,7 +511,7 @@ export default function Home() {
       <InstallPrompt />
       <footer><p>Baking Hub</p></footer>
 
-      {open && <RecipeModal recipe={open} variants={allRecipes.filter((r) => r.groupLabel && r.groupLabel === open.groupLabel)}
+      {open && <RecipeModal key={open.id} recipe={open} variants={allRecipes.filter((r) => r.groupLabel && r.groupLabel === open.groupLabel)}
         me={me} db={db} pantry={pantry} updateMe={updateMe} loggedIn={loggedIn} onRequireLogin={requireLogin}
         onSwitch={setOpenId} onClose={() => setOpenId(null)} />}
       {sheet === "pantry" && <PantrySheet data={data} me={me} recipes={allRecipes} updateMe={updateMe}
@@ -585,14 +585,18 @@ function shortTime(raw: string | null | undefined): string | null {
   const t = String(raw ?? "").trim();
   if (!t) return null;
   if (/overnight/i.test(t) && !/\d/.test(t)) return "Overnight chill";
+  const stated = t.match(/\((\d+(?:\.\d+)?)\s*(hours?|hrs?|minutes?|mins?)\s+total\)/i);
+  const tt = stated ? `${stated[1]} ${stated[2]}`
+    : t.replace(/\ba couple of hours\b/gi, "2 hours").replace(/\bless than an hour\b/gi, "1 hour");
   let mins = 0; let found = false;
-  for (const m of t.matchAll(/(\d+(?:\.\d+)?)(?:\s*[-–]\s*(\d+(?:\.\d+)?))?\s*(hours?|hrs?|minutes?|mins?)\b/gi)) {
+  for (const m of tt.matchAll(/(\d+(?:\.\d+)?)(?:\s*[-–]\s*(\d+(?:\.\d+)?))?\s*(hours?|hrs?|minutes?|mins?)\b/gi)) {
     found = true;
     const n = parseFloat(m[2] ?? m[1]);
     mins += /h/i.test(m[3]) ? n * 60 : n;
   }
   if (!found) return t.length <= 24 ? t : null;
   mins = Math.round(mins);
+  if (/or up to overnight/i.test(t)) return `${Math.floor(mins / 60)} hr or overnight`;
   if (/overnight/i.test(t)) return `${Math.floor(mins / 60) ? `${Math.floor(mins / 60)} hr ` : ""}${mins % 60 ? `${mins % 60} min ` : ""}+ overnight`.trim();
   const h = Math.floor(mins / 60), m = mins % 60;
   return h ? (m ? `${h} hr ${m} min` : `${h} hr`) : `${m} min`;
@@ -613,7 +617,7 @@ const isInspiration = (r: Recipe) => {
 function cleanCaption(title: string, caption: string | null | undefined): string {
   const c = String(caption ?? "").replace(/\s+/g, " ").trim();
   const bad = !c || c.length > 110
-    || /\b(hair|wearing|outfit|dress|shirt|smiling|woman|man|girl|guy|creator|demonstrat|step-by-step|short-form|video)\b/i.test(c)
+    || /\b(hair|wearing|outfit|dress|shirt|smiling|woman|man|girl|guy|creator|demonstrat\w*|tutorial|step-by-step|short-form|video|hands|kitchen|close-up|on-screen)\b/i.test(c)
     || !/[.!?]$/.test(c);
   if (!bad) return plainSummary(c);
   const t = title.replace(/\s+/g, " ").trim();
@@ -849,7 +853,7 @@ const reelThemeOf = (r: DiscoverReel): string => {
   const t = `${r.searchQuery} ${r.title}`.toLowerCase();
   if (/cheesecake/.test(t)) return "Cheesecake";
   if (/tiramisu|panna cotta|mousse|no-bake|no bake|chilled/.test(t)) return "Chilled";
-  if (/blondie|brownie/.test(t)) return "Brownies & bars";
+  if (/brookie|blondie|brownie/.test(t)) return "Brownies & bars";
   if (/banana bread|zucchini bread|pumpkin bread|quick bread|loaf/.test(t)) return "Quick breads";
   if (/croissant|laminated|pastry|danish|puff/.test(t)) return "Pastry";
   if (/bun|bread|roll|brioche|shokupan|focaccia|sourdough/.test(t)) return "Breads & buns";
@@ -1491,8 +1495,8 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
         </span>
       </div>
       <div className="body card-body-slim">
-        <h3>{r.groupLabel && group.length > 1 ? r.groupLabel : r.title}</h3>
-        <p className="meta card-meta-min">{r.creator}
+        <h3>{r.title}</h3>
+        <p className="meta card-meta-min">{group.length > 1 && r.groupLabel ? `${r.groupLabel} · ` : ""}{r.creator}
           {shortTime(r.timeText) ? ` · ${shortTime(r.timeText)}` : ""} · {difficultyOf(r)}
           {rating ? ` · ${rating.avg.toFixed(1)} stars` : ""}</p>
       </div>
@@ -1734,7 +1738,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
       <div className="recipe-cols">
         <aside className="ingredients-col">
           <h3>Ingredients
-            {!isInspiration(r) && <>
+            {(isInspiration(r) || isTechnique(r)) ? null : <>
             <span className="scale no-print" role="group" aria-label="Scale recipe">{[0.5, 1, 2, 3].map((s) => (
               <button key={s} className={scale === s ? "on" : ""} onClick={() => setScale(s)}>{s}×</button>))}</span>
             <span className="scale no-print" role="group" aria-label="Units">
@@ -1743,7 +1747,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
             </span>
             </>}
           </h3>
-          {isInspiration(r) && <p className="ing-progress">Inspiration only — quantities are not listed for this one.</p>}
+          {isInspiration(r) && <p className="ing-progress">Inspiration only — most quantities are not listed for this one.</p>}
           <p className="ing-progress no-print">{checked.size} of {detail.length} have it
             {" · "}{miss.length} on your grocery list
             <button onClick={() => saveChecked(new Set(detail.map((d) => cleanIngredient(d.name)).filter(Boolean)))}>I have everything</button>

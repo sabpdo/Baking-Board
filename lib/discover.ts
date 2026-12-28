@@ -13,7 +13,7 @@ export interface DiscoverReel {
 
 export const SEED_REELS = seed as DiscoverReel[];
 
-const BAKING = /cookie|cake|cheesecake|tiramisu|brownie|blondie|croissant|banana bread|tart|muffin|baking|bake|pastry|bread|pavlova|meringue|macaron|scone|crumble|pie\b|frosting|icing|dough/i;
+const BAKING = /brookie|cookie|cake|cheesecake|tiramisu|brownie|blondie|croissant|banana bread|tart|muffin|baking|bake|pastry|bread|pavlova|meringue|macaron|scone|crumble|pie\b|frosting|icing|dough/i;
 
 /** One plain line about the bake. Raw AI captions describing the
  *  creator, stopping mid-sentence, or running long become a line
@@ -21,7 +21,7 @@ const BAKING = /cookie|cake|cheesecake|tiramisu|brownie|blondie|croissant|banana
 export function cleanCaption(title: string, raw: string): string {
   const c = raw.replace(/\s+/g, " ").trim();
   const bad = !c || c.length > 110
-    || /\b(hair|wearing|outfit|dress|shirt|smiling|woman|man|girl|guy|creator|demonstrat\w*|step-by-step|short-form|video)\b/i.test(c)
+    || /\b(hair|wearing|outfit|dress|shirt|smiling|woman|man|girl|guy|creator|demonstrat\w*|tutorial|step-by-step|short-form|video|hands|kitchen|close-up|on-screen)\b/i.test(c)
     || !/[.!?]$/.test(c);
   if (!bad) return c;
   const t = title.replace(/\s+/g, " ").trim();
@@ -58,7 +58,7 @@ export function reelTheme(r: DiscoverReel): string {
   const t = `${r.searchQuery} ${r.title}`.toLowerCase();
   if (/cheesecake/.test(t)) return "cheesecake";
   if (/tiramisu|panna cotta|mousse|no-bake|no bake|chilled/.test(t)) return "chilled";
-  if (/blondie|brownie|bar\b/.test(t)) return "brownies & bars";
+  if (/brookie|blondie|brownie|bar\b/.test(t)) return "brownies & bars";
   if (/banana bread|zucchini bread|pumpkin bread|quick bread|loaf/.test(t)) return "quick breads";
   if (/croissant|laminated|pastry|danish|puff/.test(t)) return "pastry";
   if (/bun|bread|roll|brioche|shokupan|focaccia|sourdough/.test(t)) return "breads & buns";
