@@ -1770,7 +1770,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [activeStep, baking, r.method.length]);
-  if (baking) return <Backdrop onClose={onClose}><BakingMode recipe={r} initialStep={activeStep ?? 0} onExit={() => setBaking(false)} /></Backdrop>;
+  if (baking) return <BakingMode recipe={r} ingredients={detail} scale={scale} metric={metric} initialStep={activeStep ?? 0} onExit={() => setBaking(false)} />;
   return (
     <Backdrop onClose={onClose}><div className="sheet recipe-sheet">
       <div className="sheet-top no-print">
@@ -2064,65 +2064,234 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
   );
 }
 
-function BakingMode({ recipe: r, onExit, initialStep = 0 }: { recipe: Recipe; onExit: () => void; initialStep?: number }) {
-  const [step, setStep] = useState(Math.min(initialStep, Math.max(0, r.method.length - 1)));
-  const { openTimer, startTimer } = useTimers();
+/* ---------- Section 2: baking mode ---------- */
+const ING_STOP = new Set(["unsalted","salted","large","medium","small","fresh","dried","ground",
+  "finely","roughly","room","temperature","divided","optional","melted","softened","cold","warm",
+  "hot","plus","more","for","dusting","serving","garnish","prepared","chilled","the","a","an","of"]);
+function normWords(t: string): string[] {
+  return t.toLowerCase().replace(/[’']/g, "").replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/)
+    .filter(Boolean).map((w) => w.length > 3 && w.endsWith("ies") ? w.slice(0, -3) + "y"
+      : w.length > 3 && w.endsWith("es") ? w.slice(0, -2)
+      : w.length > 3 && w.endsWith("s") ? w.slice(0, -1) : w);
+}
+/** Ingredients named in this step, with their listed amounts. Matching is
+ *  by name only — amounts are never guessed; a missing amount stays missing. */
+function ingredientsForStep(stepText: string,
+  detail: { amount: string | null; name: string }[]) {
+  const text = " " + normWords(stepText).join(" ") + " ";
+  const scored = detail.map((ing) => {
+    const clean = cleanIngredient(displayIngredient(ing.name).name);
+    const words = normWords(clean);
+    const core = words.filter((w) => !ING_STOP.has(w));
+    const candidates: [string, number][] = [
+      [words.join(" "), 3],
+      [core.join(" "), 2],
+      [core.slice(-2).join(" "), 2],
+      [core.slice(0, 2).join(" "), 2],
+      [core[core.length - 1] ?? "", 1],
+    ];
+    let score = 0;
+    for (const [phrase, pts] of candidates)
+      if (phrase.length >= 3 && text.includes(" " + phrase + " ")) score = Math.max(score, pts);
+    return { ing, score, head: core[core.length - 1] ?? "" };
+  }).filter((x) => x.score > 0);
+  // "brown sugar" in the step should not also pull in granulated sugar
+  // on the shared head word alone; a bare "sugar" keeps both.
+  return scored.filter((x) => x.score > 1 ||
+    !scored.some((y) => y !== x && y.head === x.head && y.score > 1))
+    .map((x) => x.ing);
+}
+/** First step that needs the oven, and the temperature as written
+ *  (null when the recipe never states one — shown as missing). */
+function ovenInfo(r: Recipe): { ovenStep: number; preheatStep: number; temp: string | null } {
+  const ovenStep = r.method.findIndex((t) =>
+    /\b(bake|roast|broil)\b/i.test(t) || /\b(into|in) the oven\b/i.test(t));
+  const preheatStep = r.method.findIndex((t) => /\bpreheat\b/i.test(t));
+  const hay = [...r.method, r.notes ?? ""].join(" ");
+  const m = hay.match(/(\d{3})\s*(?:°\s*)?([FC])\b/) ??
+    hay.match(/(\d{3})\s*degrees?(?:\s*(fahrenheit|celsius))?/i);
+  const temp = m ? `${m[1]}°${/c/i.test(m[2] ?? "") ? "C" : "F"}` : null;
+  return { ovenStep, preheatStep, temp };
+}
+
+function BakingMode({ recipe: r, ingredients, scale, metric, onExit, initialStep = 0 }: {
+  recipe: Recipe; ingredients: { amount: string | null; name: string }[];
+  scale: number; metric: boolean; onExit: () => void; initialStep?: number;
+}) {
+  const total = Math.max(1, r.method.length);
+  const [step, setStep] = useState(Math.min(initialStep, total - 1));
+  const { startTimer } = useTimers();
   const awake = useKeepAwake(true); // reacquires after tab switches
   const [autoRead, setAutoRead] = useState(false); const [rate, setRate] = useState(DEFAULT_RATE);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [stepsOpen, setStepsOpen] = useState(false);
+  const [started, setStarted] = useState<string[]>([]);
+  const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => () => stopSpeaking(), []);
+  // Full screen, always opens (and each step starts) at the top.
+  useEffect(() => { rootRef.current?.scrollTo({ top: 0 }); }, [step]);
+  useEffect(() => {
+    document.body.classList.add("baking-mode-open");
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => { document.body.classList.remove("baking-mode-open");
+      document.body.style.overflow = prev; };
+  }, []);
+  const stepText = r.method[step] ?? "";
+  const stepIngs = ingredientsForStep(stepText, ingredients);
+  const oven = ovenInfo(r);
+  // Remind before the recipe's own preheat step; if it never says
+  // preheat, remind on every step up to the first oven step.
+  const showPreheat = oven.ovenStep >= 0 &&
+    (oven.preheatStep >= 0 ? step < oven.preheatStep : step <= oven.ovenStep) &&
+    !/\bpreheat\b/i.test(stepText);
+  // Every written time gets its own named timer, duplicates included.
+  const seenLabels = new Map<string, number>();
+  const timersInStep = [...stepText.matchAll(DURATION_RE)]
+    .map((m) => { const { low, high } = durationRange(m);
+      return { text: m[0], low, high, sec: Math.round((low + high) / 2) }; })
+    .filter((t) => t.high >= 10)
+    .map((t) => {
+      const base = `${timerLabelForStep(stepText, step)} · ${t.text}`;
+      const n = (seenLabels.get(base) ?? 0) + 1; seenLabels.set(base, n);
+      return { ...t, label: n > 1 ? `${base} (${n})` : base };
+    });
+  const startNamed = (sec: number, label: string) => {
+    startTimer(sec, label);
+    setStarted((prev) => [...prev, label]);
+  };
   const addTimer = (mins: number, label?: string) =>
-    startTimer(mins * 60, label ?? `Step ${step + 1}`);
-  const addTimerSec = (sec: number, _label: string, lowSec?: number, highSec?: number) =>
-    openTimer({ sec, label: timerLabelForStep(r.method[step], step), lowSec, highSec });
-  const speak = () => speakText(`Step ${step + 1}. ${r.method[step]}`, rate);
-  const go = (n: number) => { setStep(n);
-    if (autoRead) speakText(`Step ${n + 1}. ${r.method[n]}`, rate); else stopSpeaking(); };
-  const secsInStep = [...r.method[step].matchAll(DURATION_RE)]
-    .map(durationSeconds).filter((n) => n >= 10);
-  const timerSecs = [...new Set(secsInStep)].slice(0, 3);
+    startNamed(mins * 60, label ?? `Step ${step + 1}`);
+  const speak = () => speakText(`Step ${step + 1}. ${stepText}`, rate);
+  const go = (n: number) => { const next = Math.max(0, Math.min(total - 1, n)); setStep(next);
+    if (autoRead) speakText(`Step ${next + 1}. ${r.method[next]}`, rate); else stopSpeaking(); };
+  const amountOf = (ing: { amount: string | null; name: string }) =>
+    ing.amount ? (metric ? toMetric(scaleAmount(ing.amount, scale))
+      : scaleAmount(ing.amount, scale)) : null;
   return (
-    <div className="bake-mode">
-      <button className="btn bake-exit" onClick={onExit}>← Exit baking mode</button>
-      <button type="button" className="btn bake-awake" aria-pressed={awake.enabled}
-        disabled={!awake.supported}
-        title={awake.supported ? "Keep the screen on while you bake"
-          : "This browser cannot keep the screen on"}
-        onClick={() => awake.setEnabled(!awake.enabled)}>
-        {awake.supported
-          ? awake.enabled ? (awake.held ? "Screen staying on" : "Keep screen on")
-            : "Screen can sleep"
-          : "Keep screen on unavailable"}</button>
-      <h2>{r.title}</h2>
-      <p className="step-count">Step {step + 1} of {r.method.length}
-        <span className="step-count-pct"> · {Math.round(((step + 1) / r.method.length) * 100)}%</span></p>
-      <div className="progress" role="progressbar" aria-valuenow={step + 1} aria-valuemin={1}
-        aria-valuemax={r.method.length} aria-label={`Step ${step + 1} of ${r.method.length}`}>
-        <i style={{ width: `${((step + 1) / r.method.length) * 100}%` }} /></div>
-      <p className="step"><StepText text={r.method[step]} onTimer={addTimerSec} /></p>
-      <div className="timer-row">
-        {timerSecs.map((sec) => <button key={sec} className="btn" onClick={() => addTimerSec(sec, fmtDuration(sec))}>
-          <Icon name="clock" /> Set {fmtDuration(sec)} timer</button>)}
+    <div className="bake-mode" ref={rootRef} role="dialog" aria-modal="true"
+      aria-label={`Baking mode: ${r.title}`}>
+      <div className="bake-inner">
+        <div className="bake-top">
+          <button className="btn bake-exit" onClick={onExit}>← Exit baking mode</button>
+          <span className="bake-top-actions">
+            <button type="button" className="btn" onClick={speak}>
+              <Icon name="volume" /> Read this step</button>
+            <button type="button" className="btn" aria-expanded={settingsOpen}
+              onClick={() => setSettingsOpen(!settingsOpen)}>
+              <Icon name="sliders" /> Settings</button>
+          </span>
+        </div>
+        {settingsOpen && (
+          <section className="bake-settings" aria-label="Baking mode settings">
+            <h3>Settings</h3>
+            <div className="bake-settings-row">
+              <label className="auto-read"><input type="checkbox" checked={autoRead}
+                onChange={(e) => { setAutoRead(e.target.checked);
+                  if (e.target.checked) speak(); }} />
+                Auto-read steps</label>
+              <label className="speed">Speed <select value={rate}
+                onChange={(e) => setRate(Number(e.target.value))} aria-label="Reading speed">
+                <option value={0.8}>0.8×</option><option value={0.95}>0.95× natural</option>
+                <option value={1.1}>1.1×</option><option value={1.25}>1.25×</option>
+                <option value={1.5}>1.5×</option>
+              </select></label>
+              <VoicePicker />
+            </div>
+            <div className="bake-settings-row">
+              <button type="button" className="btn bake-awake" aria-pressed={awake.enabled}
+                disabled={!awake.supported}
+                title={awake.supported ? "Keep the screen on while you bake"
+                  : "This browser cannot keep the screen on"}
+                onClick={() => awake.setEnabled(!awake.enabled)}>
+                {awake.supported
+                  ? awake.enabled ? (awake.held ? "Screen staying on" : "Keep screen on")
+                    : "Screen can sleep"
+                  : "Keep screen on unavailable"}</button>
+            </div>
+          </section>)}
+        <h2>{r.title}</h2>
+        <p className="step-count">Step {step + 1} of {total}
+          <span className="step-count-pct"> · {Math.round(((step + 1) / total) * 100)}%</span></p>
+        <div className="progress" role="progressbar" aria-valuenow={step + 1} aria-valuemin={1}
+          aria-valuemax={total} aria-label={`Step ${step + 1} of ${total}`}>
+          <i style={{ width: `${((step + 1) / total) * 100}%` }} /></div>
+        {showPreheat && (
+          <p className="preheat-note" role="note">
+            <Icon name="clock" /> <span><b>Preheat reminder:</b>{" "}
+              {oven.ovenStep === step
+                ? "the oven is needed in this step"
+                : `the oven is needed in step ${oven.ovenStep + 1}`}
+              {oven.temp ? ` — preheat to ${oven.temp}.`
+                : " — oven temperature not listed in this recipe."}</span>
+          </p>)}
+        {r.method.length === 0
+          ? <p className="step">No steps listed for this recipe.</p>
+          : <p className="step"><StepText text={stepText}
+              onTimer={(_sec, _label, _low, _high, occurrence) => {
+                const t = timersInStep[occurrence ?? 0];
+                if (t) startNamed(t.sec, t.label);
+              }} /></p>}
+        <section className="bake-ings" aria-label="Ingredients for this step">
+          <h3>For this step</h3>
+          {stepIngs.length ? (
+            <ul>{stepIngs.map((ing, i) => { const amt = amountOf(ing);
+              const d = displayIngredient(ing.name); return (
+              <li key={i}>{amt
+                ? <><b>{amt}</b> {d.name}</>
+                : <>{d.name} <span className="missing-note">— amount not listed</span></>}
+                {d.note && <span className="note">, {d.note}</span>}</li>); })}
+            </ul>)
+          : <p className="bake-ings-none">No ingredients are named in this step.</p>}
+          <details className="bake-all-ings">
+            <summary>All ingredients{scale !== 1 ? ` (${scale}×)` : ""}</summary>
+            <ul>{ingredients.map((ing, i) => { const amt = amountOf(ing);
+              const d = displayIngredient(ing.name); return (
+              <li key={i}>{amt
+                ? <><b>{amt}</b> {d.name}</>
+                : <>{d.name} <span className="missing-note">— amount not listed</span></>}
+                {d.note && <span className="note">, {d.note}</span>}</li>); })}
+            </ul>
+          </details>
+        </section>
+        {timersInStep.length > 0 && (
+          <div className="timer-row" aria-label="Timers in this step">
+            {timersInStep.map((t, i) => (
+              <button key={i} type="button" className="btn"
+                onClick={() => startNamed(t.sec, t.label)}>
+                <Icon name="clock" /> Start {t.text} timer
+                {t.low !== t.high ? ` (${fmtDuration(t.sec)})` : ""}</button>))}
+          </div>)}
+        {started.length > 0 && (
+          <p className="bake-started" aria-live="polite">
+            {started.length} timer{started.length === 1 ? "" : "s"} running:{" "}
+            {started.join(" · ")}</p>)}
+        <section className="bake-steps" aria-label="All steps">
+          <button type="button" className="btn bake-steps-toggle"
+            aria-expanded={stepsOpen} onClick={() => setStepsOpen(!stepsOpen)}>
+            All steps ({total}) <Icon name={stepsOpen ? "chevronUp" : "chevronDown"} />
+          </button>
+          {stepsOpen && (
+            <ol className="step-list">
+              {r.method.map((st, i) => (
+                <li key={i} className={i === step ? "current" : i < step ? "done" : ""}>
+                  <button type="button" onClick={() => go(i)}
+                    aria-current={i === step ? "step" : undefined}>{st}</button>
+                </li>))}
+            </ol>)}
+        </section>
+        <Assistant recipe={r} step={step} go={go} setTimerMins={(m) => addTimer(m, "Assistant")} />
       </div>
-      <ol className="step-list" aria-label="All steps">
-        {r.method.map((st, i) => (
-          <li key={i} className={i === step ? "current" : i < step ? "done" : ""}
-            onClick={() => go(i)}>{st}</li>))}
-      </ol>
-      <div className="bake-nav">
-        <button className="btn" disabled={step === 0} onClick={() => go(step - 1)}>← Prev</button>
-        <button className="btn btn-listen" onClick={speak}>Read this step</button>
-        <label className="auto-read"><input type="checkbox" checked={autoRead}
-          onChange={(e) => { setAutoRead(e.target.checked); if (e.target.checked) speakText(`Step ${step + 1}. ${r.method[step]}`, rate); }} />
-          Auto-read steps</label>
-        <label className="speed">Speed <select value={rate} onChange={(e) => setRate(Number(e.target.value))} aria-label="Reading speed">
-          <option value={0.8}>0.8×</option><option value={0.95}>0.95× natural</option><option value={1.1}>1.1×</option><option value={1.25}>1.25×</option><option value={1.5}>1.5×</option>
-        </select></label>
-        <VoicePicker />
-        {step < r.method.length - 1
-          ? <button className="btn btn-primary" onClick={() => go(step + 1)}>Done — next →</button>
-          : <button className="btn btn-primary" onClick={onExit}>Finished</button>}
-      </div>
-      <Assistant recipe={r} step={step} go={go} setTimerMins={(m) => addTimer(m, "Assistant")} />
+      <nav className="bake-nav" aria-label="Step navigation">
+        <button type="button" className="btn bake-back" disabled={step === 0}
+          onClick={() => go(step - 1)}>← Back</button>
+        <span className="bake-nav-count" aria-hidden="true">{step + 1} / {total}</span>
+        {step < total - 1
+          ? <button type="button" className="btn btn-primary bake-next"
+              onClick={() => go(step + 1)}>Next →</button>
+          : <button type="button" className="btn btn-primary bake-next"
+              onClick={onExit}>Finish</button>}
+      </nav>
     </div>
   );
 }
@@ -3022,19 +3191,22 @@ function fmtDuration(sec: number): string {
 }
 /** Step text with each written duration as a tap-to-start timer. */
 function StepText({ text, onTimer }: { text: string;
-  onTimer?: (sec: number, label: string, lowSec?: number, highSec?: number) => void }) {
+  onTimer?: (sec: number, label: string, lowSec?: number, highSec?: number,
+    occurrence?: number) => void }) {
   const parts: React.ReactNode[] = [];
-  let last = 0; let k = 0;
+  let last = 0; let k = 0; let occurrence = 0;
   for (const m of text.matchAll(DURATION_RE)) {
     const i = m.index ?? 0;
     if (i > last) parts.push(text.slice(last, i));
     const { low, high } = durationRange(m);
     const sec = Math.round((low + high) / 2);
+    const occ = high >= 10 ? occurrence++ : -1;
     parts.push(onTimer && high >= 10
       ? <button key={k++} type="button" className="inline-timer"
           aria-label={`Set a timer for ${m[0]}`}
           title={`Set a timer for ${m[0]}`}
-          onClick={(e) => { e.stopPropagation(); onTimer(sec, fmtDuration(sec), low, high); }}>
+          onClick={(e) => { e.stopPropagation();
+            onTimer(sec, fmtDuration(sec), low, high, occ); }}>
           <Icon name="clock" /> {m[0]}</button>
       : <span key={k++}>{m[0]}</span>);
     last = i + m[0].length;

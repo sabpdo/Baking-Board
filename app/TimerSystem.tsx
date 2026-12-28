@@ -43,7 +43,7 @@ const clampSize = (w: number, h: number) => ({
 const TimerCtx = createContext<{
   openTimer: (preset: TimerPreset) => void;
   openManualTimer: () => void;
-  startTimer: (sec: number, label: string) => void;
+  startTimer: (sec: number, label: string, opts?: { show?: boolean }) => void;
 }>({ openTimer: () => {}, openManualTimer: () => {}, startTimer: () => {} });
 export const useTimers = () => useContext(TimerCtx);
 
@@ -212,12 +212,19 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
         Notification.requestPermission().catch(() => {});
     } catch { /* in-page only */ }
   };
-  const startTimer = useCallback((sec: number, label: string) => {
+  const startTimer = useCallback((sec: number, label: string,
+    opts?: { show?: boolean }) => {
     askNotify();
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
     const endsAt = Date.now() + sec * 1000;
     setTimers((ts) => [...ts, { id, label, total: sec, endsAt, left: sec, done: false }]);
     schedulePush(id, label, endsAt);
+    // Started from a step: show the minimized pill (nearest + count) so
+    // several named timers stay visible without covering the step.
+    if (opts?.show !== false) {
+      setPanel({ kind: "timer", id });
+      setUi((prev) => ({ ...prev, open: true, minimized: true }));
+    }
     return id;
   }, []);
   const openTimer = useCallback((preset: TimerPreset) => {
@@ -359,7 +366,7 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
           onDragStart={onDragStart} onDragMove={onDragMove} onDragEnd={onDragEnd}
           onResizeStart={onResizeStart} onResizeMove={onResizeMove}
           onResizeEnd={onResizeEnd} onToggleExpand={onToggleExpand}
-          onStart={(sec, label) => { const id = startTimer(sec, label); setPanel({ kind: "timer", id }); }}
+          onStart={(sec, label) => { const id = startTimer(sec, label, { show: false }); setPanel({ kind: "timer", id }); }}
           onPause={pause} onResume={resume} onAdjust={adjust} onReset={reset}
           onRemove={remove}
           timers={timers}

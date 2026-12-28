@@ -2223,3 +2223,64 @@ footer p{margin:0}
 @media(prefers-reduced-motion:reduce){
   .welcome-backdrop,.welcome-dialog{animation:none}
 }
+
+/* --- Section 2: baking mode (full screen) --- */
+.bake-mode{position:fixed;inset:0;z-index:70;overflow-y:auto;overscroll-behavior:contain;
+  max-width:none;margin:0;border-radius:0;padding:0;
+  background:#211e1a;color:#f3ecdd}
+.bake-inner{max-width:820px;margin:0 auto;
+  padding:max(20px,env(safe-area-inset-top)) 24px 120px}
+.bake-top{display:flex;justify-content:space-between;align-items:center;
+  gap:12px;flex-wrap:wrap}
+.bake-top-actions{display:flex;gap:8px;flex-wrap:wrap}
+.bake-top .btn{min-height:48px}
+.bake-mode h2{margin-top:24px}
+.bake-mode .step{font-size:clamp(1.55rem,4.2vw,2.3rem);line-height:1.45;margin:20px 0 24px}
+.bake-settings{margin-top:16px;border:1px solid #575046;border-radius:14px;padding:16px}
+.bake-settings h3{margin:0 0 12px;font-size:1.05rem;color:#faf6ee}
+.bake-settings-row{display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin-top:10px}
+.bake-settings-row:first-of-type{margin-top:0}
+.preheat-note{display:flex;gap:10px;align-items:flex-start;margin:16px 0 0;
+  background:#3a2c14;border:1px solid #e8a04c;border-radius:12px;
+  padding:12px 14px;line-height:1.45;color:#ffe9c9}
+.preheat-note .ui-icon{flex:0 0 auto;margin-top:2px;color:#e8a04c}
+.bake-ings{border:1px solid #575046;border-radius:14px;padding:16px;margin:0 0 20px}
+.bake-ings h3{margin:0 0 10px;font-size:1.05rem;color:#faf6ee}
+.bake-ings ul{list-style:none;margin:0;padding:0;display:grid;gap:8px;
+  font-size:1.08rem;line-height:1.4}
+.bake-ings b{color:#ffd98a}
+.bake-ings .note{color:#b8ab94}
+.missing-note{color:#e8a04c;font-weight:700}
+.bake-ings-none{margin:0;color:#b8ab94}
+.bake-all-ings{margin-top:14px;border-top:1px solid #575046;padding-top:12px}
+.bake-all-ings summary{cursor:pointer;font-weight:800;min-height:44px;
+  display:flex;align-items:center;color:#faf6ee}
+.bake-all-ings ul{margin-top:8px;font-size:1rem}
+.bake-mode .timer-row{margin:0 0 16px}
+.bake-mode .timer-row .btn{min-height:52px;font-size:1rem}
+.bake-started{margin:0 0 16px;color:#ffd98a;font-weight:700;line-height:1.45}
+.bake-steps{margin:8px 0 24px}
+.bake-steps-toggle{min-height:52px;width:100%;justify-content:space-between}
+.bake-mode .step-list{margin:12px 0 0}
+.bake-mode .step-list li{padding:0}
+.bake-mode .step-list li button{display:block;width:100%;text-align:left;
+  background:none;border:0;color:inherit;font:inherit;cursor:pointer;
+  padding:12px 14px 12px 48px;min-height:52px;line-height:1.45}
+.bake-mode .step-list li::before{top:14px}
+.bake-nav{position:fixed;left:0;right:0;bottom:0;z-index:71;
+  display:flex;align-items:center;gap:12px;
+  padding:12px max(16px,env(safe-area-inset-left))
+    max(12px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-right));
+  background:rgba(33,30,26,.96);border-top:1px solid #575046;
+  backdrop-filter:blur(6px)}
+.bake-nav .btn{flex:1;min-height:56px;font-size:1.08rem;justify-content:center}
+.bake-nav-count{flex:0 0 auto;font-weight:800;color:#b8ab94;min-width:52px;text-align:center}
+body.baking-mode-open .timer-overlay-pill{bottom:104px}
+body.baking-mode-open .timer-overlay{bottom:104px}
+@media(max-width:640px){
+  .bake-inner{padding:max(16px,env(safe-area-inset-top)) 16px 116px}
+  .bake-top .btn{padding:10px 12px}
+  .bake-mode .step{font-size:clamp(1.45rem,6.4vw,1.9rem)}
+  .bake-nav{gap:10px}
+  .bake-nav-count{min-width:44px}
+}
