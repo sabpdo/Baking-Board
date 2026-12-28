@@ -11,16 +11,19 @@ export const dynamic = "force-dynamic";
 
 /**
  * Baker accounts.
- * GET  /api/auth -> { configured, me: {id,name}|null,
- *                     bakers: [{id, name, claimed}] }   (names only)
+ * GET  /api/auth -> { configured, me: {id,name}|null }
+ *                    (no baker list: usernames are typed, not picked)
  * POST /api/auth { action, ... }
- *   claim            { profileId, password, snapshot? }  set a password on
+ *   claim            { username, password, snapshot? }  set a password on
  *                    an existing unclaimed profile, keeping all its data.
  *                    `snapshot` is the on-device copy; anything in it that
  *                    the server does not have yet is merged in (union,
  *                    never deletes), so nothing is lost in the move.
- *   register         { name, password, snapshot? }       brand-new account.
- *   login            { profileId, password }
+ *   register         { username, password, snapshot? }   brand-new account.
+ *   login            { username, password }  (profileId still accepted)
+ *                    An existing profile with no password yet returns
+ *                    409 { code: "unclaimed" } so the client can offer
+ *                    to set one.
  *   logout           {}
  *   change-password  { currentPassword, newPassword }    (session required)
  *   delete-account   { password }                        (session required)
@@ -82,17 +85,13 @@ async function mergeSnapshot(bakerId: string, snap: Partial<Profile> | undefined
 }
 
 export async function GET(req: Request) {
-  if (!dbConfigured()) return json({ configured: false, me: null, bakers: [] });
+  if (!dbConfigured()) return json({ configured: false, me: null });
   try {
     await ensureSchema();
-    const [me, bakers] = await Promise.all([
-      sessionBaker(req),
-      sql()`SELECT id, name, (password_hash IS NOT NULL) AS claimed
-            FROM bakers ORDER BY created_at`,
-    ]);
-    return json({ configured: true, me, bakers });
+    const me = await sessionBaker(req);
+    return json({ configured: true, me });
   } catch {
-    return json({ configured: true, me: null, bakers: [], error: "Accounts are unavailable right now." }, 500);
+    return json({ configured: true, me: null, error: "Accounts are unavailable right now." }, 500);
   }
 }
 
@@ -115,36 +114,36 @@ export async function POST(req: Request) {
     let bakerId: string; let name: string;
     if (action === "claim") {
       const profileId = clip(body.profileId, 80);
-      if (!profileId) return json({ error: "Pick your baker name first." }, 400);
-      let rows = await q`SELECT id, name, password_hash FROM bakers WHERE id = ${profileId}`;
+      const claimName = clip(body.username, 60) ?? clip(body.name, 60)
+        ?? clip(body.snapshot?.name, 60);
+      if (!profileId && !claimName) return json({ error: "Enter your username first." }, 400);
+      let rows = claimName
+        ? await q`SELECT id, name, password_hash FROM bakers
+            WHERE lower(name) = ${claimName.toLowerCase()} ORDER BY created_at LIMIT 1`
+        : [];
+      if (!rows.length && profileId)
+        rows = await q`SELECT id, name, password_hash FROM bakers WHERE id = ${profileId}`;
       if (!rows.length) {
-        // On-device profile whose id never synced: if a baker with the
-        // same name already exists on the server, claim that row so
-        // the account (and all its data) stays one, not two.
-        const claimName = clip(body.name, 60) ?? clip(body.snapshot?.name, 60);
-        if (claimName)
-          rows = await q`SELECT id, name, password_hash FROM bakers
-            WHERE lower(name) = ${claimName.toLowerCase()} ORDER BY created_at LIMIT 1`;
-      }
-      if (!rows.length) {
+        if (!profileId || !body.snapshot)
+          return json({ error: "No account with that username — create one instead." }, 404);
         // Profile exists only on this device (never synced): create the
         // account with the same id and merge the on-device snapshot in.
-        name = clip(body.name, 60) ?? clip(body.snapshot?.name, 60) ?? "Baker";
+        name = claimName ?? "Baker";
         bakerId = profileId;
         await q`INSERT INTO bakers (id, name, emoji) VALUES (${bakerId}, ${name}, '')`;
       } else {
         if (rows[0].password_hash)
-          return json({ error: "That baker already has a password — log in instead." }, 409);
+          return json({ error: "That account already has a password — log in instead." }, 409);
         bakerId = rows[0].id; name = rows[0].name;
       }
     } else {
-      name = clip(body.name, 60) ?? "";
-      if (!name) return json({ error: "Give your account a name." }, 400);
+      name = clip(body.username, 60) ?? clip(body.name, 60) ?? "";
+      if (!name) return json({ error: "Choose a username." }, 400);
       const dupe = await q`SELECT id, password_hash FROM bakers WHERE lower(name) = ${name.toLowerCase()}`;
       if (dupe.length)
         return json({ error: dupe[0].password_hash
-          ? "That name is taken — log in instead."
-          : "That baker already exists without a password — claim it below instead." }, 409);
+          ? "That username is taken — log in instead."
+          : "That username already exists without a password — log in to set one." }, 409);
       bakerId = `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
       await q`INSERT INTO bakers (id, name, emoji) VALUES (${bakerId}, ${name}, '')`;
     }
@@ -155,29 +154,35 @@ export async function POST(req: Request) {
       UPDATE bakers SET password_hash = ${hash}, claimed_at = now()
       WHERE id = ${bakerId} AND password_hash IS NULL RETURNING id`;
     if (!claimed.length)
-      return json({ error: "That baker already has a password — log in instead." }, 409);
+      return json({ error: "That account already has a password — log in instead." }, 409);
     await mergeSnapshot(bakerId, body.snapshot);
     return json({ ok: true, me: { id: bakerId, name } }, 200, await createSession(bakerId));
   }
 
   if (action === "login") {
     const profileId = clip(body.profileId, 80);
-    if (!profileId || typeof body.password !== "string")
-      return json({ error: "Pick your baker name and enter your password." }, 400);
-    if (await loginRateLimited(req, profileId))
+    const username = clip(body.username, 60) ?? clip(body.name, 60);
+    if ((!profileId && !username) || typeof body.password !== "string")
+      return json({ error: "Enter your username and password." }, 400);
+    const rateKey = profileId ?? `name:${username!.toLowerCase()}`;
+    if (await loginRateLimited(req, rateKey))
       return json({ error: "Too many tries — wait 15 minutes and try again." }, 429);
-    const rows = await q`SELECT id, name, password_hash FROM bakers WHERE id = ${profileId}`;
-    if (!rows.length || !rows[0].password_hash) {
-      await recordLoginFailure(req, profileId);
-      return json({ error: rows.length
-        ? "That baker has no password yet — set one to claim the profile."
-        : "That baker was not found." }, 401);
+    const rows = username
+      ? await q`SELECT id, name, password_hash FROM bakers
+          WHERE lower(name) = ${username.toLowerCase()} ORDER BY created_at LIMIT 1`
+      : await q`SELECT id, name, password_hash FROM bakers WHERE id = ${profileId}`;
+    if (!rows.length) {
+      await recordLoginFailure(req, rateKey);
+      return json({ error: "No account with that username — check the spelling, or create an account." }, 401);
     }
+    if (!rows[0].password_hash)
+      return json({ code: "unclaimed",
+        error: "That account has no password yet — set one to claim it." }, 409);
     if (!(await verifyPassword(body.password, rows[0].password_hash))) {
-      await recordLoginFailure(req, profileId);
+      await recordLoginFailure(req, rateKey);
       return json({ error: "That password did not match. Try again." }, 401);
     }
-    await clearLoginFailures(req, profileId);
+    await clearLoginFailures(req, rateKey);
     return json({ ok: true, me: { id: rows[0].id, name: rows[0].name } },
       200, await createSession(rows[0].id));
   }

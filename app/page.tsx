@@ -148,7 +148,7 @@ export default function Home() {
   const [timeFilter, setTimeFilter] = useState(""); const [difficulty, setDifficulty] = useState("");
   const [doneOnly, setDoneOnly] = useState(false);
   const [openId, setOpenId] = useState<number | null>(null);
-  const [sheet, setSheet] = useState<null | "pantry" | "profile">(null);
+  const [sheet, setSheet] = useState<null | "pantry" | "pantryGuest" | "profile">(null);
   const [view, setView] = useState<"recipes" | "today" | "import" | "watch" | "discover" | "techniques" | "extractor">("recipes");
   const [queueStatus, setQueueStatus] = useState<Record<string, string>>({});
   const [extracted, setExtracted] = useState<Recipe[]>([]); const [extractedReady, setExtractedReady] = useState(false);
@@ -452,7 +452,7 @@ export default function Home() {
           </nav>
           <nav aria-label="My kitchen" className="nav-kitchen">
             <span className="nav-group-label">My kitchen</span>
-            <button onClick={() => loggedIn ? setSheet("pantry") : requireLogin()}><Icon name="jar" /> Pantry{loggedIn && me.pantry.length ? <span className="n">{me.pantry.length}</span> : null}</button>
+            <button onClick={() => loggedIn ? setSheet("pantry") : setSheet("pantryGuest")}><Icon name="jar" /> Pantry{loggedIn && me.pantry.length ? <span className="n">{me.pantry.length}</span> : null}</button>
             <button onClick={() => setCookbookOpen(true)}><Icon name="printer" /> Cookbook</button>
             <button onClick={openManualTimer}><Icon name="clock" /> Timer</button>
           </nav>
@@ -616,6 +616,8 @@ export default function Home() {
         onSwitch={setOpenId} onClose={() => setOpenId(null)} />}
       {sheet === "pantry" && <PantrySheet data={data} me={me} recipes={allRecipes} updateMe={updateMe}
         onClose={() => setSheet(null)} onOpen={(id) => { setSheet(null); setOpenId(id); }} />}
+      {sheet === "pantryGuest" && <PantryGuestSheet
+        onClose={() => setSheet(null)} onLogin={() => setSheet("profile")} />}
       {sheet === "profile" && <ProfileSheet db={db} setDb={setDb} data={data} loggedIn={loggedIn}
         cloud={cloud} meId={meId} onAuth={onAuth} onLogInLocal={logInLocal} onLogOut={logOut}
         onClose={() => setSheet(null)} onOpen={(id) => { setSheet(null); setOpenId(id); }} />}
@@ -2946,6 +2948,32 @@ function InstallPrompt() {
     </aside>);
 }
 
+/* ---------- pantry for guests: explain first, then login ---------- */
+function PantryGuestSheet({ onClose, onLogin }: { onClose: () => void; onLogin: () => void }) {
+  return (
+    <Backdrop onClose={onClose}><div className="sheet pantry-guest-sheet">
+      <div className="sheet-top">
+        <h2>Pantry</h2>
+        <button className="btn" onClick={onClose}>← Back</button>
+      </div>
+      <p className="pantry-guest-lead">Keep a list of the ingredients you already have at home.
+        Baking Hub then shows which recipes you can make, what is missing,
+        and what to put on your grocery list.</p>
+      <ul className="pantry-guest-points">
+        <li><Icon name="jar" /><span><b>Track what you have</b> — flour, eggs, butter, the open bag of chocolate chips.</span></li>
+        <li><Icon name="basket" /><span><b>Shop from a recipe</b> — missing ingredients become your grocery list.</span></li>
+        <li><Icon name="clock" /><span><b>Use things up</b> — add amounts and use-by dates, and recipes that use expiring ingredients come first.</span></li>
+      </ul>
+      <p className="pantry-guest-note">Your pantry is saved to your account, so it is there on every device.
+        Browsing recipes stays open to everyone.</p>
+      <div className="pantry-guest-actions">
+        <button className="btn btn-primary" onClick={onLogin}>Log in to use Pantry</button>
+        <button className="btn" onClick={onClose}>Keep browsing</button>
+      </div>
+    </div></Backdrop>
+  );
+}
+
 /* ---------- accounts: claim, log in, settings ---------- */
 function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInLocal, onLogOut, onClose, onOpen }: {
   db: ProfileDB; setDb: (db: ProfileDB) => void; data: BoardData;
@@ -2953,8 +2981,8 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
   onAuth: (id: string) => void; onLogInLocal: (id: string) => void;
   onLogOut: () => void; onClose: () => void; onOpen: (id: number) => void;
 }) {
-  const [name, setName] = useState("");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [username, setUsername] = useState("");
+  const [mode, setMode] = useState<"login" | "register" | "claim">("login");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [status, setStatus] = useState("");
@@ -2963,7 +2991,6 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
   const [newPw, setNewPw] = useState("");
   const [deletePw, setDeletePw] = useState("");
   const me = db.profiles.find((p) => p.id === (cloud && meId ? meId : db.activeId)) ?? db.profiles[0];
-  const selected = db.profiles.find((p) => p.id === selectedId) ?? null;
 
   const authCall = async (body: Record<string, unknown>) => {
     setBusy(true); setStatus("");
@@ -2971,37 +2998,48 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
       const res = await fetch("/api/auth", { method: "POST",
         headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       const d = await res.json().catch(() => ({}));
-      if (!res.ok) { setStatus(d.error ?? "That did not work — try again."); return null; }
+      if (!res.ok) {
+        if (d.code !== "unclaimed") setStatus(d.error ?? "That did not work — try again.");
+        return d;
+      }
       return d;
     } catch { setStatus("Could not reach Baking Hub — check your connection and try again."); return null; }
     finally { setBusy(false); }
   };
 
-  const submitSelected = async () => {
-    if (!selected) return;
-    if (selected.claimed) {
-      const d = await authCall({ action: "login", profileId: selected.id, password });
+  const submitAuth = async () => {
+    const user = username.trim();
+    if (!user) { setStatus("Enter your username."); return; }
+    if (mode === "login") {
+      const d = await authCall({ action: "login", username: user, password });
       if (d?.me) { setPassword(""); onAuth(d.me.id); }
+      else if (d?.code === "unclaimed") {
+        // Existing profile with no password yet: set one to claim it.
+        setMode("claim"); setConfirm("");
+        setStatus("");
+      }
+      return;
+    }
+    if (password.length < 8) { setStatus("Use a password of at least 8 characters."); return; }
+    if (password !== confirm) { setStatus("Those passwords do not match."); return; }
+    if (mode === "claim") {
+      const local = db.profiles.find((p) => p.name.trim().toLowerCase() === user.toLowerCase());
+      const d = await authCall({ action: "claim", username: user,
+        profileId: local?.id, password, snapshot: local });
+      if (d?.me) { setPassword(""); setConfirm(""); onAuth(d.me.id); }
     } else {
-      if (password.length < 8) { setStatus("Use a password of at least 8 characters."); return; }
-      if (password !== confirm) { setStatus("Those passwords do not match."); return; }
-      const d = await authCall({ action: "claim", profileId: selected.id, name: selected.name,
-        password, snapshot: selected });
+      const d = await authCall({ action: "register", username: user, password });
       if (d?.me) { setPassword(""); setConfirm(""); onAuth(d.me.id); }
     }
   };
-  const register = async () => {
-    if (!name.trim()) return;
-    if (password.length < 8) { setStatus("Use a password of at least 8 characters."); return; }
-    if (password !== confirm) { setStatus("Those passwords do not match."); return; }
-    const d = await authCall({ action: "register", name: name.trim(), password });
-    if (d?.me) { setName(""); setPassword(""); setConfirm(""); onAuth(d.me.id); }
-  };
   const addLocal = () => { // no-database fallback only
-    if (!name.trim()) return;
-    const p: Profile = { id: `p${Date.now()}`, name: name.trim(), emoji: "",
+    const user = username.trim();
+    if (!user) return;
+    const existing = db.profiles.find((p) => p.name.trim().toLowerCase() === user.toLowerCase());
+    if (existing) { onLogInLocal(existing.id); return; }
+    const p: Profile = { id: `p${Date.now()}`, name: user, emoji: "",
       pantry: [], favs: [], done: {}, ratings: {}, photos: {} };
-    setDb({ activeId: p.id, profiles: [...db.profiles, p] }); setName("");
+    setDb({ activeId: p.id, profiles: [...db.profiles, p] }); setUsername("");
     onLogInLocal(p.id);
   };
 
@@ -3034,7 +3072,7 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
           {(loggedIn ? me.name : "B").trim().charAt(0).toUpperCase() || "B"}</span>
         <div className="account-id">
           <p className="eyebrow">{loggedIn ? "Baking Hub account" : "Log in to Baking Hub"}</p>
-          <h2>{loggedIn ? me.name : "Who is baking?"}</h2>
+          <h2>{loggedIn ? me.name : mode === "register" ? "Create your account" : "Welcome back"}</h2>
           <p className="account-sub">
             {!loggedIn
               ? "Log in for your pantry, favorites, reviews and added recipes. Browsing is open to everyone."
@@ -3053,78 +3091,58 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
         </dl>)}
 
       {!loggedIn && cloud && (
-        <section className="account-section" aria-labelledby="account-bakers">
+        <section className="account-section" aria-labelledby="account-login">
           <div className="account-section-head">
-            <h3 id="account-bakers">Bakers</h3>
-            <span>Tap your name</span>
+            <h3 id="account-login">{mode === "register" ? "New here?" : mode === "claim" ? "Set your password" : "Log in"}</h3>
           </div>
-          <div className="account-bakers">
-            {db.profiles.map((p) => (
-              <button key={p.id} type="button" aria-pressed={p.id === selectedId}
-                className={`account-baker${p.id === selectedId ? " on" : ""}`}
-                onClick={() => { setSelectedId(p.id); setStatus(""); }}>
-                <span className="monogram" aria-hidden="true">{p.name.trim().charAt(0).toUpperCase()}</span>
-                <span className="account-baker-name">{p.name}</span>
-                <span className="account-baker-meta">{p.claimed ? "log in" : "set a password"}</span>
-              </button>
-            ))}
-          </div>
-          {status && <p className="import-status" role="alert">{status}</p>}
-          {selected && (
-            <form className="auth-form" onSubmit={(e) => { e.preventDefault(); submitSelected(); }}>
-              <p className="auth-note">{selected.claimed
-                ? `Welcome back, ${selected.name}.`
-                : `First time with a password, ${selected.name}? Set one now, at least 8 characters — your pantry, favorites, ratings and photos stay exactly as they are.`}</p>
-              <label>Password
-                <input type="password" value={password} autoComplete={selected.claimed ? "current-password" : "new-password"}
-                  onChange={(e) => { setPassword(e.target.value); setStatus(""); }}
-                  placeholder={selected.claimed ? "Your password" : "At least 8 characters"} /></label>
-              {!selected.claimed && (
-                <label>Password again
-                  <input type="password" value={confirm} autoComplete="new-password"
-                    onChange={(e) => setConfirm(e.target.value)} placeholder="Same password again" /></label>)}
-              <button className="btn btn-primary" type="submit" disabled={busy || !password}>
-                {busy ? "One moment…" : selected.claimed ? `Log in as ${selected.name}` : `Set password and log in`}</button>
-            </form>)}
-          <form className="auth-form auth-new" onSubmit={(e) => { e.preventDefault(); register(); }}>
-            <h3>New here?</h3>
-            <label>Your name
-              <input type="text" value={name} autoComplete="name"
-                onChange={(e) => setName(e.target.value)} placeholder="New baker name" /></label>
+          <form className="auth-form" onSubmit={(e) => { e.preventDefault(); submitAuth(); }}>
+            {mode === "claim" && (
+              <p className="auth-note">First time with a password, {username.trim()}? Set one now,
+                at least 8 characters — your pantry, favorites, ratings and photos stay exactly as they are.</p>)}
+            <label>Username
+              <input type="text" value={username} autoComplete="username" autoCapitalize="none"
+                onChange={(e) => { setUsername(e.target.value); setStatus("");
+                  if (mode === "claim") setMode("login"); }}
+                placeholder="Your username" /></label>
             <label>Password
-              <input type="password" value={selected ? "" : password} autoComplete="new-password"
-                onChange={(e) => { setSelectedId(null); setPassword(e.target.value); }}
-                placeholder="At least 8 characters" /></label>
-            <label>Password again
-              <input type="password" value={selected ? "" : confirm} autoComplete="new-password"
-                onChange={(e) => { setSelectedId(null); setConfirm(e.target.value); }}
-                placeholder="Same password again" /></label>
-            <button className="btn btn-primary" type="submit" disabled={busy || !name.trim() || !password}>
-              Create my account</button>
+              <input type="password" value={password}
+                autoComplete={mode === "login" ? "current-password" : "new-password"}
+                onChange={(e) => { setPassword(e.target.value); setStatus(""); }}
+                placeholder={mode === "login" ? "Your password" : "At least 8 characters"} /></label>
+            {mode !== "login" && (
+              <label>Password again
+                <input type="password" value={confirm} autoComplete="new-password"
+                  onChange={(e) => setConfirm(e.target.value)} placeholder="Same password again" /></label>)}
+            {status && <p className="import-status" role="alert">{status}</p>}
+            <button className="btn btn-primary" type="submit"
+              disabled={busy || !username.trim() || !password}>
+              {busy ? "One moment…"
+                : mode === "register" ? "Create my account"
+                : mode === "claim" ? "Set password and log in"
+                : "Log in"}</button>
           </form>
+          <p className="auth-switch">
+            {mode === "register" ? (<>
+              Already have an account?{" "}
+              <button type="button" onClick={() => { setMode("login"); setStatus(""); }}>Log in</button>
+            </>) : (<>
+              New here?{" "}
+              <button type="button" onClick={() => { setMode("register"); setStatus(""); }}>Create an account</button>
+            </>)}
+          </p>
         </section>)}
 
       {!loggedIn && !cloud && (
-        <section className="account-section" aria-labelledby="account-bakers-local">
+        <section className="account-section" aria-labelledby="account-login-local">
           <div className="account-section-head">
-            <h3 id="account-bakers-local">Bakers</h3>
-            <span>Tap a baker to log in</span>
+            <h3 id="account-login-local">Log in</h3>
           </div>
-          <div className="account-bakers">
-            {db.profiles.map((p) => (
-              <button key={p.id} type="button" className="account-baker"
-                onClick={() => onLogInLocal(p.id)}>
-                <span className="monogram" aria-hidden="true">{p.name.trim().charAt(0).toUpperCase()}</span>
-                <span className="account-baker-name">{p.name}</span>
-                <span className="account-baker-meta">log in</span>
-              </button>
-            ))}
-          </div>
-          <form className="account-add" onSubmit={(e) => { e.preventDefault(); addLocal(); }}>
-            <label className="sr-only" htmlFor="new-baker-name">New baker name</label>
-            <input id="new-baker-name" type="text" value={name} onChange={(e) => setName(e.target.value)}
-              placeholder="New baker name" autoComplete="off" />
-            <button className="btn btn-primary" type="submit" disabled={!name.trim()}>Add baker</button>
+          <form className="auth-form" onSubmit={(e) => { e.preventDefault(); addLocal(); }}>
+            <label>Username
+              <input type="text" value={username} autoComplete="username" autoCapitalize="none"
+                onChange={(e) => setUsername(e.target.value)} placeholder="Your username" /></label>
+            <p className="auth-note">Accounts are unavailable right now, so this stays on this device.</p>
+            <button className="btn btn-primary" type="submit" disabled={!username.trim()}>Continue</button>
           </form>
         </section>)}
 
