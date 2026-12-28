@@ -2166,10 +2166,10 @@ nav button.on{border-bottom:0;background:linear-gradient(transparent 55%,var(--b
   border:2px solid var(--card-ink);border-radius:16px;
   box-shadow:8px 8px 0 var(--butter-yellow);padding:40px;
   animation:welcome-rise .28s cubic-bezier(.22,1,.36,1)}
-.welcome-dialog h2{font-size:clamp(2.4rem,6vw,4rem);line-height:.98;
-  letter-spacing:-.035em;margin:0 56px 16px 0;max-width:12ch;
-  background:linear-gradient(transparent 62%,var(--butter-yellow) 62%,var(--butter-yellow) 92%,transparent 92%);
-  display:inline-block;padding:0 .08em}
+.welcome-dialog h2{font-size:clamp(2.4rem,6vw,4rem);line-height:1.04;
+  letter-spacing:-.035em;margin:0 56px 16px 0;max-width:12ch}
+.welcome-title-text{background:linear-gradient(transparent 62%,var(--butter-yellow) 62%,var(--butter-yellow) 92%,transparent 92%);
+  padding:0 .08em;-webkit-box-decoration-break:clone;box-decoration-break:clone}
 .welcome-intro{font-size:1.16rem;line-height:1.45;font-weight:650;
   margin:0 0 28px;max-width:34rem}
 .welcome-features{list-style:none;display:grid;grid-template-columns:1fr 1fr;

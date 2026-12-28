@@ -377,7 +377,7 @@ export default function Home() {
     ...(difficulty ? [{ key: "difficulty", label: difficulty, clear: () => setDifficulty("") }] : []),
     ...(tag ? [{ key: "tag", label: tag, clear: () => setTag("") }] : []),
     ...(favOnly ? [{ key: "fav", label: "Favorites", clear: () => setFavOnly(false) }] : []),
-    ...(doneOnly ? [{ key: "done", label: "Done", clear: () => setDoneOnly(false) }] : []),
+    ...(doneOnly ? [{ key: "done", label: "Made it", clear: () => setDoneOnly(false) }] : []),
   ];
 
   return (
@@ -448,7 +448,7 @@ export default function Home() {
             <button className={showTags || groupedFilterCount ? "on" : ""} aria-expanded={showTags}
               onClick={() => setShowTags(!showTags)}><Icon name="sliders" /> Filters{groupedFilterCount ? <span className="n">{groupedFilterCount}</span> : null}</button>
             <button className={favOnly ? "on" : ""} aria-pressed={favOnly} onClick={() => loggedIn ? setFavOnly(!favOnly) : requireLogin()}><HeartIcon filled={favOnly} /> Favorites</button>
-            <button className={doneOnly ? "on" : ""} aria-pressed={doneOnly} onClick={() => loggedIn ? setDoneOnly(!doneOnly) : requireLogin()}><Icon name="check" /> Done</button>
+            <button className={doneOnly ? "on" : ""} aria-pressed={doneOnly} onClick={() => loggedIn ? setDoneOnly(!doneOnly) : requireLogin()}><Icon name="check" /> Made it</button>
           </nav>
           <nav aria-label="My kitchen" className="nav-kitchen">
             <span className="nav-group-label">My kitchen</span>
@@ -579,7 +579,7 @@ export default function Home() {
           </section>
           {!groups.length && <div className="empty-state"><BakingIcons variant="empty" /><p>No techniques match those filters.</p><button className="btn" onClick={clearFilters}>Clear all filters</button></div>}
         </>) : (<>
-        <p className="count">{extractedReady ? groups.length : " "} recipe{groups.length === 1 ? "" : "s"}{favOnly ? " · favorites" : ""}{doneOnly ? " · done" : ""}</p>
+        <p className="count">{extractedReady ? groups.length : " "} recipe{groups.length === 1 ? "" : "s"}{favOnly ? " · favorites" : ""}{doneOnly ? " · made it" : ""}</p>
         <section className="grid">
           {groups.map((g) => <RecipeCard key={g[0].id} group={g} me={me} pantry={pantry} db={db}
             onOpen={() => setOpenId(g[0].id)} />)}
@@ -598,8 +598,9 @@ export default function Home() {
               </div>
               <div className="body">
               <h3>{i.title}</h3><p className="creator">{i.creator}</p>
-              <p className="summary">{plainSummary(i.summary)}</p>
-              <div className="chips">{i.tags.map((t) => <span key={t} className="chip">{t}</span>)}</div>
+              {cardSummary(i.title, i.summary) && <p className="summary">{cardSummary(i.title, i.summary)}</p>}
+              {cardTags(i.title, i.tags).length > 0 &&
+                <div className="chips">{cardTags(i.title, i.tags).map((t) => <span key={t} className="chip">{t}</span>)}</div>}
               <div className="idea-actions">
                 {i.sourceUrl && <AddToBookButton url={i.sourceUrl} title={i.title} state={addState(i.sourceUrl)} onAdd={addToBook} compact />}
                 {i.sourceUrl && <a className="text-link" href={i.sourceUrl} target="_blank" rel="noreferrer">See the recipe <Icon name="external" /></a>}
@@ -687,7 +688,7 @@ function WelcomeScreen({ onClose, onLogin }: { onClose: () => void; onLogin: () 
         onKeyDown={onKeyDown}>
         <button type="button" className="welcome-close" onClick={onClose}
           aria-label="Close welcome screen"><Icon name="x" /></button>
-        <h2 id="welcome-title">Welcome to Baking Hub!</h2>
+        <h2 id="welcome-title"><span className="welcome-title-text">Welcome to Baking Hub!</span></h2>
         <p id="welcome-intro" className="welcome-intro">
           Find a recipe, check your ingredients, and bake it step by step.
         </p>
@@ -760,6 +761,27 @@ function plainSummary(raw: string | null | undefined): string {
   t = t.replace(/\b(pillowy|fragrant|silky|decadent|luscious|heavenly|dreamy|irresistible|melt-in-your-mouth|delicious|amazing|ultimate|perfect)\s+/gi, "")
     .replace(/\s+([,.])/g, "$1").replace(/,\s*,/g, ",").replace(/\s{2,}/g, " ").trim();
   return t ? t.charAt(0).toUpperCase() + t.slice(1) : t;
+}
+
+const labelWords = (t: string) => new Set(t.toLowerCase().replace(/[^a-z0-9 ]/g, " ").split(/\s+/).filter(Boolean));
+/** Summary that only repeats the title adds nothing on a card. */
+function cardSummary(title: string, raw: string | null | undefined): string {
+  const summary = plainSummary(raw);
+  const a = [...labelWords(title)].join(" ");
+  const b = [...labelWords(summary)].join(" ");
+  return !b || a === b || b === `${a} recipe` ? "" : summary;
+}
+/** Drop tag chips whose words are all already in the title. */
+function cardTags(title: string, tags: string[]): string[] {
+  const titleWords = labelWords(title);
+  const seen = new Set<string>();
+  return tags.filter((t) => {
+    const words = [...labelWords(t)].filter((w) => w !== "recipe");
+    const key = words.join(" ");
+    if (!words.length || seen.has(key) || words.every((w) => titleWords.has(w))) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 /** Inspiration-only: most ingredients have no quantities, so scaling and
@@ -1522,20 +1544,14 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
                   ? <SafeImage src={r.imageUrl} className="card-img" label={r.title} loading="lazy" />
                   : <span className="media-initial">{r.title.charAt(0)}</span>}
                 <span className={`badge${r.kind === "reel" ? " badge-reel" : ""}`}>{r.kind === "saved" ? (loggedIn ? "Your book" : "Sabrina's pick") : r.kind === "reel" ? "Reel" : r.source}</span>
-                <span className="card-hover-preview" aria-hidden="true">
-                  <span className="card-hover-summary">{plainSummary(r.summary)}</span>
-                  <span className="card-hover-tags">{r.tags.slice(0, 5).map((t) => <span key={t}>{t}</span>)}</span>
-                  <span className="card-hover-open">
-                    {r.rating ? `Score ${r.rating.toFixed(1)}/5${r.ratingCount ? ` (${r.ratingCount.toLocaleString()} reviews)` : ""}${r.likes ? ` · ${r.likes.toLocaleString()} likes` : ""} · ` : ""}
-                    {cardTime(r.timeText).label} · {r.source}</span>
-                </span>
               </div>
               <div className="body">
                 <h3>{r.title}</h3>
                 <p className="meta">{r.creator} · {cardTime(r.timeText).label}
                   {r.rating ? ` · Score ${r.rating.toFixed(1)}/5${r.ratingCount ? ` (${r.ratingCount.toLocaleString()} reviews)` : ""}${r.likes ? ` · ${r.likes.toLocaleString()} likes` : ""}` : ""}</p>
-                <p className="summary">{plainSummary(r.summary)}</p>
-                <div className="chips">{r.tags.slice(0, 4).map((t) => <span key={t} className="chip">{t}</span>)}</div>
+                {cardSummary(r.title, r.summary) && <p className="summary">{cardSummary(r.title, r.summary)}</p>}
+                {cardTags(r.title, r.tags).length > 0 &&
+                  <div className="chips">{cardTags(r.title, r.tags).slice(0, 4).map((t) => <span key={t} className="chip">{t}</span>)}</div>}
                 <div className="idea-actions">
                   {r.kind === "saved" && r.recipeId
                     ? <button type="button" className="add-book-btn compact state-added"
@@ -1635,19 +1651,15 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
           : <span className="media-initial">{r.title.charAt(0)}</span>}
         <span className="badge">{isInspiration(r) ? "Inspiration" : r.category}</span>
         {group.length > 1 && <span className="badge versions">{group.length} versions</span>}
-        {me.done[r.id] && <span className="badge done-badge"><Icon name="check" /> Done</span>}
+        {me.done[r.id] && <span className="badge done-badge"><Icon name="check" /> Made it</span>}
         {me.favs.includes(r.id) && <span className="badge fav-badge" aria-label="Favorite"><HeartIcon filled /></span>}
         {r.imported && <span className="badge imported-badge">Imported</span>}
         {r.imageUrl && r.sourceUrl && (
           <span className="image-credit">Photo: {(() => { try { return new URL(r.sourceUrl).hostname.replace(/^www\./, ""); } catch { return r.creator; } })()}</span>)}
         <span className="media-fade" aria-hidden="true" />
         <span className="card-hover-preview" aria-hidden="true">
-          <span className="card-hover-meta">
-            {time && <span><Icon name="clock" /> {time.label}</span>}
-            <span>{difficultyOf(r)}</span>
-            <span>{sourceLabel(r)}</span>
-          </span>
-          <span className="card-hover-summary">{plainSummary(r.summary)}</span>
+          {cardSummary(r.title, r.summary) &&
+            <span className="card-hover-summary">{cardSummary(r.title, r.summary)}</span>}
           <span className={`card-hover-need${miss.length ? "" : " ok"}`}>{miss.length
             ? `Need: ${miss.slice(0, 4).join(", ")}${miss.length > 4 ? ` +${miss.length - 4} more` : ""}`
             : "Can make now"}</span>
@@ -1656,7 +1668,8 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
       </div>
       <div className="body card-body-slim">
         <h3>{r.title}</h3>
-        <p className="meta card-meta-min">{group.length > 1 && r.groupLabel ? `${r.groupLabel} · ` : ""}{r.creator}
+        <p className="meta card-meta-min">{group.length > 1 && r.groupLabel &&
+          r.groupLabel.toLowerCase() !== r.category.toLowerCase() ? `${r.groupLabel} · ` : ""}{r.creator}
           {time ? ` · ${time.label}` : ""} · {difficultyOf(r)}
           {rating ? ` · ${rating.avg.toFixed(1)} stars` : ""}</p>
       </div>
@@ -1875,7 +1888,8 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
       </div>
 
       <dl className="stat-strip">
-        <div><dt>Time</dt><dd>{r.timeText ?? "—"}</dd></div>
+        <div><dt>Total time</dt><dd>{(() => { const t = cardTime(r.timeText);
+          return t.kind === "total" ? t.label.replace(/ total$/, "") : "Not listed"; })()}</dd></div>
         <div><dt>Yield</dt><dd>{r.yieldText ?? "—"}</dd></div>
         <div><dt>Pantry</dt><dd>{miss.length ? `${miss.length} to get` : "All set"}</dd></div>
         <div><dt>Steps</dt><dd>{r.method.length}</dd></div>
@@ -1891,7 +1905,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
         <ListenButton recipe={r} />
         <label className={`done-pill${me.done[r.id] ? " on" : ""}`}>
           <input type="checkbox" checked={Boolean(me.done[r.id])} onChange={toggleDone} />
-          I&apos;ve made this{me.done[r.id] ? ` (${me.done[r.id]})` : ""}
+          Made it{me.done[r.id] ? ` (${me.done[r.id]})` : ""}
         </label>
       </div>
 
@@ -3052,7 +3066,7 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
     .filter((b) => b.recipe)
     .sort((a, b) => b.date.localeCompare(a.date));
   const stats: [string | number, string][] = [
-    [doneCount, doneCount === 1 ? "recipe done" : "recipes done"],
+    [doneCount, doneCount === 1 ? "recipe made" : "recipes made"],
     [me.favs.length, "favorites"],
     [avgRating, rated.length ? `avg. rating · ${rated.length} rated` : "avg. rating"],
     [photoCount, "bake photos"],
@@ -3078,7 +3092,7 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
               ? "Log in for your pantry, favorites, reviews and added recipes. Browsing is open to everyone."
               : doneCount === 0
               ? "No bakes checked off yet."
-              : `${doneCount} ${doneCount === 1 ? "bake" : "bakes"} done · ${me.favs.length} favorites`}
+              : `${doneCount} ${doneCount === 1 ? "bake" : "bakes"} made · ${me.favs.length} favorites`}
           </p>
         </div>
       </header>
@@ -3226,10 +3240,6 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
 function difficultyOf(r: Recipe): string {
   const score = r.method.length + Math.ceil(r.ingredients.length / 3);
   return score <= 9 ? "Easy" : score <= 16 ? "Moderate" : "A project";
-}
-function sourceLabel(r: Recipe): string {
-  if (r.sourceUrl) { try { return new URL(r.sourceUrl).hostname.replace(/^www\./, ""); } catch { /* fall through */ } }
-  return r.creator;
 }
 /** Durations written in a step: "25 minutes", "25-30 minutes", "1 hour",
  *  "30 seconds", "1 hour 15 minutes" (one compound duration). */
