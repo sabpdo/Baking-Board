@@ -32,6 +32,9 @@ export interface Profile {
   reelCollections?: ReelCollection[];
   /** Reel URLs skipped in Watch (hidden until un-skipped). */
   skippedReels?: string[];
+  /** Public cookbook ids this baker follows / likes (Discover). */
+  followingCookbooks?: string[];
+  likedCookbooks?: string[];
   /** True once the profile has a password (claimed); set by the server. */
   claimed?: boolean;
 }

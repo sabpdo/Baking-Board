@@ -5,6 +5,10 @@ export interface DiscoverReel {
   shortcode: string; url: string; embedUrl: string; title: string;
   creator: string; caption: string; thumbnailUrl: string | null;
   searchQuery: string; discoveredAt: string | null;
+  /** Optional direct MP4 supplied by a trusted extractor. When present,
+   *  Watch uses a native muted-autoplay player instead of Instagram's
+   *  click-to-play embed. Never derived by scraping Instagram here. */
+  videoUrl?: string | null;
 }
 
 export const SEED_REELS = seed as DiscoverReel[];
@@ -21,13 +25,15 @@ export function cleanReel(input: any): DiscoverReel | null {
   if (!BAKING.test(`${title} ${caption} ${input.searchQuery ?? ""}`)) return null;
   const thumb = typeof input.thumbnailUrl === "string" && /^https:\/\//.test(input.thumbnailUrl)
     ? input.thumbnailUrl : null;
+  const videoUrl = typeof input.videoUrl === "string" && /^https:\/\//.test(input.videoUrl)
+    ? input.videoUrl : null;
   return {
     shortcode,
     url: `https://www.instagram.com/reel/${shortcode}/`,
     embedUrl: `https://www.instagram.com/reel/${shortcode}/embed/`,
     title: title || "Baking reel",
     creator: String(input.creator ?? "").trim().slice(0, 80),
-    caption, thumbnailUrl: thumb,
+    caption, thumbnailUrl: thumb, videoUrl,
     searchQuery: String(input.searchQuery ?? "").trim().slice(0, 120),
     discoveredAt: null,
   };

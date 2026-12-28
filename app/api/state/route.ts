@@ -49,7 +49,9 @@ export async function GET(req: Request) {
         ...(own ? (() => { const x = extras.find((r: any) => r.baker_id === b.id)?.data ?? {};
           return { checkedIngredients: x.checkedIngredients ?? {},
             reelCollections: Array.isArray(x.reelCollections) ? x.reelCollections : [],
-            skippedReels: Array.isArray(x.skippedReels) ? x.skippedReels : [] }; })() : {}),
+            skippedReels: Array.isArray(x.skippedReels) ? x.skippedReels : [],
+            followingCookbooks: Array.isArray(x.followingCookbooks) ? x.followingCookbooks : [],
+            likedCookbooks: Array.isArray(x.likedCookbooks) ? x.likedCookbooks : [] }; })() : {}),
       };
     });
     return NextResponse.json({ configured: true, me, profiles });
@@ -114,6 +116,8 @@ export async function POST(req: Request) {
       .map((c) => ({ id: String(c.id ?? "").slice(0, 60), name: c.name.slice(0, 80),
         urls: (Array.isArray(c.urls) ? c.urls : []).filter((u) => typeof u === "string").slice(0, 500) })),
     skippedReels: (p.skippedReels ?? []).filter((u) => typeof u === "string").slice(0, 1000),
+    followingCookbooks: (p.followingCookbooks ?? []).filter((u) => typeof u === "string").slice(0, 500),
+    likedCookbooks: (p.likedCookbooks ?? []).filter((u) => typeof u === "string").slice(0, 500),
   };
   queries.push(q`INSERT INTO baker_extras (baker_id, data) VALUES (${me.id}, ${JSON.stringify(extras)}::jsonb)
     ON CONFLICT (baker_id) DO UPDATE SET data = EXCLUDED.data`);

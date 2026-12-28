@@ -1702,3 +1702,84 @@ h1,h2,h3,.card h3,.reel-bottom h3,.dialog h3{overflow-wrap:break-word}
 }
 
 .review .rhead>span:first-child{white-space:nowrap}
+
+/* --- Decluttered hero/nav + Discover cookbooks + Watch autoplay --- */
+.hero-inner{padding:42px 24px 30px}
+.hero-search-bar{margin-top:22px}
+.hero-search{position:relative;max-width:620px;width:100%}
+.hero-search input{width:100%;padding-right:86px}
+.search-kbd{position:absolute;right:8px;top:50%;transform:translateY(-50%);
+  border:1px solid var(--line);background:var(--paper);color:var(--muted);
+  border-radius:999px;padding:6px 10px;font:inherit;font-size:.78rem;font-weight:700;
+  cursor:pointer;min-height:34px}
+.search-kbd:hover{color:var(--ink);border-color:var(--ink)}
+.add-menu{position:relative}
+.add-menu .chev{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;
+  stroke-linecap:round;transition:transform .2s ease}
+.add-menu.open .chev{transform:rotate(180deg)}
+.add-panel{position:absolute;right:0;top:calc(100% + 6px);z-index:40;min-width:205px;
+  background:var(--cream,#faf6ee);border:1px solid var(--line);border-radius:14px;
+  box-shadow:var(--shadow-lift);padding:6px;display:grid}
+.add-panel button{display:flex;align-items:center;gap:9px;border:0;background:none;
+  font:inherit;font-weight:600;color:var(--ink);text-align:left;padding:11px 12px;
+  border-radius:9px;cursor:pointer;min-height:44px;white-space:nowrap}
+.add-panel button:hover{background:var(--butter-soft)}
+.reel-video{width:min(480px,100%);height:100%;object-fit:cover;display:block;background:#171310}
+.discover-wrap{max-width:980px;margin:0 auto;padding:8px 0 36px}
+.discover-head{margin-bottom:18px}
+.discover-back{margin:4px 0 16px}
+.cookbook-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(270px,100%),1fr));gap:18px}
+.cookbook-card{border:1px solid var(--line);border-radius:6px;background:var(--paper);
+  overflow:hidden;display:grid}
+.cookbook-card-main{border:0;background:none;font:inherit;color:inherit;text-align:left;
+  padding:0;cursor:pointer;display:grid}
+.cookbook-cover{aspect-ratio:4/3;background:var(--butter-soft);display:grid;place-items:center;overflow:hidden}
+.cookbook-cover img{width:100%;height:100%;object-fit:cover;display:block}
+.cookbook-cover .media-initial{font-family:var(--font-serif),Georgia,serif;font-size:72px;color:var(--caramel-dark)}
+.cookbook-card-text{display:grid;gap:5px;padding:16px 18px 14px;color:var(--muted);line-height:1.45}
+.cookbook-card-text strong{font-family:var(--font-serif),Georgia,serif;font-size:1.35rem;color:var(--ink)}
+.cookbook-card-open{font-weight:700;color:var(--caramel-dark)}
+.cookbook-social{display:flex;gap:8px;flex-wrap:wrap;padding:0 18px 16px}
+.cookbook-social button{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);
+  background:var(--cream,#faf6ee);color:var(--ink);font:inherit;font-size:.88rem;font-weight:700;
+  border-radius:999px;padding:8px 13px;min-height:40px;cursor:pointer}
+.cookbook-social button.on{background:var(--ink);color:var(--cream,#faf6ee);border-color:var(--ink)}
+.cookbook-social .ui-icon,.cookbook-social .heart-icon{width:16px;height:16px}
+.discover-detail-head{display:flex;align-items:center;gap:16px;flex-wrap:wrap;
+  border-bottom:1px solid var(--ink);padding-bottom:18px;margin-bottom:18px}
+.discover-detail-head h2{margin:0;font-size:clamp(1.8rem,4vw,2.6rem)}
+.discover-detail-head p{margin:5px 0 0;color:var(--muted)}
+.discover-detail-head .cookbook-social{margin-left:auto;padding:0}
+.discover-monogram{width:58px;height:58px;flex:0 0 auto;border-radius:50%;display:grid;place-items:center;
+  background:var(--ink);color:var(--cream,#faf6ee);font-family:var(--font-serif),Georgia,serif;
+  font-size:1.6rem;font-weight:700}
+.discover-entry-list{display:grid;gap:14px}
+.discover-entry{border:1px solid var(--line);border-radius:6px;background:var(--paper);
+  padding:14px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center}
+.discover-entry-main{display:flex;gap:14px;align-items:center;border:0;background:none;
+  font:inherit;color:inherit;text-align:left;padding:0;cursor:pointer;min-width:0}
+.discover-entry-cover{width:92px;height:92px;flex:0 0 auto;border-radius:4px;overflow:hidden;
+  background:var(--butter-soft);display:grid;place-items:center}
+.discover-entry-cover img{width:100%;height:100%;object-fit:cover;display:block}
+.discover-entry-cover .media-initial{font-family:var(--font-serif),Georgia,serif;font-size:38px;color:var(--caramel-dark)}
+.discover-entry-text{display:grid;gap:3px;min-width:0;color:var(--muted);line-height:1.45}
+.discover-entry-text strong{font-family:var(--font-serif),Georgia,serif;font-size:1.25rem;color:var(--ink)}
+.discover-stars{color:var(--caramel-dark);letter-spacing:2px}
+.discover-review{color:#5d4633;font-style:italic;overflow-wrap:break-word}
+.discover-entry-photos{grid-column:1/-1;display:flex;gap:8px;overflow-x:auto;padding-bottom:2px}
+.discover-entry-photos img{width:86px;height:86px;flex:0 0 auto;object-fit:cover;border-radius:4px;border:1px solid var(--line)}
+.discover-save{white-space:nowrap}
+@media(max-width:640px){
+  .hero-inner{padding:32px 18px 24px}
+  .discover-wrap{padding-bottom:28px}
+  .cookbook-grid{grid-template-columns:1fr}
+  .discover-detail-head{align-items:flex-start}
+  .discover-detail-head .cookbook-social{margin-left:74px}
+  .discover-entry{grid-template-columns:1fr}
+  .discover-save{justify-self:start}
+  .discover-entry-cover{width:76px;height:76px}
+}
+@media(max-width:420px){
+  .nav-primary .view-tabs{gap:12px}
+  .discover-detail-head .cookbook-social{margin-left:0}
+}

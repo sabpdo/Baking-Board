@@ -48,6 +48,8 @@ function mergeProfile(server: Profile, local?: Profile): Profile {
     reelCollections: [...(local.reelCollections ?? []),
       ...(server.reelCollections ?? []).filter((c) => !(local.reelCollections ?? []).some((x) => x.id === c.id))],
     skippedReels: [...new Set([...(local.skippedReels ?? []), ...(server.skippedReels ?? [])])],
+    followingCookbooks: [...new Set([...(local.followingCookbooks ?? []), ...(server.followingCookbooks ?? [])])],
+    likedCookbooks: [...new Set([...(local.likedCookbooks ?? []), ...(server.likedCookbooks ?? [])])],
     photos, imported };
 }
 
@@ -83,11 +85,12 @@ export default function Home() {
   const [doneOnly, setDoneOnly] = useState(false);
   const [openId, setOpenId] = useState<number | null>(null);
   const [sheet, setSheet] = useState<null | "pantry" | "profile">(null);
-  const [view, setView] = useState<"recipes" | "today" | "import" | "watch" | "techniques" | "extractor">("recipes");
+  const [view, setView] = useState<"recipes" | "today" | "import" | "watch" | "discover" | "techniques" | "extractor">("recipes");
   const [queueStatus, setQueueStatus] = useState<Record<string, string>>({});
   const [extracted, setExtracted] = useState<Recipe[]>([]);
   const [catOpen, setCatOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [cookbookOpen, setCookbookOpen] = useState(false);
   const [showTags, setShowTags] = useState(false);
@@ -163,10 +166,11 @@ export default function Home() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setSearchOpen((v) => !v); }
-      if (e.key === "Escape") { setOpenId(null); setSheet(null); setCatOpen(false); setAccountOpen(false); setSearchOpen(false); setCookbookOpen(false); } };
+      if (e.key === "Escape") { setOpenId(null); setSheet(null); setCatOpen(false); setAccountOpen(false); setAddOpen(false); setSearchOpen(false); setCookbookOpen(false); } };
     const onDown = (e: PointerEvent) => {
       if (!(e.target as HTMLElement).closest(".cat-menu")) setCatOpen(false);
       if (!(e.target as HTMLElement).closest(".account-menu")) setAccountOpen(false);
+      if (!(e.target as HTMLElement).closest(".add-menu")) setAddOpen(false);
     };
     window.addEventListener("keydown", onKey);
     document.addEventListener("pointerdown", onDown);
@@ -204,7 +208,7 @@ export default function Home() {
     try { localStorage.setItem(SESSION_KEY, "out"); } catch { /* noop */ }
     // Clear my private data from this device; the account keeps it all.
     if (cloud && meId) setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) =>
-      p.id === meId ? { ...p, pantry: [], pantryMeta: {}, favs: [], done: {}, imported: [], checkedIngredients: {}, reelCollections: [], skippedReels: [] } : p) }));
+      p.id === meId ? { ...p, pantry: [], pantryMeta: {}, favs: [], done: {}, imported: [], checkedIngredients: {}, reelCollections: [], skippedReels: [], followingCookbooks: [], likedCookbooks: [] } : p) }));
   };
   const requireLogin = () => { setSheet("profile"); };
   const pantry = useMemo(() => new Set(me?.pantry ?? []), [me]);
@@ -283,18 +287,16 @@ export default function Home() {
       <header className="hero">
         <BakingIcons variant="hero" />
         <div className="hero-inner">
-        <p className="eyebrow">Sabrina&apos;s saved recipes</p>
         <h1>Baking Hub</h1>
-        <p className="sub">{recipesOnly.length} saved recipes, {techniques.length} techniques. Tiramisus, brown butter cookies, cakes &amp; more.</p>
-        <div className="bar">
-          <label className="search">
+        <div className="bar hero-search-bar">
+          <label className="search hero-search">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
-            <input type="search" placeholder="Search flavor, creator, recipe…" value={q} onChange={(e) => setQ(e.target.value)} />
+            <input type="search" placeholder="Search recipes, techniques, reels…" value={q}
+              aria-label="Search recipes, techniques and reels"
+              onChange={(e) => { setQ(e.target.value); if (view !== "recipes" && view !== "techniques") setView("recipes"); }} />
+            <button type="button" className="search-kbd" onClick={() => setSearchOpen(true)}
+              aria-label="Open search everything">Ctrl K</button>
           </label>
-          <button className="btn" onClick={() => setSearchOpen(true)} aria-label="Search recipes, techniques and reels">
-            <Icon name="search" /> Search everything <span className="kbd-hint">Ctrl K</span></button>
-          <button className="btn btn-primary" onClick={bakeToday}><Icon name="sparkle" /> Bake today</button>
-          <button className={`btn${view === "import" ? " on" : ""}`} onClick={() => setView(view === "import" ? "recipes" : "import")}><Icon name="plus" /> Import a recipe</button>
         </div>
       </div></header>
 
@@ -304,11 +306,24 @@ export default function Home() {
             <button className={view === "recipes" ? "on" : ""} aria-current={view === "recipes" ? "page" : undefined} onClick={() => setView("recipes")}>Recipes</button>
             <button className={view === "today" ? "on" : ""} aria-current={view === "today" ? "page" : undefined} onClick={() => setView("today")}>Bake today</button>
             <button className={view === "watch" ? "on" : ""} aria-current={view === "watch" ? "page" : undefined} onClick={() => setView("watch")}>Watch</button>
+            <button className={view === "discover" ? "on" : ""} aria-current={view === "discover" ? "page" : undefined} onClick={() => setView("discover")}>Discover</button>
             <button className={view === "techniques" ? "on" : ""} aria-current={view === "techniques" ? "page" : undefined} onClick={() => setView("techniques")}>Techniques</button>
           </nav>
           <div className="nav-primary-right">
-            <button className={`btn btn-primary nav-add${view === "extractor" ? " on" : ""}`}
-              onClick={() => setView("extractor")}><Icon name="plus" /> Add from a reel</button>
+            <div className={`add-menu${addOpen ? " open" : ""}`}>
+              <button className={`btn btn-primary nav-add${view === "extractor" || view === "import" ? " on" : ""}`}
+                aria-haspopup="menu" aria-expanded={addOpen} onClick={() => setAddOpen(!addOpen)}>
+                <Icon name="plus" /> Add
+                <svg className="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+              </button>
+              {addOpen && (
+                <div className="add-panel" role="menu" aria-label="Add a recipe">
+                  <button role="menuitem" onClick={() => { setAddOpen(false); setView("extractor"); }}>
+                    <Icon name="play" /> Add from a reel</button>
+                  <button role="menuitem" onClick={() => { setAddOpen(false); setView("import"); }}>
+                    <Icon name="plus" /> Import a recipe</button>
+                </div>)}
+            </div>
             {loggedIn ? (
               <div className={`account-menu${accountOpen ? " open" : ""}`}>
                 <button className="account-trigger" aria-haspopup="menu" aria-expanded={accountOpen}
@@ -330,7 +345,7 @@ export default function Home() {
             )}
           </div>
         </div>
-        <div className="nav-secondary">
+        {(view === "recipes" || view === "techniques") && <div className="nav-secondary">
           <nav aria-label="Recipe filters" className="nav-filters">
           <div className={`cat-menu${catOpen ? " open" : ""}`}
             onMouseEnter={() => { if (window.matchMedia("(hover: hover)").matches) setCatOpen(true); }}
@@ -346,7 +361,7 @@ export default function Home() {
                 const preview = inCat.find((r) => r.imageUrl) ?? inCat[0];
                 return (
                   <button key={c} role="menuitem" className={`cat-item${c === cat ? " on" : ""}`}
-                    onClick={() => { setCat(c); setCatOpen(false); if (view === "import" || view === "techniques") setView("recipes"); }}>
+                    onClick={() => { setCat(c); setCatOpen(false); if (view !== "recipes") setView("recipes"); }}>
                     <span className="cat-thumb">
                       {preview?.imageUrl
                         ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={preview.imageUrl} alt="" />
@@ -371,8 +386,8 @@ export default function Home() {
             <button onClick={() => setCookbookOpen(true)}><Icon name="printer" /> Cookbook</button>
             <button onClick={openManualTimer}><Icon name="clock" /> Timer</button>
           </nav>
-        </div>
-        {showTags && <nav aria-label="Tags" className="nav-tags">{tags.map((t) => (
+        </div>}
+        {showTags && (view === "recipes" || view === "techniques") && <nav aria-label="Tags" className="nav-tags">{tags.map((t) => (
           <button key={t} className={t === tag ? "on" : ""} onClick={() => setTag(tag === t ? "" : t)}>{t}</button>))}</nav>}
         {!loggedIn && (
           <p className="logged-out-note">Browsing as a guest.
@@ -417,6 +432,9 @@ export default function Home() {
             onSaved={(id) => { setView("recipes"); setOpenId(id); }} />
         ) : view === "watch" ? (
           <WatchFeed saved={recipesOnly} onOpen={setOpenId} addState={addState} onAdd={addToBook} loggedIn={loggedIn} me={me} updateMe={updateMe} onRequireLogin={requireLogin} />
+        ) : view === "discover" ? (
+          <DiscoverCookbooks db={db} me={me} recipes={allRecipes} loggedIn={loggedIn}
+            updateMe={updateMe} onRequireLogin={requireLogin} onOpen={setOpenId} />
         ) : view === "techniques" ? (<>
           <div className="section-head techniques-head">
             <h2>Techniques</h2>
@@ -532,20 +550,189 @@ function AddToBookButton({ url, title, state, onAdd, compact = false, label }: {
     </button>);
 }
 
+/* ---------- Discover: other bakers' public cookbooks ---------- */
+// A public cookbook is only what a baker already shares in the app:
+// their star ratings, written reviews, and bake photos, matched to the
+// shared recipe collection. Pantry, favorites, done dates, imported
+// recipes, checked ingredients, collections, and notes are never read
+// here (the state API does not send them for other bakers either).
+function DiscoverCookbooks({ db, me, recipes, loggedIn, updateMe, onRequireLogin, onOpen }: {
+  db: ProfileDB; me: Profile; recipes: Recipe[]; loggedIn: boolean;
+  updateMe: (fn: (p: Profile) => Profile) => void;
+  onRequireLogin: () => void; onOpen: (id: number) => void;
+}) {
+  const [openCookbookId, setOpenCookbookId] = useState<string | null>(null);
+  const [counts, setCounts] = useState<Record<string, { followers: number; likes: number }>>({});
+  const [toast, setToast] = useState("");
+  useEffect(() => {
+    let live = true;
+    fetch("/api/cookbooks").then((r) => r.json())
+      .then((d) => { if (live && d.counts) setCounts(d.counts); })
+      .catch(() => {});
+    return () => { live = false; };
+  }, []);
+  const byId = useMemo(() => new Map(recipes.map((r) => [r.id, r])), [recipes]);
+  const cookbooks = db.profiles
+    .filter((p) => p.id !== "guest" && (!loggedIn || p.id !== me.id))
+    .map((owner) => {
+      const ids = [...new Set([
+        ...Object.keys(owner.ratings).map(Number),
+        ...Object.keys(owner.photos).map(Number),
+      ])].filter((id) => byId.has(id));
+      const entries = ids.map((id) => ({
+        recipe: byId.get(id)!,
+        rating: owner.ratings[id],
+        photos: owner.photos[id] ?? [],
+      })).sort((a, b) =>
+        Number(Boolean(b.photos.length)) - Number(Boolean(a.photos.length)) ||
+        (b.rating?.stars ?? 0) - (a.rating?.stars ?? 0));
+      const reviewCount = entries.filter((e) => e.rating?.review?.trim()).length;
+      const photoCount = entries.reduce((n, e) => n + e.photos.length, 0);
+      const cover = entries.find((e) => e.photos[0])?.photos[0]
+        ?? entries.find((e) => e.recipe.imageUrl)?.recipe.imageUrl ?? null;
+      return { owner, entries, reviewCount, photoCount, cover };
+    })
+    .sort((a, b) => b.entries.length - a.entries.length || a.owner.name.localeCompare(b.owner.name));
+  const selected = cookbooks.find((c) => c.owner.id === openCookbookId) ?? null;
+  const showToast = (msg: string) => { setToast(msg); setTimeout(() => setToast(""), 2600); };
+  const toggleList = (key: "followingCookbooks" | "likedCookbooks", id: string, label: string) => {
+    if (!loggedIn) { onRequireLogin(); return; }
+    const active = (me[key] ?? []).includes(id);
+    updateMe((p) => ({ ...p, [key]: active
+      ? (p[key] ?? []).filter((x) => x !== id)
+      : [...new Set([...(p[key] ?? []), id])] }));
+    setCounts((prev) => {
+      const cur = prev[id] ?? { followers: 0, likes: 0 };
+      const field = key === "followingCookbooks" ? "followers" : "likes";
+      return { ...prev, [id]: { ...cur, [field]: Math.max(0, cur[field] + (active ? -1 : 1)) } };
+    });
+    showToast(active ? `Removed ${label}` : label === "follow" ? "Following this cookbook" : "Liked this cookbook");
+  };
+  const saveRecipe = (recipe: Recipe) => {
+    if (!loggedIn) { onRequireLogin(); return; }
+    if (me.favs.includes(recipe.id)) { showToast("Already saved in your book"); return; }
+    updateMe((p) => ({ ...p, favs: [...new Set([...p.favs, recipe.id])] }));
+    showToast(`Saved ${recipe.groupLabel || recipe.title} to your book`);
+  };
+  const socialButtons = (owner: Profile) => {
+    const following = (me.followingCookbooks ?? []).includes(owner.id);
+    const liked = (me.likedCookbooks ?? []).includes(owner.id);
+    const c = counts[owner.id] ?? { followers: 0, likes: 0 };
+    return (
+      <div className="cookbook-social">
+        <button type="button" className={following ? "on" : ""} aria-pressed={following}
+          onClick={() => toggleList("followingCookbooks", owner.id, "follow")}>
+          <Icon name="user" /> {following ? "Following" : "Follow"}{c.followers ? ` · ${c.followers}` : ""}
+        </button>
+        <button type="button" className={liked ? "on" : ""} aria-pressed={liked}
+          onClick={() => toggleList("likedCookbooks", owner.id, "like")}>
+          <HeartIcon filled={liked} /> {liked ? "Liked" : "Like"}{c.likes ? ` · ${c.likes}` : ""}
+        </button>
+      </div>);
+  };
+
+  if (selected) {
+    const { owner, entries } = selected;
+    return (
+      <section className="discover-wrap" aria-label={`${owner.name}'s cookbook`}>
+        <button type="button" className="text-link discover-back" onClick={() => setOpenCookbookId(null)}>
+          ← All cookbooks</button>
+        <div className="discover-detail-head">
+          <span className="discover-monogram" aria-hidden="true">{owner.name.charAt(0)}</span>
+          <div>
+            <h2>{owner.name}&apos;s cookbook</h2>
+            <p>{entries.length} public {entries.length === 1 ? "bake" : "bakes"} · {selected.reviewCount} {selected.reviewCount === 1 ? "review" : "reviews"} · {selected.photoCount} bake {selected.photoCount === 1 ? "photo" : "photos"}</p>
+          </div>
+          {socialButtons(owner)}
+        </div>
+        {toast && <p className="watch-toast" role="status">{toast}</p>}
+        {!entries.length ? (
+          <div className="empty-state"><BakingIcons variant="empty" />
+            <p>{owner.name} has not shared any reviews or bake photos yet.</p></div>
+        ) : (
+          <div className="discover-entry-list">
+            {entries.map(({ recipe, rating, photos }) => (
+              <article key={recipe.id} className="discover-entry">
+                <button type="button" className="discover-entry-main" onClick={() => onOpen(recipe.id)}>
+                  <span className="discover-entry-cover">
+                    {photos[0] || recipe.imageUrl
+                      ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={photos[0] ?? recipe.imageUrl!} alt="" loading="lazy" />
+                      : <span className="media-initial">{recipe.title.charAt(0)}</span>}
+                  </span>
+                  <span className="discover-entry-text">
+                    <strong>{recipe.groupLabel || recipe.title}</strong>
+                    <span>{recipe.creator}{recipe.timeText ? ` · ${recipe.timeText}` : ""}</span>
+                    {rating?.stars ? <span className="discover-stars" aria-label={`${rating.stars} out of 5 stars`}>
+                      {"★".repeat(rating.stars)}{"☆".repeat(5 - rating.stars)}</span> : null}
+                    {rating?.review?.trim() && <span className="discover-review">“{rating.review.trim()}”</span>}
+                  </span>
+                </button>
+                {photos.length > 1 && (
+                  <div className="discover-entry-photos" aria-label={`${owner.name}'s bake photos`}>
+                    {photos.slice(1, 5).map((src, i) => (
+                      /* eslint-disable-next-line @next/next/no-img-element */
+                      <img key={`${src}-${i}`} src={src} alt="" loading="lazy" />))}
+                  </div>)}
+                <button type="button" className="btn discover-save" onClick={() => saveRecipe(recipe)}>
+                  <Icon name={me.favs.includes(recipe.id) ? "check" : "bookmark"} filled={me.favs.includes(recipe.id)} />
+                  {me.favs.includes(recipe.id) ? "Saved" : "Save to my book"}
+                </button>
+              </article>))}
+          </div>)}
+      </section>);
+  }
+
+  return (
+    <section className="discover-wrap" aria-label="Discover cookbooks">
+      <div className="section-head discover-head">
+        <h2>Discover cookbooks</h2>
+        <p>See what other bakers have made, reviewed, and photographed.</p>
+      </div>
+      {toast && <p className="watch-toast" role="status">{toast}</p>}
+      {!cookbooks.length ? (
+        <div className="empty-state"><BakingIcons variant="empty" />
+          <p>No other cookbooks yet. When another baker joins and shares a review or bake photo, it will show up here.</p></div>
+      ) : (
+        <div className="cookbook-grid">
+          {cookbooks.map(({ owner, entries, reviewCount, photoCount, cover }) => (
+            <article key={owner.id} className="cookbook-card">
+              <button type="button" className="cookbook-card-main" onClick={() => setOpenCookbookId(owner.id)}
+                aria-label={`Open ${owner.name}'s cookbook`}>
+                <span className="cookbook-cover">
+                  {cover
+                    ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={cover} alt="" loading="lazy" />
+                    : <span className="media-initial">{owner.name.charAt(0)}</span>}
+                </span>
+                <span className="cookbook-card-text">
+                  <strong>{owner.name}&apos;s cookbook</strong>
+                  <span>{entries.length} public {entries.length === 1 ? "bake" : "bakes"} · {reviewCount} {reviewCount === 1 ? "review" : "reviews"} · {photoCount} {photoCount === 1 ? "photo" : "photos"}</span>
+                  <span className="cookbook-card-open">Open cookbook →</span>
+                </span>
+              </button>
+              {socialButtons(owner)}
+            </article>))}
+        </div>)}
+    </section>);
+}
+
 /* ---------- Watch: Reels-style discovery feed, no overlay cards ---------- */
-// Always rebuild the embed URL from the shortcode. Stored embedUrls and
-// undocumented query params (?autoplay=1&muted=1) can make Instagram serve
-// its full reel page inside the frame, where every tap is a link out to
-// Instagram. The canonical /embed/ document is the inline player.
+// Always rebuild the embed URL from the shortcode so stored URLs cannot
+// send Sabrina to Instagram's full reel page. Instagram does not document
+// an autoplay API for embeds; the canonical embed is therefore mounted
+// only for the active reel with autoplay/muted/playsinline requested and
+// the iframe Permissions Policy granting autoplay. If a trusted extractor
+// supplies a direct videoUrl, Watch uses a native muted-autoplay player
+// instead, which browsers do allow and which we can pause/unmute.
 const igShortcode = (u: string | null | undefined) =>
   u?.match(/instagram\.com\/(?:reel|p)\/([\w-]+)/)?.[1] ?? null;
 const igEmbedUrl = (r: { url: string; embedUrl: string }) => {
   const code = igShortcode(r.url) ?? igShortcode(r.embedUrl);
-  return code ? `https://www.instagram.com/reel/${code}/embed/` : "";
+  return code ? `https://www.instagram.com/reel/${code}/embed/?autoplay=1&muted=1&playsinline=1` : "";
 };
 type DiscoverReel = {
   shortcode: string; url: string; embedUrl: string; title: string;
   creator: string; caption: string; thumbnailUrl: string | null; searchQuery: string;
+  videoUrl?: string | null;
 };
 function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onRequireLogin }: {
   saved: Recipe[]; onOpen: (id: number) => void;
@@ -565,13 +752,16 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
   const [tab, setTab] = useState<"discover" | "saved">("discover");
   const [reels, setReels] = useState<DiscoverReel[] | null>(null);
   const [active, setActive] = useState(0);
-  // Instagram's embed is cross-origin: no documented autoplay/mute/pause API.
-  // Only the active reel's player is mounted (autoplay attempted, muted);
-  // tapping it uses Instagram's own play button. Pausing unmounts the player,
-  // which is the one reliable way to stop it from here.
+  // Only the active reel's player is mounted. Native video autoplays muted
+  // and can be paused/unmuted here. Instagram's cross-origin embed has no
+  // documented autoplay/mute/pause API, so autoplay is requested in the
+  // canonical embed URL + Permissions Policy, and pausing unmounts it —
+  // the one reliable way to stop that player from here.
   const [pausedFor, setPausedFor] = useState<string | null>(null);
   const [loadedFor, setLoadedFor] = useState<string | null>(null);
   const [failedFor, setFailedFor] = useState<string | null>(null);
+  const [soundOn, setSoundOn] = useState(false);
+  const videoRef = useRef<HTMLVideoElement>(null);
   const feedRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -657,6 +847,7 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
     return () => clearTimeout(t);
   }, [activeKey, pausedFor, loadedFor]);
 
+  useEffect(() => { setSoundOn(false); }, [activeKey]);
   const scrollTo = (i: number) => {
     const root = feedRef.current;
     const el = root?.querySelector<HTMLElement>(`[data-i="${i}"]`);
@@ -675,7 +866,7 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
             <Icon name="bookmark" /> Your saves</button>
         </div>
         <p className="watch-note">{tab === "discover"
-          ? "Swipe right (or tap Save) to keep a reel, swipe left to skip it. Tap a reel to play."
+          ? "Swipe right (or tap Save) to keep a reel, swipe left to skip it. Reels play here."
           : "Reels from your recipe book and your collections."}</p>
         <div className="collection-bar" aria-label="Reel collections">
           <button type="button" className={`chip-btn${!collectionFilter ? " on" : ""}`}
@@ -755,19 +946,29 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
                 {drag?.key === reelKey && drag.dx < -24 && (
                   <span className="swipe-badge skip"><Icon name="x" /> Skip</span>)}
                 <div className="reel-media">
-                  {showPlayer
+                  {showPlayer && r.videoUrl
+                    ? <video key={reelKey} ref={videoRef} className="reel-video"
+                        src={r.videoUrl} poster={r.thumbnailUrl ?? undefined}
+                        autoPlay muted={!soundOn} loop playsInline preload="auto"
+                        aria-label={`${r.title} — tap to pause or play`}
+                        onCanPlay={() => setLoadedFor(reelKey)}
+                        onError={() => setFailedFor(reelKey)}
+                        onClick={() => {
+                          const v = videoRef.current; if (!v) return;
+                          if (v.paused) void v.play().catch(() => {}); else v.pause();
+                        }} />
+                    : showPlayer
                     ? /* sandbox without allow-popups/allow-top-navigation:
                          Instagram's header, footer and "Watch on Instagram"
-                         links inside the embed cannot navigate Sabrina away;
-                         the video itself still plays inline on tap. */
+                         links inside the embed cannot navigate Sabrina away. */
                       <iframe key={reelKey}
                         src={embedSrc}
-                        title={`${r.title} — tap the video to play it here`}
+                        title={`${r.title} — playing here`}
                         loading="eager" scrolling="no"
                         sandbox="allow-scripts allow-same-origin allow-presentation"
                         referrerPolicy="strict-origin-when-cross-origin"
                         onLoad={() => setLoadedFor(reelKey)}
-                        allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+                        allow="autoplay *; encrypted-media; picture-in-picture; fullscreen"
                         allowFullScreen />
                     : isActive && embedFailed && !isPaused
                       ? <div className="reel-fallback">
@@ -840,6 +1041,16 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
                       else setPausedFor(reelKey);
                     }}>
                     <Icon name={isPaused || !isActive ? "play" : "pause"} filled /></button>
+                  {isActive && r.videoUrl && (
+                    <button type="button" className="rail-btn" aria-pressed={soundOn}
+                      aria-label={soundOn ? "Mute reel" : "Unmute reel"}
+                      title={soundOn ? "Mute reel" : "Unmute reel"}
+                      onClick={() => {
+                        const next = !soundOn; setSoundOn(next);
+                        const v = videoRef.current;
+                        if (v) { v.muted = !next; if (next) void v.play().catch(() => {}); }
+                      }}>
+                      <Icon name={soundOn ? "volume" : "mute"} /></button>)}
                   <button type="button" className="rail-btn" disabled={i === 0}
                     aria-label="Previous reel" title="Previous reel"
                     onClick={() => scrollTo(i - 1)}>
