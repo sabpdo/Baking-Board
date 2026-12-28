@@ -1,8 +1,10 @@
 "use client";
 /**
  * Recipe-aware timers, app-wide.
- * Tapping a duration in a step opens the timer modal preset to that step.
- * Multiple timers run at once, live in a floating dock, survive navigating
+ * Tapping a duration in a step opens a draggable timer overlay preset to
+ * that step. It is not a modal: no backdrop, the page stays usable, and
+ * it can be moved, minimized to a pill, or closed while timers keep
+ * running. Multiple timers stack in the overlay, survive navigating
  * between recipes/views, and persist (end timestamps) across refresh.
  * Alerts: chime + spoken + notification while the app is open or in the
  * background. After fully closing the app they cannot fire (no push yet).
@@ -16,7 +18,7 @@ type BakeTimer = {
   endsAt: number | null; // null = paused, left holds remaining
   left: number; done: boolean;
 };
-type ModalState =
+type PanelState =
   | { kind: "preset"; preset: TimerPreset }
   | { kind: "manual" }
   | { kind: "timer"; id: string }
@@ -24,6 +26,8 @@ type ModalState =
 
 const KEY = "baking-hub-timers-v1";
 const MUTE_KEY = "baking-hub-timer-muted";
+const UI_KEY = "baking-hub-timer-overlay-v1";
+type OverlayUi = { x: number; y: number; minimized: boolean; open: boolean };
 
 const TimerCtx = createContext<{
   openTimer: (preset: TimerPreset) => void;
@@ -89,7 +93,10 @@ const XIco = () => <Ico d={<path d="M6 6l12 12M18 6L6 18" />} />;
 
 export default function TimerProvider({ children }: { children: React.ReactNode }) {
   const [timers, setTimers] = useState<BakeTimer[]>([]);
-  const [modal, setModal] = useState<ModalState>(null);
+  const [panel, setPanel] = useState<PanelState>(null);
+  const [ui, setUi] = useState<OverlayUi>({ x: -1, y: -1, minimized: false, open: false });
+  const panelRef = useRef<HTMLDivElement>(null);
+  const dragRef = useRef<{ dx: number; dy: number } | null>(null);
   const [muted, setMuted] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const fired = useRef<Set<string>>(new Set());
@@ -98,6 +105,8 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
   useEffect(() => {
     try {
       setMuted(localStorage.getItem(MUTE_KEY) === "1");
+      const savedUi = localStorage.getItem(UI_KEY);
+      if (savedUi) setUi((prev) => ({ ...prev, ...JSON.parse(savedUi) }));
       const raw = localStorage.getItem(KEY);
       if (raw) {
         const saved = JSON.parse(raw) as BakeTimer[];
@@ -112,13 +121,29 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
   useEffect(() => {
     try { localStorage.setItem(MUTE_KEY, muted ? "1" : "0"); } catch { /* noop */ }
   }, [muted]);
+  useEffect(() => {
+    try { localStorage.setItem(UI_KEY, JSON.stringify(ui)); } catch { /* noop */ }
+  }, [ui]);
+  // Keep a restored/dragged panel inside the viewport on resize/rotate.
+  useEffect(() => {
+    const clamp = () => setUi((prev) => {
+      if (prev.x < 0 || prev.y < 0) return prev;
+      const w = panelRef.current?.offsetWidth ?? 380;
+      const h = panelRef.current?.offsetHeight ?? 120;
+      return { ...prev,
+        x: Math.max(8, Math.min(prev.x, window.innerWidth - w - 8)),
+        y: Math.max(8, Math.min(prev.y, window.innerHeight - Math.min(h, 120) - 8)) };
+    });
+    window.addEventListener("resize", clamp);
+    return () => window.removeEventListener("resize", clamp);
+  }, []);
 
   const anyRunning = timers.some((t) => t.endsAt && !t.done);
   useEffect(() => {
-    if (!anyRunning && !modal) return;
+    if (!anyRunning && !panel) return;
     const iv = setInterval(() => setNow(Date.now()), 500);
     return () => clearInterval(iv);
-  }, [anyRunning, modal]);
+  }, [anyRunning, panel]);
 
   // Fire finish alerts exactly once per timer.
   useEffect(() => {
@@ -127,6 +152,8 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
         fired.current.add(t.id);
         if (!muted) { chime(); speakText(`${t.label} timer done!`, 1); }
         notifyDone(t.label);
+        setUi((prev) => ({ ...prev, open: true, minimized: false }));
+        setPanel({ kind: "timer", id: t.id });
         setTimers((ts) => ts.map((x) => x.id === t.id
           ? { ...x, endsAt: null, left: 0, done: true } : x));
       }
@@ -145,8 +172,14 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
     setTimers((ts) => [...ts, { id, label, total: sec, endsAt: Date.now() + sec * 1000, left: sec, done: false }]);
     return id;
   }, []);
-  const openTimer = useCallback((preset: TimerPreset) => setModal({ kind: "preset", preset }), []);
-  const openManualTimer = useCallback(() => setModal({ kind: "manual" }), []);
+  const openTimer = useCallback((preset: TimerPreset) => {
+    setPanel({ kind: "preset", preset });
+    setUi((prev) => ({ ...prev, open: true, minimized: false }));
+  }, []);
+  const openManualTimer = useCallback(() => {
+    setPanel((prev) => prev ?? { kind: "manual" });
+    setUi((prev) => ({ ...prev, open: true, minimized: false }));
+  }, []);
 
   const leftOf = (t: BakeTimer) =>
     t.done ? 0 : t.endsAt ? Math.max(0, (t.endsAt - now) / 1000) : t.left;
@@ -163,72 +196,99 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
     patch(t.id, (x) => ({ ...x, endsAt: null, left: x.total, done: false })); };
   const remove = (id: string) => {
     setTimers((ts) => ts.filter((t) => t.id !== id));
-    setModal((m) => (m?.kind === "timer" && m.id === id ? null : m));
+    setPanel((m) => (m?.kind === "timer" && m.id === id ? { kind: "manual" } : m));
   };
 
-  const modalTimer = modal?.kind === "timer" ? timers.find((t) => t.id === modal.id) : undefined;
+  const panelTimer = panel?.kind === "timer" ? timers.find((t) => t.id === panel.id) : undefined;
+  const nearest = [...timers].sort((a, b) => leftOf(a) - leftOf(b))[0];
+  const showOverlay = ui.open && (panel !== null || timers.length > 0);
+  const clampPos = (x: number, y: number) => {
+    const w = panelRef.current?.offsetWidth ?? 380;
+    return {
+      x: Math.max(8, Math.min(x, window.innerWidth - w - 8)),
+      y: Math.max(8, Math.min(y, window.innerHeight - 64)),
+    };
+  };
+  const onDragStart = (e: React.PointerEvent) => {
+    if ((e.target as HTMLElement).closest("button,input,select,textarea,a")) return;
+    const rect = panelRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    dragRef.current = { dx: e.clientX - rect.left, dy: e.clientY - rect.top };
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  };
+  const onDragMove = (e: React.PointerEvent) => {
+    if (!dragRef.current) return;
+    const pos = clampPos(e.clientX - dragRef.current.dx, e.clientY - dragRef.current.dy);
+    setUi((prev) => ({ ...prev, ...pos }));
+  };
+  const onDragEnd = () => { dragRef.current = null; };
 
   return (
     <TimerCtx.Provider value={{ openTimer, openManualTimer, startTimer }}>
       {children}
 
-      {timers.length > 0 && (
-        <div className="timer-dock" aria-label="Active timers">
-          {timers.map((t) => (
-            <span key={t.id} className={`timer-dock-item${t.done ? " done" : ""}`}>
-              <button type="button" className="timer-dock-main"
-                onClick={() => setModal({ kind: "timer", id: t.id })}
-                aria-label={`${t.label}, ${t.done ? "done" : `${fmtClock(leftOf(t))} left`}. Open timer`}>
-                <ClockIco />
-                <span className="timer-dock-label">{t.label}</span>
-                <b>{t.done ? "Done" : fmtClock(leftOf(t))}</b>
-              </button>
-              <button type="button" className="timer-dock-x" aria-label={`Clear ${t.label} timer`}
-                onClick={() => remove(t.id)}><XIco /></button>
-            </span>))}
-          <button type="button" className="timer-dock-add" onClick={openManualTimer}
-            aria-label="New timer">+ Timer</button>
+      {showOverlay && ui.minimized && (
+        <div className="timer-overlay-pill" role="group" aria-label="Timers minimized"
+          style={ui.x >= 0 ? { left: ui.x, top: ui.y, right: "auto", bottom: "auto" } : undefined}>
+          <button type="button" className="timer-pill-main"
+            onClick={() => setUi((prev) => ({ ...prev, minimized: false }))}
+            aria-label={nearest ? `Expand timers. ${nearest.label}, ${nearest.done ? "done" : `${fmtClock(leftOf(nearest))} left`}` : "Expand timer"}>
+            <ClockIco />
+            <span>{nearest ? nearest.label : "Timer"}</span>
+            <b>{nearest ? (nearest.done ? "Done" : fmtClock(leftOf(nearest))) : ""}</b>
+            {timers.length > 1 && <span className="timer-pill-count">{timers.length}</span>}
+          </button>
+          <button type="button" className="timer-pill-x" aria-label="Close timer overlay"
+            onClick={() => setUi((prev) => ({ ...prev, open: false }))}><XIco /></button>
         </div>)}
 
-      {modal && (
-        <TimerModal
-          key={modal.kind === "timer" ? modal.id : modal.kind}
-          modal={modal} timer={modalTimer} left={modalTimer ? leftOf(modalTimer) : 0}
+      {showOverlay && !ui.minimized && panel && (
+        <TimerPanel
+          key={panel.kind === "timer" ? panel.id : panel.kind}
+          panel={panel} timer={panelTimer} left={panelTimer ? leftOf(panelTimer) : 0}
           muted={muted} onToggleMute={() => setMuted(!muted)}
-          onClose={() => setModal(null)}
-          onStart={(sec, label) => { const id = startTimer(sec, label); setModal({ kind: "timer", id }); }}
+          onClose={() => setUi((prev) => ({ ...prev, open: false }))}
+          onMinimize={() => setUi((prev) => ({ ...prev, minimized: true }))}
+          panelRef={panelRef}
+          style={ui.x >= 0 ? { left: ui.x, top: ui.y, right: "auto", bottom: "auto" } : undefined}
+          onDragStart={onDragStart} onDragMove={onDragMove} onDragEnd={onDragEnd}
+          onStart={(sec, label) => { const id = startTimer(sec, label); setPanel({ kind: "timer", id }); }}
           onPause={pause} onResume={resume} onAdjust={adjust} onReset={reset}
           onRemove={remove}
-          others={timers.filter((t) => t.id !== modalTimer?.id)}
+          timers={timers}
           leftOf={leftOf}
-          onOpenOther={(id) => setModal({ kind: "timer", id })}
+          onOpenTimer={(id) => setPanel({ kind: "timer", id })}
+          onNewTimer={() => setPanel({ kind: "manual" })}
         />)}
     </TimerCtx.Provider>
   );
 }
 
-function TimerModal({ modal, timer, left, muted, onToggleMute, onClose, onStart,
-  onPause, onResume, onAdjust, onReset, onRemove, others, leftOf, onOpenOther }: {
-  modal: NonNullable<ModalState>; timer?: BakeTimer; left: number;
+function TimerPanel({ panel, timer, left, muted, onToggleMute, onClose, onMinimize, panelRef, style, onDragStart, onDragMove, onDragEnd, onStart,
+  onPause, onResume, onAdjust, onReset, onRemove, timers, leftOf, onOpenTimer, onNewTimer }: {
+  panel: NonNullable<PanelState>; timer?: BakeTimer; left: number;
   muted: boolean; onToggleMute: () => void; onClose: () => void;
+  onMinimize: () => void; panelRef: React.RefObject<HTMLDivElement | null>;
+  style?: React.CSSProperties;
+  onDragStart: (e: React.PointerEvent) => void;
+  onDragMove: (e: React.PointerEvent) => void;
+  onDragEnd: () => void;
   onStart: (sec: number, label: string) => void;
   onPause: (t: BakeTimer) => void; onResume: (t: BakeTimer) => void;
   onAdjust: (t: BakeTimer, d: number) => void; onReset: (t: BakeTimer) => void;
   onRemove: (id: string) => void;
-  others: BakeTimer[]; leftOf: (t: BakeTimer) => number;
-  onOpenOther: (id: string) => void;
+  timers: BakeTimer[]; leftOf: (t: BakeTimer) => number;
+  onOpenTimer: (id: string) => void; onNewTimer: () => void;
 }) {
-  const preset = modal.kind === "preset" ? modal.preset : null;
+  const preset = panel.kind === "preset" ? panel.preset : null;
   const [sec, setSec] = useState(preset?.sec ?? 10 * 60);
   const [custom, setCustom] = useState("");
   const [label, setLabel] = useState(preset?.label ?? "Timer");
-  const closeRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => { closeRef.current?.focus(); }, []);
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onMinimize(); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onMinimize]);
 
   const running = Boolean(timer?.endsAt);
   const shownSec = timer ? left : sec;
@@ -237,13 +297,17 @@ function TimerModal({ modal, timer, left, muted, onToggleMute, onClose, onStart,
   const R = 84, C = 2 * Math.PI * R;
 
   return (
-    <div className="timer-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="timer-modal" role="dialog" aria-modal="true"
-        aria-label={timer ? `${timer.label} timer` : "Set a timer"}>
-        <div className="timer-modal-head">
+    <div ref={panelRef} className="timer-overlay" role="complementary"
+      style={style} aria-label={timer ? `${timer.label} timer` : "Set a timer"}>
+        <div className="timer-overlay-head" onPointerDown={onDragStart}
+          onPointerMove={onDragMove} onPointerUp={onDragEnd} onPointerCancel={onDragEnd}
+          title="Drag to move">
+          <span className="timer-drag-grip" aria-hidden="true"><i /><i /><i /></span>
           <h3>{timer ? timer.label : preset ? preset.label : "New timer"}</h3>
-          <button ref={closeRef} type="button" className="timer-close"
-            aria-label="Close timer" onClick={onClose}><XIco /></button>
+          <button type="button" className="timer-head-btn"
+            aria-label="Minimize timer" title="Minimize" onClick={onMinimize}>–</button>
+          <button type="button" className="timer-head-btn"
+            aria-label="Close timer overlay" title="Close" onClick={onClose}><XIco /></button>
         </div>
 
         <div className="timer-ring-wrap">
@@ -321,13 +385,23 @@ function TimerModal({ modal, timer, left, muted, onToggleMute, onClose, onStart,
             <button type="button" onClick={() => onRemove(timer.id)}>Delete timer</button>
           </div>)}
 
-        {others.length > 0 && (
+        {timers.length > 0 && (
           <div className="timer-others">
-            <p>Also running</p>
-            {others.map((t) => (
-              <button key={t.id} type="button" onClick={() => onOpenOther(t.id)}>
-                <ClockIco /> {t.label} <b>{t.done ? "Done" : fmtClock(leftOf(t))}</b>
-              </button>))}
+            <p>Your timers</p>
+            {timers.map((t) => (
+              <div key={t.id} className={`timer-stack-row${timer?.id === t.id ? " on" : ""}`}>
+                <button type="button" className="timer-stack-main" onClick={() => onOpenTimer(t.id)}>
+                  <ClockIco /> <span>{t.label}</span> <b>{t.done ? "Done" : fmtClock(leftOf(t))}</b>
+                </button>
+                {!t.done && (
+                  <button type="button" className="timer-stack-action"
+                    aria-label={`${t.endsAt ? "Pause" : "Resume"} ${t.label}`}
+                    onClick={() => t.endsAt ? onPause(t) : onResume(t)}>
+                    {t.endsAt ? "Pause" : "Resume"}</button>)}
+                <button type="button" className="timer-stack-action"
+                  aria-label={`Clear ${t.label} timer`} onClick={() => onRemove(t.id)}>Clear</button>
+              </div>))}
+            <button type="button" className="timer-new-btn" onClick={onNewTimer}>+ New timer</button>
           </div>)}
 
         <div className="timer-foot">
@@ -336,7 +410,6 @@ function TimerModal({ modal, timer, left, muted, onToggleMute, onClose, onStart,
           <p>Alerts arrive while Baking Hub is open or in the background,
             not after fully closing the app.</p>
         </div>
-      </div>
     </div>
   );
 }
