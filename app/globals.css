@@ -1850,3 +1850,36 @@ h1,h2,h3,.card h3,.reel-bottom h3,.dialog h3{overflow-wrap:break-word}
 .timer-mute:disabled{opacity:.55;cursor:default}
 .bake-awake{margin-left:10px}
 @media(max-width:640px){.bake-awake{margin:10px 0 0}}
+
+/* Timer: compact, resizable (Dec 28, 2026) */
+.timer-overlay{container-type:inline-size;min-width:252px;min-height:300px;
+  max-width:calc(100vw - 16px);max-height:calc(100dvh - 16px)}
+.timer-overlay .timer-ring-wrap{width:clamp(138px,54cqw,248px);height:auto;aspect-ratio:1}
+.timer-overlay .timer-clock-big{font-size:clamp(1.7rem,11.5cqw,3.1rem)}
+.timer-overlay .timer-custom{align-items:center}
+.timer-overlay .timer-custom input{border:1px solid var(--line);border-radius:12px;
+  background:#fff;font:inherit;padding:10px 12px;min-height:46px;width:84px;color:var(--ink)}
+.timer-overlay .timer-custom .timer-label-field{flex:1;min-width:90px;width:auto}
+.timer-foot{flex-direction:row;align-items:center;gap:8px;padding-top:10px}
+.timer-icon-btn{width:42px;height:42px;min-height:42px;border:1px solid var(--line);
+  border-radius:50%;background:none;color:var(--ink);cursor:pointer;
+  display:grid;place-items:center;padding:0}
+.timer-icon-btn .ui-icon{width:19px;height:19px}
+.timer-icon-btn:hover{background:var(--butter-soft)}
+.timer-icon-btn.off{color:var(--muted)}
+.timer-icon-btn:disabled{opacity:.45;cursor:default}
+.timer-resize{position:absolute;z-index:3;touch-action:none}
+.timer-resize-n{top:0;left:24px;right:24px;height:14px;cursor:ns-resize}
+.timer-resize-s{bottom:0;left:24px;right:24px;height:14px;cursor:ns-resize}
+.timer-resize-e{right:0;top:24px;bottom:24px;width:14px;cursor:ew-resize}
+.timer-resize-w{left:0;top:24px;bottom:24px;width:14px;cursor:ew-resize}
+.timer-resize-ne{top:0;right:0;width:28px;height:28px;cursor:nesw-resize}
+.timer-resize-sw{bottom:0;left:0;width:28px;height:28px;cursor:nesw-resize}
+.timer-resize-nw{top:0;left:0;width:28px;height:28px;cursor:nwse-resize}
+.timer-resize-se{bottom:0;right:0;width:32px;height:32px;cursor:nwse-resize}
+.timer-resize-se::after{content:"";position:absolute;right:7px;bottom:7px;width:11px;height:11px;
+  border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);
+  border-bottom-right-radius:5px;opacity:.65}
+@media(max-width:640px){
+  .timer-overlay{width:min(340px,calc(100vw - 16px));right:8px;bottom:8px}
+}
