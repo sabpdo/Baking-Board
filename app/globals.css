@@ -1828,3 +1828,18 @@ h1,h2,h3,.card h3,.reel-bottom h3,.dialog h3{overflow-wrap:break-word}
 }
 .timer-overlay .timer-others button{width:auto}
 .timer-overlay .timer-stack-main{flex:1;width:auto}
+
+/* Cream drawn placeholder when a recipe/idea photo fails to load */
+.img-fallback{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;
+  width:100%;height:100%;min-height:0;background:linear-gradient(160deg,#fdf6e9,var(--butter-soft));
+  color:var(--caramel-dark);overflow:hidden}
+.img-fallback svg{width:34px;height:34px;opacity:.75;flex:none}
+.img-fallback b{font-family:var(--font-serif),Georgia,serif;font-style:italic;font-weight:500;
+  font-size:44px;line-height:1;color:#d8c9a8}
+.cat-thumb .img-fallback svg,.search-hit-thumb .img-fallback svg,
+.cookbook-thumb .img-fallback svg{width:18px;height:18px}
+.cat-thumb .img-fallback b,.search-hit-thumb .img-fallback b,
+.cookbook-thumb .img-fallback b{display:none}
+.recipe-hero .img-fallback{height:460px}
+@media(max-width:640px){.recipe-hero .img-fallback{height:400px}}
+@media(max-width:420px){.recipe-hero .img-fallback{height:320px}}

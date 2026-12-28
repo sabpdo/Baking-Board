@@ -16,7 +16,7 @@ export const dynamic = "force-dynamic";
  *      Non-Instagram URLs and non-baking items are filtered server-side;
  *      duplicates (by shortcode) are ignored. If the token is not set in
  *      Vercel, the cron instead appends to lib/discover-seed.json and
- *      pushes — GET merges the seed into Neon on read.
+ *      pushes — GET merges the seed in memory (reads stay read-only).
  */
 export async function GET(req: Request) {
   try {

@@ -12,6 +12,33 @@ import { cleanIngredient, displayIngredient, missingIngredients, scaleAmount } f
 const KEY = "bakingProfilesV1";
 const SESSION_KEY = "bakingHubSession"; // profile id, or "out" when logged out
 const GUEST: Profile = { id: "guest", name: "Guest", emoji: "", pantry: [], favs: [], done: {}, ratings: {}, photos: {} };
+/** Recipe/idea photo with a cream drawn placeholder on load failure, so
+ *  an expired or blocked image URL never shows a broken-image icon. */
+function SafeImage({ src, alt = "", className, label, loading }: {
+  src: string; alt?: string; className?: string; label?: string;
+  loading?: "lazy" | "eager";
+}) {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  if (failedSrc === src) {
+    return (
+      <span className={`img-fallback${className ? ` ${className}` : ""}`}
+        role="img" aria-label={alt || label || "Recipe photo unavailable"}>
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none"
+          stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M14.5 3.5 20.5 9.5" />
+          <path d="M13 5c-4.5 1-8 5.5-8.5 10-.2 2 1 3.5 3 3.2C12 17.7 16.5 14 17.5 9.5" />
+          <path d="M14.8 6.8c-3 2.2-5.8 6-6.6 10" />
+          <path d="M11.5 9.5c-1.8 2.4-3 5.4-3.2 8.2" />
+        </svg>
+        {label ? <b aria-hidden="true">{label.charAt(0).toUpperCase()}</b> : null}
+      </span>);
+  }
+  return (
+    /* eslint-disable-next-line @next/next/no-img-element */
+    <img src={src} alt={alt} className={className} loading={loading}
+      onError={() => setFailedSrc(src)} />);
+}
+
 
 /** Technique entries (browned butter method, piping, icing...) live in
  *  their own tab: excluded from Bake Today, recipe counts and the main
@@ -364,7 +391,7 @@ export default function Home() {
                     onClick={() => { setCat(c); setCatOpen(false); if (view !== "recipes") setView("recipes"); }}>
                     <span className="cat-thumb">
                       {preview?.imageUrl
-                        ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={preview.imageUrl} alt="" />
+                        ? <SafeImage src={preview.imageUrl} label={preview.title} />
                         : <span className="media-initial">{(c === "All" ? "A" : c.charAt(0).toUpperCase())}</span>}
                     </span>
                     <span className="cat-text">
@@ -428,7 +455,8 @@ export default function Home() {
           <ExtractorPanel me={me} loggedIn={loggedIn} onRequireLogin={requireLogin} onOpen={setOpenId}
             onExtracted={(recipes) => setExtracted(recipes)} />
         ) : view === "import" ? (
-          <ImportPanel me={me} updateMe={updateMe}
+          <ImportPanel me={me} updateMe={updateMe} loggedIn={loggedIn}
+            onRequireLogin={requireLogin}
             onSaved={(id) => { setView("recipes"); setOpenId(id); }} />
         ) : view === "watch" ? (
           <WatchFeed saved={recipesOnly} onOpen={setOpenId} addState={addState} onAdd={addToBook} loggedIn={loggedIn} me={me} updateMe={updateMe} onRequireLogin={requireLogin} />
@@ -460,7 +488,7 @@ export default function Home() {
             <article key={i.id} className="card idea-card">
               <div className={`media${i.imageUrl ? "" : " noembed"}`}>
                 {i.imageUrl
-                  ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={i.imageUrl} alt={i.title} className="card-img" loading="lazy" />
+                  ? <SafeImage src={i.imageUrl} alt={i.title} className="card-img" label={i.title} loading="lazy" />
                   : <span className="media-initial">{i.title.charAt(0)}</span>}
                 {i.imageUrl && i.imageCredit && <span className="image-credit">Photo: {i.imageCredit}</span>}
               </div>
@@ -656,7 +684,7 @@ function DiscoverCookbooks({ db, me, recipes, loggedIn, updateMe, onRequireLogin
                 <button type="button" className="discover-entry-main" onClick={() => onOpen(recipe.id)}>
                   <span className="discover-entry-cover">
                     {photos[0] || recipe.imageUrl
-                      ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={photos[0] ?? recipe.imageUrl!} alt="" loading="lazy" />
+                      ? <SafeImage src={photos[0] ?? recipe.imageUrl!} label={recipe.title} loading="lazy" />
                       : <span className="media-initial">{recipe.title.charAt(0)}</span>}
                   </span>
                   <span className="discover-entry-text">
@@ -670,8 +698,7 @@ function DiscoverCookbooks({ db, me, recipes, loggedIn, updateMe, onRequireLogin
                 {photos.length > 1 && (
                   <div className="discover-entry-photos" aria-label={`${owner.name}'s bake photos`}>
                     {photos.slice(1, 5).map((src, i) => (
-                      /* eslint-disable-next-line @next/next/no-img-element */
-                      <img key={`${src}-${i}`} src={src} alt="" loading="lazy" />))}
+                      <SafeImage key={`${src}-${i}`} src={src} label={recipe.title} loading="lazy" />))}
                   </div>)}
                 <button type="button" className="btn discover-save" onClick={() => saveRecipe(recipe)}>
                   <Icon name={me.favs.includes(recipe.id) ? "check" : "bookmark"} filled={me.favs.includes(recipe.id)} />
@@ -700,7 +727,7 @@ function DiscoverCookbooks({ db, me, recipes, loggedIn, updateMe, onRequireLogin
                 aria-label={`Open ${owner.name}'s cookbook`}>
                 <span className="cookbook-cover">
                   {cover
-                    ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={cover} alt="" loading="lazy" />
+                    ? <SafeImage src={cover} label={owner.name} loading="lazy" />
                     : <span className="media-initial">{owner.name.charAt(0)}</span>}
                 </span>
                 <span className="cookbook-card-text">
@@ -973,7 +1000,7 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
                     : isActive && embedFailed && !isPaused
                       ? <div className="reel-fallback">
                           {r.thumbnailUrl
-                            ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={r.thumbnailUrl} alt="" />
+                            ? <SafeImage src={r.thumbnailUrl} label={r.title} />
                             : <span className="media-initial">{r.title.charAt(0)}</span>}
                           <p>This reel could not be embedded here.</p>
                           <a className="reel-fallback-open" href={r.url}
@@ -984,7 +1011,7 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
                             Try loading it here again</button>
                         </div>
                       : r.thumbnailUrl
-                        ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={r.thumbnailUrl} alt="" />
+                        ? <SafeImage src={r.thumbnailUrl} label={r.title} />
                         : <span className="media-initial">{r.title.charAt(0)}</span>}
                 </div>
                 {showPlayer && loadedFor !== reelKey && (
@@ -1173,7 +1200,7 @@ function BakeTodayPanel({ me, pantry, loggedIn, recipes, interests, onOpen, addS
               onKeyDown={(e) => { if (e.key === "Enter" && r.kind === "saved" && r.recipeId) onOpen(r.recipeId); }}>
               <div className={`media${r.imageUrl ? "" : " noembed"}`}>
                 {r.imageUrl
-                  ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={r.imageUrl} alt="" className="card-img" loading="lazy" />
+                  ? <SafeImage src={r.imageUrl} className="card-img" label={r.title} loading="lazy" />
                   : <span className="media-initial">{r.title.charAt(0)}</span>}
                 <span className="badge">{r.kind === "saved" ? "Your book" : r.kind === "reel" ? "Reel" : r.source}</span>
                 <span className="card-hover-preview" aria-hidden="true">
@@ -1283,7 +1310,7 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
       onKeyDown={(e) => { if (e.key === "Enter") onOpen(); }}>
       <div className={`media${r.embedUrl || r.imageUrl ? "" : " noembed"}`}>
         {r.imageUrl
-          ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={r.imageUrl} alt="" className="card-img" />
+          ? <SafeImage src={r.imageUrl} className="card-img" label={r.title} loading="lazy" />
           : r.embedUrl
           ? <iframe src={r.embedUrl} title={r.title} loading="lazy" scrolling="no" tabIndex={-1} />
           : <span className="media-initial">{r.title.charAt(0)}</span>}
@@ -1493,7 +1520,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
 
       <div className={`recipe-hero${r.embedUrl || r.imageUrl ? "" : " noembed"}`}>
         {r.imageUrl
-          ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={r.imageUrl} alt={r.title} className="hero-img" />
+          ? <SafeImage src={r.imageUrl} alt={r.title} className="hero-img" label={r.title} />
           : r.embedUrl
           ? <iframe src={r.embedUrl} title={r.title} loading="lazy" scrolling="no" />
           : <span className="media-initial">{r.title.charAt(0)}</span>}
@@ -1971,14 +1998,42 @@ function parsePasted(text: string): { title: string; ingredients: string[]; meth
     method: method.map((l) => l.replace(/^\d+[.)]\s*/, "")) };
 }
 
-function ImportPanel({ me, updateMe, onSaved }: {
+const IMPORT_DRAFT_KEY = "bakingHubImportDraftV1";
+function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
   me: Profile; updateMe: (fn: (p: Profile) => Profile) => void; onSaved: (id: number) => void;
+  loggedIn: boolean; onRequireLogin: () => void;
 }) {
   const [url, setUrl] = useState(""); const [paste, setPaste] = useState("");
   const [status, setStatus] = useState(""); const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<null | { title: string; creator: string; summary: string;
     ingredients: string; method: string; imageUrl: string | null; sourceUrl: string | null;
     timeText: string | null; yieldText: string | null }>(null);
+  // A guest's draft survives the login prompt (and a refresh): it is kept
+  // on this device until it is saved to an account or replaced.
+  const draftRestored = useRef(false);
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(IMPORT_DRAFT_KEY);
+      if (raw) {
+        const saved = JSON.parse(raw) as { url?: string; paste?: string; draft?: typeof draft };
+        if (saved.url) setUrl(saved.url);
+        if (saved.paste) setPaste(saved.paste);
+        if (saved.draft) {
+          setDraft(saved.draft);
+          setStatus("Your unsaved draft is still here — log in, then save it to your book.");
+        }
+      }
+    } catch { /* no saved draft */ }
+    draftRestored.current = true;
+  }, []);
+  useEffect(() => {
+    if (!draftRestored.current) return;
+    try {
+      if (draft || url || paste)
+        localStorage.setItem(IMPORT_DRAFT_KEY, JSON.stringify({ url, paste, draft }));
+      else localStorage.removeItem(IMPORT_DRAFT_KEY);
+    } catch { /* storage full/blocked: draft still lives in state */ }
+  }, [url, paste, draft]);
   const fromUrl = async () => {
     setBusy(true); setStatus("Fetching…");
     try {
@@ -2006,6 +2061,12 @@ function ImportPanel({ me, updateMe, onSaved }: {
   };
   const save = () => {
     if (!draft) return;
+    if (!loggedIn) {
+      // Never silently drop a guest draft: keep it, say so, prompt login.
+      setStatus("Log in to save this recipe — your draft is kept here and on this device, so nothing is lost.");
+      onRequireLogin();
+      return;
+    }
     const id = Date.now();
     const ings = draft.ingredients.split("\n").map((l) => l.trim()).filter(Boolean);
     const recipe: Recipe = {
@@ -2023,6 +2084,7 @@ function ImportPanel({ me, updateMe, onSaved }: {
       imageUrl: draft.imageUrl, imported: true,
     };
     updateMe((p) => ({ ...p, imported: [...(p.imported ?? []), recipe] }));
+    try { localStorage.removeItem(IMPORT_DRAFT_KEY); } catch { /* noop */ }
     onSaved(id);
   };
   return (
@@ -2065,8 +2127,8 @@ function ImportPanel({ me, updateMe, onSaved }: {
       {draft && (
         <div className="import-draft">
           <h3>Preview — edit anything</h3>
-          {draft.imageUrl && /* eslint-disable-next-line @next/next/no-img-element */
-            <img src={draft.imageUrl} alt="" className="import-img" />}
+          {draft.imageUrl &&
+            <SafeImage src={draft.imageUrl} className="import-img" label={draft.title} />}
           <label>Title<input value={draft.title} onChange={(e) => setDraft({ ...draft, title: e.target.value })} /></label>
           <label>Creator / source<input value={draft.creator} onChange={(e) => setDraft({ ...draft, creator: e.target.value })} /></label>
           <label>Summary<textarea rows={2} value={draft.summary} onChange={(e) => setDraft({ ...draft, summary: e.target.value })} /></label>
@@ -2074,7 +2136,10 @@ function ImportPanel({ me, updateMe, onSaved }: {
             onChange={(e) => setDraft({ ...draft, ingredients: e.target.value })} /></label>
           <label>Method (one step per line)<textarea rows={8} value={draft.method}
             onChange={(e) => setDraft({ ...draft, method: e.target.value })} /></label>
-          <button className="btn btn-primary btn-bake" onClick={save} disabled={!draft.title.trim()}>Save to Baking Hub</button>
+          {!loggedIn && <p className="import-status" role="status">You are browsing as a guest.
+            Log in to save — this draft is kept on this device until you do.</p>}
+          <button className="btn btn-primary btn-bake" onClick={save} disabled={!draft.title.trim()}>
+            {loggedIn ? "Save to Baking Hub" : "Log in to save"}</button>
         </div>)}
       {(me.imported?.length ?? 0) > 0 && (
         <p className="import-status">{me.imported!.length} imported recipe{me.imported!.length === 1 ? "" : "s"} in your book.</p>)}
@@ -2799,7 +2864,7 @@ function GlobalSearch({ recipes, techniques, ideas, onClose, onOpenRecipe, onWat
                     className={`search-hit${idx === cursor ? " cursor" : ""}`}
                     onMouseEnter={() => setCursor(idx)} onClick={h.act}>
                     <span className="search-hit-thumb">
-                      {h.img ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={h.img} alt="" loading="lazy" />
+                      {h.img ? <SafeImage src={h.img} label={h.title} loading="lazy" />
                         : <span className="media-initial">{h.title.charAt(0)}</span>}
                     </span>
                     <span className="search-hit-text">
@@ -2890,7 +2955,7 @@ function CookbookSheet({ recipes, me, onClose }: {
             <label>
               <input type="checkbox" checked={picked.has(r.id)} onChange={() => toggle(r.id)} />
               <span className="cookbook-thumb">
-                {r.imageUrl ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={r.imageUrl} alt="" loading="lazy" />
+                {r.imageUrl ? <SafeImage src={r.imageUrl} label={r.title} loading="lazy" />
                   : <span className="media-initial">{r.title.charAt(0)}</span>}
               </span>
               <span className="cookbook-item-text">

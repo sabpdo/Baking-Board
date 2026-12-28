@@ -19,8 +19,8 @@ type BakeTimer = {
   left: number; done: boolean;
 };
 type PanelState =
-  | { kind: "preset"; preset: TimerPreset }
-  | { kind: "manual" }
+  | { kind: "preset"; preset: TimerPreset; nonce: number }
+  | { kind: "manual"; nonce: number }
   | { kind: "timer"; id: string }
   | null;
 
@@ -55,6 +55,7 @@ function chime() {
     const AC = window.AudioContext
       || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     const ctx = new AC();
+    void ctx.resume?.().catch(() => {});
     [880, 1174.66, 880].forEach((freq, i) => {
       const osc = ctx.createOscillator(), gain = ctx.createGain();
       osc.type = "sine"; osc.frequency.value = freq;
@@ -150,7 +151,12 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
     for (const t of timers) {
       if (t.endsAt && !t.done && t.endsAt <= now && !fired.current.has(t.id)) {
         fired.current.add(t.id);
-        if (!muted) { chime(); speakText(`${t.label} timer done!`, 1); }
+        if (!muted) {
+          chime();
+          window.setTimeout(chime, 1500);
+          speakText(`${t.label} timer done!`, 1);
+        }
+        try { navigator.vibrate?.([220, 110, 220]); } catch { /* no haptics here */ }
         notifyDone(t.label);
         setUi((prev) => ({ ...prev, open: true, minimized: false }));
         setPanel({ kind: "timer", id: t.id });
@@ -173,11 +179,13 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
     return id;
   }, []);
   const openTimer = useCallback((preset: TimerPreset) => {
-    setPanel({ kind: "preset", preset });
+    // A fresh nonce per tap remounts the panel, so a second preset (even
+    // the same step tapped again) always replaces the shown time/label.
+    setPanel({ kind: "preset", preset, nonce: Date.now() });
     setUi((prev) => ({ ...prev, open: true, minimized: false }));
   }, []);
   const openManualTimer = useCallback(() => {
-    setPanel((prev) => prev ?? { kind: "manual" });
+    setPanel({ kind: "manual", nonce: Date.now() });
     setUi((prev) => ({ ...prev, open: true, minimized: false }));
   }, []);
 
@@ -196,7 +204,7 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
     patch(t.id, (x) => ({ ...x, endsAt: null, left: x.total, done: false })); };
   const remove = (id: string) => {
     setTimers((ts) => ts.filter((t) => t.id !== id));
-    setPanel((m) => (m?.kind === "timer" && m.id === id ? { kind: "manual" } : m));
+    setPanel((m) => (m?.kind === "timer" && m.id === id ? { kind: "manual", nonce: Date.now() } : m));
   };
 
   const panelTimer = panel?.kind === "timer" ? timers.find((t) => t.id === panel.id) : undefined;
@@ -244,7 +252,7 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
 
       {showOverlay && !ui.minimized && panel && (
         <TimerPanel
-          key={panel.kind === "timer" ? panel.id : panel.kind}
+          key={panel.kind === "timer" ? panel.id : `${panel.kind}-${panel.nonce}`}
           panel={panel} timer={panelTimer} left={panelTimer ? leftOf(panelTimer) : 0}
           muted={muted} onToggleMute={() => setMuted(!muted)}
           onClose={() => setUi((prev) => ({ ...prev, open: false }))}
@@ -258,7 +266,7 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
           timers={timers}
           leftOf={leftOf}
           onOpenTimer={(id) => setPanel({ kind: "timer", id })}
-          onNewTimer={() => setPanel({ kind: "manual" })}
+          onNewTimer={() => setPanel({ kind: "manual", nonce: Date.now() })}
         />)}
     </TimerCtx.Provider>
   );
@@ -285,9 +293,16 @@ function TimerPanel({ panel, timer, left, muted, onToggleMute, onClose, onMinimi
   const [custom, setCustom] = useState("");
   const [label, setLabel] = useState(preset?.label ?? "Timer");
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onMinimize(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    // Capture phase + stopPropagation: Escape minimizes only the timer
+    // overlay, never the recipe sheet underneath it.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      onMinimize();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [onMinimize]);
 
   const running = Boolean(timer?.endsAt);
@@ -318,7 +333,7 @@ function TimerPanel({ panel, timer, left, muted, onToggleMute, onClose, onMinimi
           </svg>
           <div className="timer-ring-center">
             <span className="timer-clock-big">{timer?.done ? "Done" : fmtClock(shownSec)}</span>
-            <span className="timer-clock-sub">
+            <span className="timer-clock-sub" role={timer?.done ? "alert" : undefined}>
               {timer ? (timer.done ? "Time to check the oven"
                 : running ? "Counting down" : "Paused")
                 : preset?.lowSec && preset.highSec && preset.lowSec !== preset.highSec
