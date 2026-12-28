@@ -1883,3 +1883,132 @@ h1,h2,h3,.card h3,.reel-bottom h3,.dialog h3{overflow-wrap:break-word}
 @media(max-width:640px){
   .timer-overlay{width:min(340px,calc(100vw - 16px));right:8px;bottom:8px}
 }
+
+/* Watch/Discover search + theme filter */
+.watch-search{display:flex;gap:8px;align-items:center;width:min(520px,100%);margin:2px auto 0}
+.watch-search input{flex:1;min-width:0;padding:10px 14px;border:1px solid var(--line);border-radius:999px;
+  background:var(--paper);color:var(--ink);font:inherit;font-size:16px}
+.watch-search input:focus-visible{outline:2px solid var(--ink);outline-offset:1px}
+.watch-themes{display:flex;gap:6px;flex-wrap:wrap;justify-content:center;max-width:720px}
+.discover-search{margin:0 0 14px}
+.source-rating{margin:2px 0 0;color:var(--muted);font-size:.9rem}
+
+/* Reviews & bake photos: compact rows, thumbnail inline, gallery below.
+   No duplicated photo, no repeated stars in the gallery captions. */
+.review-box{max-width:760px}
+.review{padding:14px 0}
+.review .rhead{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.review .rhead>span:first-child{display:inline-flex;align-items:center;gap:8px;font-weight:700;white-space:nowrap}
+.review-actions{margin-left:auto}
+.review-body{display:flex;gap:12px;align-items:flex-start;margin-top:8px;max-width:640px}
+.review-body p{margin:0;flex:1;min-width:0;line-height:1.5}
+.review-photo img{width:88px;height:88px}
+.review-box .photo-grid{grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:10px;margin-top:16px}
+.review-box .photo-grid img{height:104px}
+.review-box .bake-photo figcaption{justify-content:flex-start;font-size:.78rem}
+@media (max-width:560px){
+  .review-body{gap:10px}
+  .review-photo img{width:72px;height:72px}
+  .review-box .photo-grid{grid-template-columns:repeat(auto-fill,minmax(88px,1fr))}
+  .review-box .photo-grid img{height:88px}
+  .watch-search input{font-size:16px}
+}
+
+/* ===== Used recipe card identity (Dec 28) =====
+   Reference: a stained, handwritten recipe card from a kitchen box —
+   ingredients down the left, steps on the right, quantities and times
+   written big, butter yellow and tomato red ink on cream card stock.
+   Chunky display type, cards in mixed sizes like cards pulled from a
+   box, no small-caps labels, no hairlines, no fade-ins. Cream base,
+   timer/wake/push and Watch are untouched. */
+:root{
+  --butter-yellow:#f5c518; --butter-pale:#fff0b8; --tomato:#d93a2b;
+  --tomato-dark:#b02a1e; --card-ink:#241a12;
+}
+h1,h2,h3{font-weight:900;letter-spacing:-.03em}
+.hero{border-bottom:6px solid var(--card-ink);box-shadow:none}
+.hero h1{font-size:clamp(3.4rem,8vw,6rem);font-weight:900;line-height:.95;
+  background:linear-gradient(transparent 62%,var(--butter-yellow) 62%,var(--butter-yellow) 92%,transparent 92%);
+  display:inline-block;padding:0 .08em}
+.hero .sub{font-style:normal;font-weight:600;color:var(--card-ink)}
+.eyebrow,.count,.badge,.stat-strip dt,.step-count,.versions span,
+.nav-group-label,.account-section-head span{
+  text-transform:none;letter-spacing:0}
+.eyebrow{color:var(--tomato);font-size:.95rem;font-weight:800}
+.count{border-bottom:3px solid var(--card-ink);color:var(--card-ink);
+  font-weight:800;font-size:1rem}
+.section-head{border-top:6px solid var(--card-ink)}
+.section-head h2{font-size:2.6rem;font-weight:900}
+.section-head p{font-style:normal;font-weight:600;color:var(--cocoa)}
+.sheet{animation:none}
+.card,.btn,.chip-btn{transition:none}
+.btn{border:2px solid var(--card-ink);border-radius:10px;font-weight:800;
+  box-shadow:3px 3px 0 var(--card-ink);background:var(--paper);color:var(--card-ink)}
+.btn:hover{background:var(--butter-yellow);color:var(--card-ink);border-color:var(--card-ink)}
+.btn-primary{background:var(--tomato);border-color:var(--card-ink);color:#fff8ec}
+.btn-primary:hover{background:var(--tomato-dark);color:#fff8ec}
+.btn.on{background:var(--butter-yellow);color:var(--card-ink);border-color:var(--card-ink)}
+nav button.on{border-bottom:0;background:linear-gradient(transparent 55%,var(--butter-yellow) 55%);
+  font-weight:900;color:var(--card-ink)}
+.search{border:2px solid var(--card-ink);border-radius:10px;box-shadow:3px 3px 0 var(--card-ink)}
+.chip{background:var(--butter-pale);border:2px solid var(--card-ink);border-radius:999px;
+  padding:2px 10px;color:var(--card-ink);font-weight:700;font-size:.8rem}
+.chips{gap:6px}
+.chip+.chip::before{content:none}
+
+/* mixed card sizes, like cards pulled from a box */
+.grid{grid-auto-flow:dense;align-items:start}
+.card{background:var(--paper);border:2px solid var(--card-ink);border-radius:14px;
+  box-shadow:6px 6px 0 var(--butter-yellow)}
+.card:hover{border-color:var(--card-ink);box-shadow:6px 6px 0 var(--tomato);transform:none}
+.grid>.card:nth-child(3n+2){box-shadow:6px 6px 0 var(--tomato)}
+.grid>.card:nth-child(3n+2):hover{box-shadow:6px 6px 0 var(--butter-yellow)}
+.grid>.card:nth-child(4n+1) .media{height:340px}
+.grid>.card:nth-child(4n+3) .media{height:210px}
+.grid>.card:nth-child(5n+2) h3{font-size:1.7rem}
+.grid>.card:nth-child(5n+4) h3{font-size:1.15rem}
+@media(min-width:1100px){
+  .grid>.card:nth-child(7n+1){grid-column:span 2}
+  .grid>.card:nth-child(7n+1) .media{height:380px}
+  .grid>.card:nth-child(7n+1) h3{font-size:2.2rem}
+}
+.card h3{font-weight:900;line-height:1.05}
+.badge{background:var(--butter-yellow);color:var(--card-ink);border:2px solid var(--card-ink);
+  border-radius:999px;font-weight:800;transform:rotate(-2deg)}
+.badge.versions,.badge.done-badge,.badge.imported-badge{background:var(--tomato);color:#fff8ec}
+.media-initial{font-style:normal;font-weight:900;color:var(--tomato)}
+.pick-card{border:2px solid var(--card-ink);border-radius:14px;box-shadow:8px 8px 0 var(--butter-yellow)}
+.pick-card .eyebrow{color:var(--tomato)}
+
+/* recipe: the card itself — ingredients left, steps right, big numbers */
+.recipe-title{font-size:clamp(2.6rem,6vw,4.2rem);font-weight:900;line-height:.98}
+.headnote{font-style:normal;font-weight:600;color:var(--cocoa)}
+.recipe-hero{border:2px solid var(--card-ink);border-radius:14px;box-shadow:8px 8px 0 var(--butter-yellow)}
+.stat-strip{background:var(--butter-pale);border:2px solid var(--card-ink);border-radius:14px}
+.stat-strip>div+div{border-left:2px solid var(--card-ink)}
+.stat-strip dt{color:var(--tomato-dark);font-weight:800;font-size:.9rem}
+.stat-strip dd{font-size:1.7rem;font-weight:900;color:var(--card-ink);line-height:1.1}
+.ingredients-col{background:var(--butter-pale);border:2px solid var(--card-ink);
+  border-radius:14px;box-shadow:6px 6px 0 var(--tomato)}
+.ingredients-col h3,.method-col h3{font-size:1.9rem;font-weight:900}
+.ingredients .amt{font-family:var(--font-serif),Fraunces,serif;font-weight:900;
+  font-size:1.22em;color:var(--tomato-dark)}
+.ingredients li{border-bottom:2px dotted rgba(36,26,18,.35)}
+.method li{font-size:1.1rem}
+.method li::before{background:var(--tomato);color:#fff8ec;border:2px solid var(--card-ink);
+  box-shadow:2px 2px 0 var(--card-ink);font-weight:900;font-size:1.25rem;
+  width:42px;height:42px}
+.method li{padding-left:62px}
+.method li:not(:last-child)::after{content:none}
+.need-box{background:var(--paper);border:2px solid var(--card-ink);color:var(--card-ink)}
+.review-box,.photos-box{border:2px solid var(--card-ink);border-radius:14px;
+  box-shadow:6px 6px 0 var(--butter-yellow)}
+.done-pill{border:2px solid var(--card-ink);font-weight:800}
+.done-pill.on{background:var(--butter-yellow);border-color:var(--card-ink);color:var(--card-ink)}
+@media(max-width:640px){
+  .hero h1{font-size:3.2rem}
+  .section-head h2{font-size:2rem}
+  .grid>.card:nth-child(4n+1) .media{height:280px}
+  .stat-strip dd{font-size:1.35rem}
+  .ingredients-col{box-shadow:4px 4px 0 var(--tomato)}
+}

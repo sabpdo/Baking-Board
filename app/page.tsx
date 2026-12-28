@@ -444,7 +444,7 @@ export default function Home() {
               <Icon name="clock" />
               <span><b>Use soon:</b> {soon.map((x) =>
                 `${x.ing} (${x.days < 0 ? "past its date" : x.days === 0 ? "today" : x.days === 1 ? "tomorrow" : `in ${x.days} days`})`).join(", ")}
-                {" "}— tap for recipes that use {soon.length === 1 ? "it" : "them"} up.</span>
+</span>
             </button>);
         })()}
         {view === "today" ? (
@@ -467,7 +467,6 @@ export default function Home() {
         ) : view === "techniques" ? (<>
           <div className="section-head techniques-head">
             <h2>Techniques</h2>
-<p>Methods worth mastering — browned butter, piping, icing.</p>
           </div>
           <p className="count">{groups.length} technique{groups.length === 1 ? "" : "s"}</p>
           <section className="grid">
@@ -483,7 +482,7 @@ export default function Home() {
         </section>
         {!groups.length && <div className="empty-state"><BakingIcons variant="empty" /><p>Nothing matches those filters.</p><button className="btn" onClick={clearFilters}>Clear all filters</button></div>}
 
-        <div className="section-head"><h2>Fresh ideas</h2><p>Seasonal picks matched to your taste.</p></div>
+        <div className="section-head"><h2>Fresh ideas</h2></div>
         <section className="grid">
           {data.ideas.map((i) => (
             <article key={i.id} className="card idea-card">
@@ -495,7 +494,7 @@ export default function Home() {
               </div>
               <div className="body">
               <h3>{i.title}</h3><p className="creator">{i.creator}</p>
-              <p className="summary">{i.summary}</p><p className="why">{i.whyFits}</p>
+              <p className="summary">{plainSummary(i.summary)}</p>
               <div className="chips">{i.tags.map((t) => <span key={t} className="chip">{t}</span>)}</div>
               <div className="idea-actions">
                 {i.sourceUrl && <AddToBookButton url={i.sourceUrl} title={i.title} state={addState(i.sourceUrl)} onAdd={addToBook} compact />}
@@ -563,6 +562,18 @@ function Icon({ name, filled = false }: { name: string; filled?: boolean }) {
       strokeLinecap="round" strokeLinejoin="round">{ICON_PATHS[name]}</svg>);
 }
 
+/** Plain one-sentence description for cards: first sentence only,
+ *  filler adjectives stripped. Seed summaries are already written this
+ *  way; this keeps imported/web/extractor summaries plain too. */
+function plainSummary(raw: string | null | undefined): string {
+  let t = String(raw ?? "").replace(/\s+/g, " ").trim();
+  const m = t.match(/^.*?[.!?](?=\s|$)/);
+  if (m && m[0].length >= 20) t = m[0];
+  t = t.replace(/\b(pillowy|fragrant|silky|decadent|luscious|heavenly|dreamy|irresistible|melt-in-your-mouth|delicious|amazing|ultimate|perfect)\s+/gi, "")
+    .replace(/\s+([,.])/g, "$1").replace(/,\s*,/g, ",").replace(/\s{2,}/g, " ").trim();
+  return t ? t.charAt(0).toUpperCase() + t.slice(1) : t;
+}
+
 type AddState = "add" | "queued" | "added";
 function AddToBookButton({ url, title, state, onAdd, compact = false, label }: {
   url: string; title?: string; state: AddState;
@@ -571,13 +582,20 @@ function AddToBookButton({ url, title, state, onAdd, compact = false, label }: {
   return (
     <button type="button" disabled={state !== "add"}
       className={`add-book-btn${compact ? " compact" : ""} state-${state}`}
-      aria-label={state === "added" ? "Already in your recipe book"
-        : state === "queued" ? "Queued for your recipe book" : (label ?? "Add this reel to recipe book")}
+      aria-label={state === "added" ? "Saved"
+        : state === "queued" ? "Queued" : (label ?? "Save recipe")}
       onClick={(e) => { e.stopPropagation(); onAdd(url, title); }}>
       <Icon name={state === "add" ? "bookmark" : "check"} filled={state !== "add"} />
-      {state === "added" ? "In your book" : state === "queued" ? "Queued" : (label ?? "Add this reel to recipe book")}
+      {state === "added" ? "Saved" : state === "queued" ? "Queued" : (label ?? "Save recipe")}
     </button>);
 }
+
+const matchesText = (q: string, ...parts: (string | null | undefined)[]) => {
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return true;
+  const hay = parts.filter(Boolean).join(" ").toLowerCase();
+  return words.every((w) => hay.includes(w));
+};
 
 /* ---------- Discover: other bakers' public cookbooks ---------- */
 // A public cookbook is only what a baker already shares in the app:
@@ -591,6 +609,7 @@ function DiscoverCookbooks({ db, me, recipes, loggedIn, updateMe, onRequireLogin
   onRequireLogin: () => void; onOpen: (id: number) => void;
 }) {
   const [openCookbookId, setOpenCookbookId] = useState<string | null>(null);
+  const [discoverQ, setDiscoverQ] = useState("");
   const [counts, setCounts] = useState<Record<string, { followers: number; likes: number }>>({});
   const [toast, setToast] = useState("");
   useEffect(() => {
@@ -622,6 +641,13 @@ function DiscoverCookbooks({ db, me, recipes, loggedIn, updateMe, onRequireLogin
       return { owner, entries, reviewCount, photoCount, cover };
     })
     .sort((a, b) => b.entries.length - a.entries.length || a.owner.name.localeCompare(b.owner.name));
+  const entryMatches = (e: (typeof cookbooks)[number]["entries"][number], ownerName: string) =>
+    matchesText(discoverQ, e.recipe.title, e.recipe.groupLabel, e.recipe.creator,
+      e.recipe.category, (e.recipe.tags ?? []).join(" "), e.rating?.review, ownerName);
+  const visibleCookbooks = discoverQ.trim()
+    ? cookbooks.map((c) => ({ ...c, entries: c.entries.filter((e) => entryMatches(e, c.owner.name)) }))
+        .filter((c) => c.entries.length || matchesText(discoverQ, c.owner.name))
+    : cookbooks;
   const selected = cookbooks.find((c) => c.owner.id === openCookbookId) ?? null;
   const showToast = (msg: string) => { setToast(msg); setTimeout(() => setToast(""), 2600); };
   const toggleList = (key: "followingCookbooks" | "likedCookbooks", id: string, label: string) => {
@@ -661,7 +687,9 @@ function DiscoverCookbooks({ db, me, recipes, loggedIn, updateMe, onRequireLogin
   };
 
   if (selected) {
-    const { owner, entries } = selected;
+    const { owner } = selected;
+    const entries = discoverQ.trim()
+      ? selected.entries.filter((e) => entryMatches(e, owner.name)) : selected.entries;
     return (
       <section className="discover-wrap" aria-label={`${owner.name}'s cookbook`}>
         <button type="button" className="text-link discover-back" onClick={() => setOpenCookbookId(null)}>
@@ -675,6 +703,11 @@ function DiscoverCookbooks({ db, me, recipes, loggedIn, updateMe, onRequireLogin
           {socialButtons(owner)}
         </div>
         {toast && <p className="watch-toast" role="status">{toast}</p>}
+        <div className="watch-search discover-search">
+          <input type="search" value={discoverQ} onChange={(e) => setDiscoverQ(e.target.value)}
+            placeholder="Search recipes — try ube" aria-label="Search recipes in cookbooks" />
+          {discoverQ && <button type="button" className="chip-btn" onClick={() => setDiscoverQ("")}>Clear</button>}
+        </div>
         {!entries.length ? (
           <div className="empty-state"><BakingIcons variant="empty" />
             <p>{owner.name} has not shared any reviews or bake photos yet.</p></div>
@@ -714,15 +747,26 @@ function DiscoverCookbooks({ db, me, recipes, loggedIn, updateMe, onRequireLogin
     <section className="discover-wrap" aria-label="Discover cookbooks">
       <div className="section-head discover-head">
         <h2>Discover cookbooks</h2>
-        <p>See what other bakers have made, reviewed, and photographed.</p>
       </div>
       {toast && <p className="watch-toast" role="status">{toast}</p>}
+      <div className="watch-search discover-search">
+        <input type="search" value={discoverQ} onChange={(e) => setDiscoverQ(e.target.value)}
+          placeholder="Search recipes and bakers — try ube" aria-label="Search recipes and bakers" />
+        {discoverQ && <button type="button" className="chip-btn" onClick={() => setDiscoverQ("")}>Clear</button>}
+      </div>
+      {discoverQ.trim() && (
+        <p className="watch-note" role="status">
+          {visibleCookbooks.reduce((n, c) => n + c.entries.length, 0)} matching bakes
+          in {visibleCookbooks.length} {visibleCookbooks.length === 1 ? "cookbook" : "cookbooks"}</p>)}
       {!cookbooks.length ? (
         <div className="empty-state"><BakingIcons variant="empty" />
           <p>No other cookbooks yet. When another baker joins and shares a review or bake photo, it will show up here.</p></div>
+      ) : !visibleCookbooks.length ? (
+        <div className="empty-state"><BakingIcons variant="empty" />
+          <p>No bakes match “{discoverQ.trim()}” yet — try a shorter search.</p></div>
       ) : (
         <div className="cookbook-grid">
-          {cookbooks.map(({ owner, entries, reviewCount, photoCount, cover }) => (
+          {visibleCookbooks.map(({ owner, entries, reviewCount, photoCount, cover }) => (
             <article key={owner.id} className="cookbook-card">
               <button type="button" className="cookbook-card-main" onClick={() => setOpenCookbookId(owner.id)}
                 aria-label={`Open ${owner.name}'s cookbook`}>
@@ -762,6 +806,31 @@ type DiscoverReel = {
   creator: string; caption: string; thumbnailUrl: string | null; searchQuery: string;
   videoUrl?: string | null;
 };
+
+const reelThemeOf = (r: DiscoverReel): string => {
+  const t = `${r.searchQuery} ${r.title}`.toLowerCase();
+  if (/cheesecake/.test(t)) return "Cheesecake";
+  if (/tiramisu|panna cotta|mousse|no-bake|no bake|chilled/.test(t)) return "Chilled";
+  if (/blondie|brownie/.test(t)) return "Brownies & bars";
+  if (/banana bread|zucchini bread|pumpkin bread|quick bread|loaf/.test(t)) return "Quick breads";
+  if (/croissant|laminated|pastry|danish|puff/.test(t)) return "Pastry";
+  if (/bun|bread|roll|brioche|shokupan|focaccia|sourdough/.test(t)) return "Breads & buns";
+  if (/cookie|crinkle|shortbread|biscotti/.test(t)) return "Cookies";
+  if (/tart|pie\b|galette/.test(t)) return "Tarts & pies";
+  if (/muffin|scone|coffee cake/.test(t)) return "Muffins & scones";
+  if (/cake|cupcake|bundt|sponge/.test(t)) return "Cakes";
+  if (/macaron|meringue|pavlova/.test(t)) return "Meringues & macarons";
+  return "Other bakes";
+};
+const WATCH_SEEN_KEY = "bakingWatchSeenV1";
+function loadWatchSeen(): Record<string, number> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(WATCH_SEEN_KEY) ?? "{}");
+    const cutoff = Date.now() - 14 * 24 * 3600 * 1000;
+    return Object.fromEntries(Object.entries(raw as Record<string, unknown>)
+      .filter(([, t]) => typeof t === "number" && t > cutoff)) as Record<string, number>;
+  } catch { return {}; }
+}
 function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onRequireLogin }: {
   saved: Recipe[]; onOpen: (id: number) => void;
   addState: (url: string | null | undefined) => AddState;
@@ -779,6 +848,13 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
   const skipped = new Set(me.skippedReels ?? []);
   const [tab, setTab] = useState<"discover" | "saved">("discover");
   const [reels, setReels] = useState<DiscoverReel[] | null>(null);
+  const [watchQ, setWatchQ] = useState("");
+  const [themeFilter, setThemeFilter] = useState("");
+  // Snapshot of recently-watched reels at load: they sink to the end of
+  // Discover instead of repeating. Recording during the session does
+  // not reorder the feed under her.
+  const [seenSnapshot] = useState<Record<string, number>>(() =>
+    typeof window === "undefined" ? {} : loadWatchSeen());
   const [active, setActive] = useState(0);
   // Only the active reel's player is mounted. Native video autoplays muted
   // and can be paused/unmuted here. Instagram's cross-origin embed has no
@@ -818,11 +894,47 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
     ...(reels ?? []).filter((r) => collectionUrls.has(r.url) &&
       !savedReels.some((x) => x.url === r.url))];
   const activeCollection = collections.find((c) => c.id === collectionFilter);
-  const items = tab === "discover"
-    ? (reels ?? []).filter((r) => !skipped.has(r.url))
-    : activeCollection
-      ? savedAll.filter((r) => activeCollection.urls.includes(r.url))
-      : savedAll;
+  const themes = [...new Set((reels ?? []).map(reelThemeOf))].sort();
+  const discoverItems = (() => {
+    let pool = (reels ?? []).filter((r) => !skipped.has(r.url));
+    if (themeFilter) pool = pool.filter((r) => reelThemeOf(r) === themeFilter);
+    if (watchQ.trim()) {
+      // Searching means she wants those reels, seen or not: no sinking,
+      // no saved mix, just matches in variety order.
+      return pool.filter((r) => matchesText(watchQ, r.title, r.creator, r.caption, r.searchQuery, reelThemeOf(r)));
+    }
+    if (themeFilter) return pool;
+    const fresh = pool.filter((r) => !seenSnapshot[r.url]);
+    const seen = pool.filter((r) => seenSnapshot[r.url])
+      .sort((a, b) => (seenSnapshot[a.url] ?? 0) - (seenSnapshot[b.url] ?? 0));
+    // Creators she already saves from get spaced boosts, not a cluster.
+    const savedCreators = new Set(savedAll.map((r) => r.creator.toLowerCase()).filter(Boolean));
+    const boosted = fresh.filter((r) => savedCreators.has(r.creator.toLowerCase())).slice(0, 3);
+    const rest = fresh.filter((r) => !boosted.includes(r));
+    boosted.forEach((r, k) => rest.splice(Math.min(rest.length, 2 + k * 5), 0, r));
+    // Mix in her saves/collections: 1 in 5 early, then 1 in 7, rotated
+    // daily so the same save does not lead every day.
+    const dayN = Math.floor(Date.now() / 86400000);
+    const mixable = savedAll.filter((r) => !skipped.has(r.url) && r.url.includes("instagram.com"));
+    const rotated = mixable.length
+      ? [...mixable.slice(dayN % mixable.length), ...mixable.slice(0, dayN % mixable.length)] : [];
+    const used = new Set(rest.map((r) => r.url));
+    const mix = rotated.filter((r) => !used.has(r.url));
+    const out: DiscoverReel[] = [];
+    let di = 0, mi = 0;
+    while (di < rest.length || mi < mix.length) {
+      const block = out.length < 20 ? 4 : 6;
+      for (let k = 0; k < block && di < rest.length; k++) out.push(rest[di++]);
+      if (mi < mix.length) out.push(mix[mi++]);
+      if (di >= rest.length) { while (mi < mix.length) out.push(mix[mi++]); break; }
+    }
+    return [...out, ...seen.filter((r) => !out.some((x) => x.url === r.url))];
+  })();
+  const savedItems = (activeCollection
+    ? savedAll.filter((r) => activeCollection.urls.includes(r.url))
+    : savedAll)
+    .filter((r) => matchesText(watchQ, r.title, r.creator, r.caption, r.searchQuery));
+  const items = tab === "discover" ? discoverItems : savedItems;
 
   const showToast = (msg: string) => { setToast(msg); setTimeout(() => setToast(""), 2600); };
   const assignToCollection = (url: string, collectionId: string) => {
@@ -852,7 +964,7 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
     showToast(`Collection “${name}” created — saves will go there`);
   };
 
-  useEffect(() => { setActive(0); setPausedFor(null); feedRef.current?.scrollTo({ top: 0 }); }, [tab]);
+  useEffect(() => { setActive(0); setPausedFor(null); feedRef.current?.scrollTo({ top: 0 }); }, [tab, watchQ, themeFilter]);
   useEffect(() => {
     const root = feedRef.current;
     if (!root) return;
@@ -876,6 +988,17 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
   }, [activeKey, pausedFor, loadedFor]);
 
   useEffect(() => { setSoundOn(false); }, [activeKey]);
+  useEffect(() => {
+    if (tab !== "discover" || !activeItem?.url) return;
+    try {
+      const seen = loadWatchSeen();
+      seen[activeItem.url] = Date.now();
+      const pruned = Object.fromEntries(Object.entries(seen)
+        .sort((a, b) => b[1] - a[1]).slice(0, 200));
+      localStorage.setItem(WATCH_SEEN_KEY, JSON.stringify(pruned));
+    } catch { /* private mode: feed still works, just repeats sooner */ }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeKey, tab]);
   const scrollTo = (i: number) => {
     const root = feedRef.current;
     const el = root?.querySelector<HTMLElement>(`[data-i="${i}"]`);
@@ -893,9 +1016,24 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
             className={tab === "saved" ? "on" : ""} onClick={() => setTab("saved")}>
             <Icon name="bookmark" /> Your saves</button>
         </div>
-        <p className="watch-note">{tab === "discover"
-          ? "Swipe right (or tap Save) to keep a reel, swipe left to skip it. Reels play here."
-          : "Reels from your recipe book and your collections."}</p>
+        <div className="watch-search">
+          <input type="search" value={watchQ} onChange={(e) => setWatchQ(e.target.value)}
+            placeholder={tab === "discover" ? "Search reels — try ube, tart, @creator" : "Search your saved reels"}
+            aria-label="Search reels" />
+          {watchQ && <button type="button" className="chip-btn" onClick={() => setWatchQ("")}>Clear</button>}
+        </div>
+        {tab === "discover" && themes.length > 1 && (
+          <div className="watch-themes" role="group" aria-label="Filter reels by kind of bake">
+            <button type="button" className={`chip-btn${!themeFilter ? " on" : ""}`}
+              aria-pressed={!themeFilter} onClick={() => setThemeFilter("")}>All kinds</button>
+            {themes.map((t) => (
+              <button key={t} type="button" className={`chip-btn${themeFilter === t ? " on" : ""}`}
+                aria-pressed={themeFilter === t}
+                onClick={() => setThemeFilter(themeFilter === t ? "" : t)}>{t}</button>))}
+          </div>)}
+        {(watchQ.trim() || themeFilter) && (
+          <p className="watch-note" role="status">{items.length} {items.length === 1 ? "reel" : "reels"}
+            {watchQ.trim() ? ` matching “${watchQ.trim()}”` : ""}{themeFilter ? ` · ${themeFilter}` : ""}</p>)}
         <div className="collection-bar" aria-label="Reel collections">
           <button type="button" className={`chip-btn${!collectionFilter ? " on" : ""}`}
             onClick={() => { setCollectionFilter(""); setSaveTarget(""); }}>All saves</button>
@@ -925,7 +1063,9 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
         <div className="empty-state"><BakingTraceInline label="Finding reels" /><p>Finding today&apos;s reels…</p></div>
       ) : !items.length ? (
         <div className="empty-state"><BakingIcons variant="empty" />
-          <p>{tab === "discover" ? "No new reels right now — check back tomorrow." : "No saved reels yet."}</p></div>
+          <p>{watchQ.trim() || themeFilter
+              ? "No reels match that yet — try a shorter search or another kind."
+              : tab === "discover" ? "No new reels right now — check back tomorrow." : "No saved reels yet."}</p></div>
       ) : (
         <div className="watch-feed" ref={feedRef} tabIndex={0} aria-label="Baking reels"
           onKeyDown={(e) => {
@@ -1088,8 +1228,8 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
                     onClick={() => scrollTo(i + 1)}>
                     <Icon name="chevronDown" /></button>
                   <button type="button" className="rail-btn" disabled={state !== "add"}
-                    aria-label={state === "added" ? "In your recipe book" : "Add this reel to recipe book"}
-                    title="Add to recipe book" onClick={() => onAdd(r.url, r.title)}>
+                    aria-label={state === "added" ? "Saved" : "Save recipe"}
+                    title="Save recipe" onClick={() => onAdd(r.url, r.title)}>
                     <Icon name={state === "add" ? "bookmark" : "check"} filled={state !== "add"} /></button>
                   {tab === "saved" && (
                     <button type="button" className="rail-btn" aria-label="Open recipe" title="Open recipe"
@@ -1097,14 +1237,9 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
                   <a className="rail-btn" href={r.url} target="_blank" rel="noreferrer"
                     aria-label="Open in Instagram" title="Open in Instagram"><Icon name="external" /></a>
                 </div>
-                <span className="reel-index">{i + 1} / {items.length}</span>
               </article>);
           })}
         </div>)}
-      <p className="watch-footnote">Tap the video to play it right here. The small
-        Instagram icon is the only way out to Instagram. Swipe right on the title
-        area to save, left to skip — or use the Save and Skip buttons, or the
-        left and right arrow keys. Up and down move between reels.</p>
     </section>
   );
 }
@@ -1147,8 +1282,6 @@ function BakeTodayPanel({ me, pantry, loggedIn, recipes, interests, onOpen, addS
     <section className="today-panel">
       <div className="section-head today-head">
         <h2>What do you want to bake?</h2>
-        <p>{searched ? `Ideas for “${searched}” — from your book, reels, and the web.`
-          : "Picked for you from your book, today's reels, and the web. Nothing is added until you tap Add."}</p>
       </div>
       <form className="today-search" onSubmit={(e) => { e.preventDefault(); load(q.trim()); }}>
         <label className="search">
@@ -1205,10 +1338,10 @@ function BakeTodayPanel({ me, pantry, loggedIn, recipes, interests, onOpen, addS
                   : <span className="media-initial">{r.title.charAt(0)}</span>}
                 <span className="badge">{r.kind === "saved" ? "Your book" : r.kind === "reel" ? "Reel" : r.source}</span>
                 <span className="card-hover-preview" aria-hidden="true">
-                  <span className="card-hover-summary">{r.summary}</span>
+                  <span className="card-hover-summary">{plainSummary(r.summary)}</span>
                   <span className="card-hover-tags">{r.tags.slice(0, 5).map((t) => <span key={t}>{t}</span>)}</span>
                   <span className="card-hover-open">
-                    {r.rating ? `Score ${r.rating.toFixed(1)}/5${r.likes ? ` · ${r.likes.toLocaleString()} likes` : ""} · ` : ""}
+                    {r.rating ? `Score ${r.rating.toFixed(1)}/5${r.ratingCount ? ` (${r.ratingCount.toLocaleString()} reviews)` : ""}${r.likes ? ` · ${r.likes.toLocaleString()} likes` : ""} · ` : ""}
                     {r.timeText ? `${r.timeText} · ` : ""}{r.source}</span>
                 </span>
               </div>
@@ -1216,8 +1349,8 @@ function BakeTodayPanel({ me, pantry, loggedIn, recipes, interests, onOpen, addS
                 <h3>{r.title}</h3>
                 <p className="meta">{r.creator}
                   {r.timeText ? ` · ${r.timeText}` : ""}
-                  {r.rating ? ` · Score ${r.rating.toFixed(1)}/5${r.likes ? ` · ${r.likes.toLocaleString()} likes` : ""}` : ""}</p>
-                <p className="summary">{r.summary}</p>
+                  {r.rating ? ` · Score ${r.rating.toFixed(1)}/5${r.ratingCount ? ` (${r.ratingCount.toLocaleString()} reviews)` : ""}${r.likes ? ` · ${r.likes.toLocaleString()} likes` : ""}` : ""}</p>
+                <p className="summary">{plainSummary(r.summary)}</p>
                 <div className="chips">{r.tags.slice(0, 4).map((t) => <span key={t} className="chip">{t}</span>)}</div>
                 <div className="idea-actions">
                   {r.kind === "saved" && r.recipeId
@@ -1226,7 +1359,7 @@ function BakeTodayPanel({ me, pantry, loggedIn, recipes, interests, onOpen, addS
                         <Icon name="book" /> Open recipe</button>
                     : r.sourceUrl && (
                       <AddToBookButton url={r.sourceUrl} title={r.title} compact
-                        label="Add recipe" state={addState(r.sourceUrl)} onAdd={onAdd} />)}
+                        label="Save recipe" state={addState(r.sourceUrl)} onAdd={onAdd} />)}
                   {r.sourceUrl && r.kind !== "saved" && (
                     <a className="text-link" href={r.sourceUrl} target="_blank" rel="noreferrer"
                       onClick={(e) => e.stopPropagation()}>View source <Icon name="external" /></a>)}
@@ -1329,7 +1462,7 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
             <span>{difficultyOf(r)}</span>
             <span>{sourceLabel(r)}</span>
           </span>
-          <span className="card-hover-summary">{r.summary}</span>
+          <span className="card-hover-summary">{plainSummary(r.summary)}</span>
           <span className={`card-hover-need${miss.length ? "" : " ok"}`}>{miss.length
             ? `Need: ${miss.slice(0, 4).join(", ")}${miss.length > 4 ? ` +${miss.length - 4} more` : ""}`
             : "Can make now"}</span>
@@ -1387,6 +1520,17 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
   const [draftPhotoUrl, setDraftPhotoUrl] = useState("");
   const [draftPhoto, setDraftPhoto] = useState<string | null>(null);
   const [photoView, setPhotoView] = useState<null | { src: string; name: string; stars?: number; review?: string }>(null);
+  const [sourceRating, setSourceRating] = useState<null | { rating: number; reviewCount: number; source: string }>(null);
+  useEffect(() => {
+    setSourceRating(null);
+    if (!r.sourceUrl || /instagram\.com/.test(r.sourceUrl)) return;
+    let live = true;
+    fetch(`/api/source-rating?url=${encodeURIComponent(r.sourceUrl)}`)
+      .then((res) => res.json())
+      .then((d) => { if (live && d.rating && d.reviewCount) setSourceRating(d); })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [r.sourceUrl]);
   const [confirm, setConfirm] = useState<null | { kind: "review" } | { kind: "photo"; index: number }>(null);
   const [metric, setMetric] = useState(false); const [copied, setCopied] = useState(false);
   const [activeStep, setActiveStep] = useState<number | null>(null);
@@ -1419,6 +1563,19 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
     return p.photos[r.id]?.[0] ?? null;
   };
   const ownReviewPhoto = reviewPhotoOf(me);
+  // Gallery excludes photos already shown attached to a review, and
+  // dedupes identical images — the same photo never renders twice in
+  // Reviews & bake photos.
+  const reviewPhotoSrcs = new Set(db.profiles.map((p) => reviewPhotoOf(p)).filter(Boolean));
+  const galleryPhotos = (() => {
+    const seenSrc = new Set<string>();
+    return db.profiles.flatMap((p) => (p.photos[r.id] ?? []).map((src, i) => ({ p, src, i })))
+      .filter(({ src }) => {
+        if (reviewPhotoSrcs.has(src) || seenSrc.has(src)) return false;
+        seenSrc.add(src); return true;
+      });
+  })();
+  const hasAnyPhoto = db.profiles.some((p) => p.photos[r.id]?.length);
   const openReviewEditor = () => {
     if (!loggedIn) { onRequireLogin(); return; }
     setDraftStars(ownReview?.stars ?? 0);
@@ -1518,7 +1675,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
       <p className="meta byline">by {r.creator}
         {rating && <span className="stars"> · <Stars value={Math.round(rating.avg)} /> {rating.avg.toFixed(1)} ({rating.n})</span>}
         {me.done[r.id] && <span className="done-tag"> · made {me.done[r.id]}</span>}</p>
-      <p className="headnote">{r.summary}</p>
+      {r.summary && <p className="headnote">{plainSummary(r.summary)}</p>}
 
       <div className={`recipe-hero${r.embedUrl || r.imageUrl ? "" : " noembed"}`}>
         {r.imageUrl
@@ -1563,7 +1720,6 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
             {" · "}{miss.length} on your grocery list
             <button onClick={() => saveChecked(new Set(detail.map((d) => cleanIngredient(d.name)).filter(Boolean)))}>I have everything</button>
             <button onClick={() => saveChecked(new Set())}>reset</button></p>
-          <p className="ing-hint no-print">Check what you have — anything left unchecked stays on your grocery list below{loggedIn ? ", saved for next time" : ""}.</p>
           <ul className="ingredients">
             {detail.map((ing, i) => { const d = displayIngredient(ing.name);
               const amt = ing.amount ? scaleAmount(ing.amount, scale) : null; return (
@@ -1595,7 +1751,6 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
 
         <section className="method-col">
           <h3>Method</h3>
-          <p className="method-hint no-print">Select a step to highlight it — arrow keys move. Tap a time in any step to set a timer for it.</p>
           {activeStep !== null && (
             <div className="step-bar no-print">
               <span>Step {activeStep + 1} of {r.method.length}</span>
@@ -1635,6 +1790,11 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
       <section className="review-box no-print">
         <div className="review-head">
           <h3>Reviews &amp; bake photos{rating ? ` · ${rating.avg.toFixed(1)} average (${rating.n})` : ""}</h3>
+          {sourceRating && (
+            <p className="source-rating">
+              <Stars value={Math.round(sourceRating.rating)} /> {sourceRating.rating.toFixed(1)} ·{" "}
+              {sourceRating.reviewCount.toLocaleString()} reviews on {sourceRating.source}
+            </p>)}
           {loggedIn && !ownReview && (
             <button type="button" className="btn" onClick={openReviewEditor}>
               <Icon name="pencil" /> Write a review</button>)}
@@ -1671,25 +1831,24 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
               {p.ratings[r.id].review && <p>{p.ratings[r.id].review}</p>}
             </div>
           </div>); })}
+        {galleryPhotos.length > 0 && (
         <div className="photo-grid">
-          {db.profiles.flatMap((p) => (p.photos[r.id] ?? []).map((src, i) => (
-            <figure key={`${p.id}-${i}`} className="bake-photo">
+          {galleryPhotos.map(({ p, src, i }) => (
+            <figure key={`${p.id}-${src.slice(0, 64)}`} className="bake-photo">
               <button type="button" className="bake-photo-open" aria-label={`View ${p.name}'s bake photo${p.ratings[r.id] ? " and review" : ""}`}
                 onClick={() => setPhotoView({ src, name: p.name,
                   stars: p.ratings[r.id]?.stars, review: p.ratings[r.id]?.review })}>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={src} alt={`${p.name}'s bake`} />
+                <img src={src} alt={`${p.name}'s bake`} loading="lazy" />
               </button>
-              {reviewPhotoOf(p) === src && <span className="review-photo-tag">Review photo</span>}
               {loggedIn && p.id === me.id && (
                 <button type="button" className="photo-delete" aria-label="Delete this photo"
                   title="Delete photo" onClick={() => setConfirm({ kind: "photo", index: i })}>
                   <Icon name="trash" /></button>)}
-              <figcaption><span className="monogram">{p.name.charAt(0)}</span> {p.name}
-                {p.ratings[r.id]?.stars ? <Stars value={p.ratings[r.id].stars} /> : null}</figcaption>
-            </figure>)))}
-        </div>
-        {!db.profiles.some((p) => p.photos[r.id]?.length) &&
+              <figcaption><span className="monogram">{p.name.charAt(0)}</span> {p.name}</figcaption>
+            </figure>))}
+        </div>)}
+        {!hasAnyPhoto &&
           <p className="empty-note">No bake photos yet — yours could be first.</p>}
         <label className="btn upload-label">
           <Icon name="camera" /> Add your bake photo
@@ -1704,7 +1863,6 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
             aria-label={ownReview ? "Edit your review" : "Write a review"}
             onKeyDown={(e) => { if (e.key === "Escape") setReviewEdit(false); }}>
             <h3>{ownReview ? "Edit your review" : "Write a review"}</h3>
-            <p className="review-photo-note">Your review and bake photo are posted together.</p>
             {draftPhoto ? (
               <div className="draft-photo">
                 {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -1727,7 +1885,6 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                 <label className="field-label">…or link a photo
                   <input type="url" value={draftPhotoUrl} onChange={(e) => setDraftPhotoUrl(e.target.value)}
                     placeholder="https://…" /></label>
-                <p className="review-photo-note">No photo handy? A text-only review is fine too.</p>
               </>)}
             <StarPicker value={draftStars} onChange={setDraftStars} />
             <label className="field-label">Your review
@@ -1807,7 +1964,6 @@ function BakingMode({ recipe: r, onExit, initialStep = 0 }: { recipe: Recipe; on
         aria-valuemax={r.method.length} aria-label={`Step ${step + 1} of ${r.method.length}`}>
         <i style={{ width: `${((step + 1) / r.method.length) * 100}%` }} /></div>
       <p className="step"><StepText text={r.method[step]} onTimer={addTimerSec} /></p>
-      {timerSecs.length > 0 && <p className="timer-hint">Tap a time in the step, or start one here:</p>}
       <div className="timer-row">
         {timerSecs.map((sec) => <button key={sec} className="btn" onClick={() => addTimerSec(sec, fmtDuration(sec))}>
           <Icon name="clock" /> Set {fmtDuration(sec)} timer</button>)}
@@ -1969,7 +2125,7 @@ function Assistant({ recipe: r, step, go, setTimerMins }: {
   return (
     <section className="assistant" aria-label="Baking assistant">
       <h3>Talk me through it</h3>
-      <p className="assistant-note">{aiMode ?? "Ask by voice or text — “next”, “how much flour?”, “timer 20 minutes”."}</p>
+      {aiMode && <p className="assistant-note">{aiMode}</p>}
       <div className="assistant-chips">
         {["Next step", "Repeat", "Ingredients", "How long?"].map((c) => (
           <button key={c} className="btn" onClick={() => ask(c)}>{c}</button>))}
@@ -2214,7 +2370,7 @@ function PantryScan({ data, me, updateMe }: {
       const found = parseScanText(text, known);
       setCandidates(found);
       setStatus(found.length
-        ? `Found ${found.length} possible item${found.length === 1 ? "" : "s"}. Check the ones to add — nothing is added until you tap Add.`
+        ? `Found ${found.length} possible item${found.length === 1 ? "" : "s"}.`
         : "Could not read any items from that photo. Try a straighter, brighter photo, or type the items below.");
     } catch {
       setStatus("Reading the photo did not work here. Your photo is kept above — type or paste the items below instead.");
@@ -2233,8 +2389,6 @@ function PantryScan({ data, me, updateMe }: {
   return (
     <section className="pantry-scan" aria-label="Scan a receipt or photo">
       <h3 className="pantry-subhead">Scan a receipt or pantry photo</h3>
-      <p className="pantry-note">Take or choose a photo and Baking Hub reads the words
-        on this device, then shows you a list to check. Nothing is added until you confirm.</p>
       <div className="pantry-scan-actions">
         <label className="btn upload-label">
           <Icon name="camera" /> {busy ? "Reading…" : "Choose a photo"}
@@ -2283,8 +2437,7 @@ function PantryScan({ data, me, updateMe }: {
         const found = parseScanText(manual, known)
           .map((c) => ({ ...c, keep: true }));
         setCandidates(found);
-        setStatus(found.length ? "Check the list, then tap Add."
-          : "Type one item per line, then tap Make my list.");
+        setStatus(found.length ? "" : "No items found.");
       }}>
         <label className="field-label">Or type / paste items, one per line
           <textarea value={manual} onChange={(e) => setManual(e.target.value)} rows={3}
@@ -2328,7 +2481,6 @@ function PantrySheet({ data, me, recipes, updateMe, onClose, onOpen }: {
     <Backdrop onClose={onClose}><div className="sheet">
       <button className="btn" onClick={onClose}>← Back</button>
       <h2 style={{ fontFamily: "Fraunces,serif" }}>{me.name}&apos;s pantry</h2>
-      <p>Tap what you have at home — cards update with what you still need to get. ({me.pantry.length} items)</p>
       <PantryScan data={data} me={me} updateMe={updateMe} />
 
       {soon.length > 0 && (
@@ -2369,8 +2521,6 @@ function PantrySheet({ data, me, recipes, updateMe, onClose, onOpen }: {
 
       {me.pantry.length > 0 && (<>
         <h3 className="pantry-subhead">Amounts and use-by dates</h3>
-        <p className="pantry-note">Optional — add a use-by date and Baking Hub will
-          suggest recipes that use the ingredient up in time.</p>
         <ul className="pantry-detail">
           {[...me.pantry].sort((a, b) => a.localeCompare(b)).map((raw) => {
             const ing = cleanIngredient(raw);
@@ -2423,9 +2573,7 @@ function InstallPrompt() {
       <span className="install-mark" aria-hidden="true"><Icon name="whisk" /></span>
       <div className="install-text">
         <h3>Keep Baking Hub on your home screen</h3>
-        <p>{ios
-          ? "Tap Share in Safari, then \u201cAdd to Home Screen\u201d. It opens full-screen, works offline, and timer alerts can reach you."
-          : "Install it like an app — full-screen, works offline, and timer alerts can reach you while you bake."}</p>
+        {ios && <p>Share, then “Add to Home Screen”.</p>}
       </div>
       <div className="install-actions">
         {!ios && deferred && (
@@ -2452,17 +2600,11 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
   const [confirm, setConfirm] = useState("");
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
-  const [spoonOn, setSpoonOn] = useState<boolean | null>(null);
   const [currentPw, setCurrentPw] = useState("");
   const [newPw, setNewPw] = useState("");
   const [deletePw, setDeletePw] = useState("");
   const me = db.profiles.find((p) => p.id === (cloud && meId ? meId : db.activeId)) ?? db.profiles[0];
   const selected = db.profiles.find((p) => p.id === selectedId) ?? null;
-
-  useEffect(() => {
-    fetch("/api/health").then((r) => r.json())
-      .then((d) => setSpoonOn(Boolean(d.spoonacularConfigured))).catch(() => {});
-  }, []);
 
   const authCall = async (body: Record<string, unknown>) => {
     setBusy(true); setStatus("");
@@ -2652,30 +2794,11 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
           )}
         </section>)}
 
+      {loggedIn && cloud && (
       <details className="account-settings">
-        <summary>Settings and help</summary>
+        <summary>Change password</summary>
         <div className="settings-body">
-          <h4>Rated recipes from around the web</h4>
-          <p>{spoonOn
-            ? "On — Bake today mixes in rated recipes with scores and likes."
-            : "Not switched on yet. Bake today still searches your book, reels, and free recipe sites."}</p>
-          {!spoonOn && (
-            <ol className="settings-steps">
-              <li>Go to spoonacular.com/food-api and make a free account.</li>
-              <li>Copy the API key it gives you.</li>
-              <li>Open the Baking Hub project on Vercel, then Settings, then Environment Variables.</li>
-              <li>Add one named SPOONACULAR_API_KEY and paste the key as its value.</li>
-              <li>Redeploy (Deployments, then the top one, then Redeploy). Rated recipes appear in Bake today on their own.</li>
-            </ol>)}
-          <h4>Timer alerts</h4>
-          <p>Start a timer in baking mode and Baking Hub will ask to send alerts.
-            They arrive while the app is open or in the background. Alerts after
-            fully closing the app are not set up yet.</p>
-          <h4>Install the app</h4>
-          <p>Use your browser menu&apos;s “Install” or “Add to Home Screen” to keep
-            Baking Hub on your home screen. It opens full-screen and works offline.</p>
-          {loggedIn && cloud && (<>
-            <h4>Change password</h4>
+          {(<>)
             <form className="auth-form" onSubmit={async (e) => {
               e.preventDefault();
               const d = await authCall({ action: "change-password",
@@ -2694,7 +2817,7 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
             {status && <p className="import-status" role="status">{status}</p>}
           </>)}
         </div>
-      </details>
+      </details>)}
 
       {loggedIn && cloud && (
         <div className="account-danger">
@@ -2937,8 +3060,6 @@ function CookbookSheet({ recipes, me, onClose }: {
     <Backdrop onClose={onClose}><div className="sheet cookbook-sheet">
       <button className="btn" onClick={onClose}>← Back</button>
       <h2>Make a cookbook</h2>
-      <p className="pantry-note">Pick the recipes you want, give the book a name, and
-        download a print-ready PDF with a cover, contents, and one recipe per page.</p>
       <div className="cookbook-controls">
         <label className="field-label">Book title
           <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} /></label>
@@ -3032,8 +3153,6 @@ function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted }: {
     <section className="extractor-panel">
       <div className="section-head techniques-head">
         <h2>Add from a reel</h2>
-        <p>Paste a reel or recipe link and it becomes a full recipe in your book,
-          usually within a few hours.</p>
       </div>
 
       <div className="extractor-form">

@@ -39,6 +39,16 @@ type Result = {
 const isTechnique = (r: any) =>
   r.category === "techniques" || (r.tags ?? []).some((t: string) => t.toLowerCase() === "technique");
 
+/** Plain one-sentence summary for web results (instructions/descriptions
+ *  from recipe APIs run long and adjective-heavy). */
+const plainSummary = (raw: string) => {
+  const t = raw.replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+  const m = t.match(/^.*?[.!?](?=\s|$)/);
+  const first = m && m[0].length >= 20 ? m[0] : t.slice(0, 140);
+  return first.replace(/\b(pillowy|fragrant|silky|decadent|luscious|heavenly|dreamy|irresistible|delicious|amazing|ultimate|perfect)\s+/gi, "")
+    .replace(/\s+([,.])/g, "$1").trim();
+};
+
 const words = (s: string) => s.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2);
 function matchScore(qWords: string[], text: string): number {
   const t = text.toLowerCase();
@@ -63,7 +73,7 @@ async function mealDb(q: string): Promise<Result[]> {
         out.push({
           kind: "web", id: `mealdb-${m.idMeal}`, title: m.strMeal,
           creator: m.strArea ? `${m.strArea} · TheMealDB` : "TheMealDB",
-          summary: String(m.strInstructions ?? "").replace(/\s+/g, " ").slice(0, 220),
+          summary: plainSummary(String(m.strInstructions ?? "")),
           tags: String(m.strTags ?? "").split(",").map((t: string) => t.trim()).filter(Boolean).slice(0, 4),
           imageUrl: m.strMealThumb ?? null,
           sourceUrl: m.strSource || `https://www.themealdb.com/meal/${m.idMeal}`,
@@ -90,7 +100,7 @@ async function spoonacular(q: string): Promise<{ results: Result[]; status: "off
     return { status: "on", results: (d.results ?? []).map((r: any) => ({
       kind: "web" as const, id: `spoon-${r.id}`, title: r.title,
       creator: r.sourceName ?? "Spoonacular",
-      summary: String(r.summary ?? "").replace(/<[^>]+>/g, "").slice(0, 220),
+      summary: plainSummary(String(r.summary ?? "")),
       tags: [...(r.dishTypes ?? []), ...(r.diets ?? [])].slice(0, 4),
       imageUrl: r.image ?? null, sourceUrl: r.sourceUrl ?? null,
       source: "Spoonacular",

@@ -88,7 +88,11 @@ export async function POST(req: Request) {
     ok: true, structured: Boolean(ld),
     recipe: {
       title: String(title).trim(), creator: u.hostname.replace(/^www\./, ""),
-      summary: String(ld?.description ?? meta(html, "og:description") ?? "").slice(0, 400),
+      summary: (() => { const t = String(ld?.description ?? meta(html, "og:description") ?? "").replace(/\s+/g, " ").trim();
+        const m = t.match(/^.*?[.!?](?=\s|$)/);
+        return (m && m[0].length >= 20 ? m[0] : t.slice(0, 140))
+          .replace(/\b(pillowy|fragrant|silky|decadent|luscious|heavenly|dreamy|irresistible|delicious|amazing|ultimate|perfect)\s+/gi, "")
+          .replace(/\s+([,.])/g, "$1").trim(); })(),
       ingredients, method, imageUrl: image, imageCredit: u.hostname.replace(/^www\./, ""),
       timeText: ld?.totalTime ? String(ld.totalTime).replace(/^PT/, "").replace(/H/, "h ").replace(/M/, "m").trim() : null,
       yieldText: asText(ld?.recipeYield)[0] ?? null, sourceUrl: u.toString(),
