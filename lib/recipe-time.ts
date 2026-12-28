@@ -6,6 +6,8 @@ export interface CardTime {
   kind: CardTimeKind;
   /** True when the source does not state a total time. */
   missingTotal: boolean;
+  /** Upper end of the stated total in minutes; null when no total is stated. */
+  totalMinutes: number | null;
 }
 
 type PartLabel =
@@ -158,7 +160,7 @@ function explicitTotal(raw: string): TimePart | null {
  */
 export function cardTime(raw: string | null | undefined): CardTime {
   const text = String(raw ?? "").replace(/\s+/g, " ").trim();
-  if (!text) return { label: "Time not listed", kind: "missing", missingTotal: true };
+  if (!text) return { label: "Time not listed", kind: "missing", missingTotal: true, totalMinutes: null };
 
   const total = explicitTotal(text);
   if (total) {
@@ -166,6 +168,7 @@ export function cardTime(raw: string | null | undefined): CardTime {
       label: `${qualifierPrefix([total])}${formatRange(total.low, total.high)} total`,
       kind: "total",
       missingTotal: false,
+      totalMinutes: total.high,
     };
   }
 
@@ -190,9 +193,9 @@ export function cardTime(raw: string | null | undefined): CardTime {
 
   if (!required.length) {
     if (hasOvernight) {
-      return { label: "Overnight chill", kind: "partial", missingTotal: true };
+      return { label: "Overnight chill", kind: "partial", missingTotal: true, totalMinutes: null };
     }
-    return { label: "Time not listed", kind: "missing", missingTotal: true };
+    return { label: "Time not listed", kind: "missing", missingTotal: true, totalMinutes: null };
   }
 
   // One unlabelled duration comes from a source total/ready time
@@ -204,12 +207,13 @@ export function cardTime(raw: string | null | undefined): CardTime {
       label: `${qualifierPrefix([part])}${formatRange(part.low, part.high)} total`,
       kind: "total",
       missingTotal: false,
+      totalMinutes: part.high,
     };
   }
 
   if (required.length === 1 && required[0].label && !hasOvernight) {
     const suffix = timeNotStated ? " · total not listed" : "";
-    return { label: `${partLabel(required[0])}${suffix}`, kind: "partial", missingTotal: true };
+    return { label: `${partLabel(required[0])}${suffix}`, kind: "partial", missingTotal: true, totalMinutes: null };
   }
 
   const hasPrep = required.some((p) => p.label === "prep" || p.label === "mix");
@@ -223,6 +227,7 @@ export function cardTime(raw: string | null | undefined): CardTime {
       label: `${qualifierPrefix(required)}${formatRange(low, high)} total`,
       kind: "total",
       missingTotal: false,
+      totalMinutes: high,
     };
   }
 
@@ -247,7 +252,7 @@ export function cardTime(raw: string | null | undefined): CardTime {
       } else pieces.push(overnightLabel);
     }
     const suffix = timeNotStated ? " · total not listed" : "";
-    return { label: `${pieces.join(" + ")}${suffix}`, kind: "partial", missingTotal: true };
+    return { label: `${pieces.join(" + ")}${suffix}`, kind: "partial", missingTotal: true, totalMinutes: null };
   }
 
   // Stated stages, but no prep: sum only what is stated and name it.
@@ -261,5 +266,6 @@ export function cardTime(raw: string | null | undefined): CardTime {
     label: `${qualifierPrefix(required)}${formatRange(low, high)} ${stageText}`,
     kind: "partial",
     missingTotal: true,
+    totalMinutes: null,
   };
 }

@@ -2304,3 +2304,35 @@ body.baking-mode-open .timer-overlay{bottom:104px}
   .card .media.noembed{height:260px}
   .card .media.noembed .media-initial{font-size:44px}
 }
+
+/* --- Item 3: grouped filters (Type / Time / Difficulty / Flavor) --- */
+.filter-panel{margin:8px 0 12px;padding:16px;background:var(--paper);
+  border:2px solid var(--card-ink);border-radius:14px;
+  box-shadow:4px 4px 0 var(--butter-yellow)}
+.filter-panel-head{display:flex;align-items:center;justify-content:space-between;
+  gap:8px;margin-bottom:8px}
+.filter-panel-head h2{font-size:1.15rem}
+.filter-clear-all{border:0;background:none;font:inherit;font-weight:800;
+  color:var(--tomato-dark);text-decoration:underline;text-underline-offset:4px;
+  cursor:pointer;padding:8px 4px;min-height:44px}
+.filter-clear-all:disabled{color:var(--muted);text-decoration:none;cursor:default}
+.filter-groups{display:grid;gap:8px}
+.filter-group{border:0;margin:0;padding:8px 0 0;min-width:0;display:grid;
+  grid-template-columns:104px 1fr;gap:8px;align-items:start}
+.filter-group+.filter-group{border-top:1px solid var(--line)}
+.filter-legend{padding:10px 0 0;
+  font-size:.78rem;font-weight:800;letter-spacing:.12em;text-transform:uppercase;
+  color:var(--muted)}
+.filter-options{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.filter-options button{display:inline-flex;align-items:center;gap:6px;
+  border:2px solid var(--card-ink);background:var(--paper);color:var(--card-ink);
+  border-radius:999px;padding:7px 13px;min-height:40px;font:inherit;
+  font-size:.88rem;font-weight:700;cursor:pointer}
+.filter-options button:hover{background:var(--butter-pale)}
+.filter-options button.on{background:var(--butter-yellow)}
+.filter-options .n{font-size:.78em;font-weight:800;opacity:.6}
+@media(max-width:640px){
+  .filter-panel{padding:12px;box-shadow:3px 3px 0 var(--butter-yellow)}
+  .filter-group{grid-template-columns:1fr}
+  .filter-legend{padding:0}
+}

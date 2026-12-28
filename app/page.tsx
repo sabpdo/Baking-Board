@@ -49,6 +49,35 @@ function SafeImage({ src, alt = "", className, label, loading }: {
 const isTechnique = (r: Recipe) =>
   r.category === "techniques" || r.tags.some((t) => t.toLowerCase() === "technique"); // same key as vanilla site: existing local profiles carry over
 
+/** Flavor filter options. Matched against title, tags, summary and
+ *  ingredients, so a flavor counts even when it is not a tag. Only
+ *  flavors present in the book are offered. */
+const FLAVORS = [
+  "matcha", "chocolate", "brown butter", "strawberry", "coffee", "espresso",
+  "pumpkin", "earl grey", "coconut", "banana", "cinnamon",
+  "miso", "mango", "pandan", "ube", "black sesame", "lemon", "caramel",
+  "peanut butter", "raspberry", "honey", "ginger", "hojicha", "taro",
+  "sweet potato", "apple", "orange",
+];
+function hasFlavor(r: Recipe, flavor: string): boolean {
+  const hay = `${r.title} ${r.tags.join(" ")} ${r.summary} ${r.ingredients.join(" ")}`
+    .toLowerCase().replace(/[-_]/g, " ").replace(/browned/g, "brown");
+  return hay.includes(flavor);
+}
+const TIME_FILTERS: { value: string; label: string; max?: number }[] = [
+  { value: "30", label: "30 min or less total", max: 30 },
+  { value: "60", label: "1 hr or less total", max: 60 },
+  { value: "120", label: "2 hr or less total", max: 120 },
+  { value: "missing", label: "Total not listed" },
+];
+function matchesTime(r: Recipe, value: string): boolean {
+  if (!value) return true;
+  const t = cardTime(r.timeText);
+  if (value === "missing") return t.missingTotal;
+  const max = TIME_FILTERS.find((f) => f.value === value)?.max;
+  return max !== undefined && t.totalMinutes !== null && t.totalMinutes <= max;
+}
+
 function loadDB(defaultPantry: string[]): ProfileDB {
   try {
     const raw = localStorage.getItem(KEY);
@@ -116,13 +145,13 @@ export default function Home() {
   const [db, setDb] = useState<ProfileDB | null>(null);
   const [q, setQ] = useState(""); const [cat, setCat] = useState("All");
   const [tag, setTag] = useState(""); const [favOnly, setFavOnly] = useState(false);
+  const [timeFilter, setTimeFilter] = useState(""); const [difficulty, setDifficulty] = useState("");
   const [doneOnly, setDoneOnly] = useState(false);
   const [openId, setOpenId] = useState<number | null>(null);
   const [sheet, setSheet] = useState<null | "pantry" | "profile">(null);
   const [view, setView] = useState<"recipes" | "today" | "import" | "watch" | "discover" | "techniques" | "extractor">("recipes");
   const [queueStatus, setQueueStatus] = useState<Record<string, string>>({});
   const [extracted, setExtracted] = useState<Recipe[]>([]); const [extractedReady, setExtractedReady] = useState(false);
-  const [catOpen, setCatOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -216,9 +245,8 @@ export default function Home() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setSearchOpen((v) => !v); }
-      if (e.key === "Escape") { setOpenId(null); setSheet(null); setCatOpen(false); setAccountOpen(false); setAddOpen(false); setSearchOpen(false); setCookbookOpen(false); } };
+      if (e.key === "Escape") { setOpenId(null); setSheet(null); setAccountOpen(false); setAddOpen(false); setSearchOpen(false); setCookbookOpen(false); } };
     const onDown = (e: PointerEvent) => {
-      if (!(e.target as HTMLElement).closest(".cat-menu")) setCatOpen(false);
       if (!(e.target as HTMLElement).closest(".account-menu")) setAccountOpen(false);
       if (!(e.target as HTMLElement).closest(".add-menu")) setAddOpen(false);
     };
@@ -282,24 +310,36 @@ export default function Home() {
     // otherwise the main grid / Watch stay recipes-only.
     const base = view === "techniques" ? techniques : query ? allRecipes : recipesOnly;
     const list = base.filter((r) =>
-      (cat === "All" || r.category === cat) && (!tag || r.tags.includes(tag)) &&
+      (cat === "All" || r.category === cat) && (!tag || hasFlavor(r, tag)) &&
+      matchesTime(r, timeFilter) && (!difficulty || difficultyOf(r) === difficulty) &&
       (!favOnly || me.favs.includes(r.id)) && (!doneOnly || me.done[r.id]) &&
       (!query || `${r.title} ${r.groupLabel ?? ""} ${r.creator} ${r.tags.join(" ")} ${r.summary}`.toLowerCase().includes(query)));
     const m = new Map<string, Recipe[]>();
     for (const r of list) { const k = r.groupLabel || r.title; m.set(k, [...(m.get(k) ?? []), r]); }
     return [...m.values()];
-  }, [data, me, q, cat, tag, favOnly, doneOnly, allRecipes, recipesOnly, techniques, view]);
+  }, [data, me, q, cat, tag, timeFilter, difficulty, favOnly, doneOnly, allRecipes, recipesOnly, techniques, view]);
 
   if (!data || !db || !me) return (<>
     <BakingLoader />
     {welcomeOpen && <WelcomeScreen onClose={() => closeWelcome()}
       onLogin={() => closeWelcome(() => setSheet("profile"))} />}
   </>);
-  const cats = ["All", ...new Set(recipesOnly.map((r) => r.category))];
-  const tags = [...new Set(recipesOnly.flatMap((r) => r.tags))].slice(0, 24);
+  const cats = [...new Set(recipesOnly.map((r) => r.category))]
+    .sort((a, b) => recipesOnly.filter((r) => r.category === b).length
+      - recipesOnly.filter((r) => r.category === a).length);
+  const flavors = FLAVORS
+    .map((f) => ({ value: f, count: recipesOnly.filter((r) => hasFlavor(r, f)).length }))
+    .filter((f) => f.count > 0)
+    .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value))
+    .slice(0, 18);
+  const groupedFilterCount =
+    (cat !== "All" ? 1 : 0) + (timeFilter ? 1 : 0) + (difficulty ? 1 : 0) + (tag ? 1 : 0);
+  const clearGroupedFilters = () => {
+    setCat("All"); setTimeFilter(""); setDifficulty(""); setTag("");
+  };
   const open = allRecipes.find((r) => r.id === openId) ?? null;
   const bakeToday = () => { setView("today"); window.scrollTo({ top: 0, behavior: "smooth" }); };
-  const clearFilters = () => { setQ(""); setCat("All"); setTag(""); setFavOnly(false); setDoneOnly(false); };
+  const clearFilters = () => { setQ(""); clearGroupedFilters(); setFavOnly(false); setDoneOnly(false); };
   const shortcodeOf = (u: string | null | undefined) => u?.match(/instagram\.com\/(?:reel|p)\/([\w-]+)/)?.[1] ?? null;
   const inBook = (url: string | null | undefined) => {
     if (!url) return false;
@@ -331,6 +371,10 @@ export default function Home() {
   const activeFilters: { key: string; label: string; clear: () => void }[] = [
     ...(q.trim() ? [{ key: "q", label: `Search: \u201c${q.trim()}\u201d`, clear: () => setQ("") }] : []),
     ...(cat !== "All" ? [{ key: "cat", label: cat[0].toUpperCase() + cat.slice(1), clear: () => setCat("All") }] : []),
+    ...(timeFilter ? [{ key: "time",
+      label: TIME_FILTERS.find((f) => f.value === timeFilter)?.label ?? timeFilter,
+      clear: () => setTimeFilter("") }] : []),
+    ...(difficulty ? [{ key: "difficulty", label: difficulty, clear: () => setDifficulty("") }] : []),
     ...(tag ? [{ key: "tag", label: tag, clear: () => setTag("") }] : []),
     ...(favOnly ? [{ key: "fav", label: "Favorites", clear: () => setFavOnly(false) }] : []),
     ...(doneOnly ? [{ key: "done", label: "Done", clear: () => setDoneOnly(false) }] : []),
@@ -401,36 +445,8 @@ export default function Home() {
         </div>
         {(view === "recipes" || view === "techniques") && <div className="nav-secondary">
           <nav aria-label="Recipe filters" className="nav-filters">
-          <div className={`cat-menu${catOpen ? " open" : ""}`}
-            onMouseEnter={() => { if (window.matchMedia("(hover: hover)").matches) setCatOpen(true); }}
-            onMouseLeave={() => { if (window.matchMedia("(hover: hover)").matches) setCatOpen(false); }}>
-            <button className="cat-trigger" aria-haspopup="true" aria-expanded={catOpen}
-              onClick={() => setCatOpen(!catOpen)}>
-              {cat === "All" ? "All recipes" : cat[0].toUpperCase() + cat.slice(1)}
-              <svg className="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
-            </button>
-            <div className="cat-panel" role="menu" aria-label="Recipe types">
-              {cats.map((c) => {
-                const inCat = c === "All" ? recipesOnly : recipesOnly.filter((r) => r.category === c);
-                const preview = inCat.find((r) => r.imageUrl) ?? inCat[0];
-                return (
-                  <button key={c} role="menuitem" className={`cat-item${c === cat ? " on" : ""}`}
-                    onClick={() => { setCat(c); setCatOpen(false); if (view !== "recipes") setView("recipes"); }}>
-                    <span className="cat-thumb">
-                      {preview?.imageUrl
-                        ? <SafeImage src={preview.imageUrl} label={preview.title} />
-                        : <span className="media-initial">{(c === "All" ? "A" : c.charAt(0).toUpperCase())}</span>}
-                    </span>
-                    <span className="cat-text">
-                      <span className="cat-name">{c === "All" ? "All recipes" : c[0].toUpperCase() + c.slice(1)}
-                        <span className="n">{inCat.length}</span></span>
-                      {preview && <span className="cat-example">{preview.groupLabel || preview.title}</span>}
-                    </span>
-                  </button>);
-              })}
-            </div>
-          </div>
-            <button className={showTags ? "on" : ""} aria-expanded={showTags} onClick={() => setShowTags(!showTags)}><Icon name="sliders" /> Filters</button>
+            <button className={showTags || groupedFilterCount ? "on" : ""} aria-expanded={showTags}
+              onClick={() => setShowTags(!showTags)}><Icon name="sliders" /> Filters{groupedFilterCount ? <span className="n">{groupedFilterCount}</span> : null}</button>
             <button className={favOnly ? "on" : ""} aria-pressed={favOnly} onClick={() => loggedIn ? setFavOnly(!favOnly) : requireLogin()}><HeartIcon filled={favOnly} /> Favorites</button>
             <button className={doneOnly ? "on" : ""} aria-pressed={doneOnly} onClick={() => loggedIn ? setDoneOnly(!doneOnly) : requireLogin()}><Icon name="check" /> Done</button>
           </nav>
@@ -441,8 +457,70 @@ export default function Home() {
             <button onClick={openManualTimer}><Icon name="clock" /> Timer</button>
           </nav>
         </div>}
-        {showTags && (view === "recipes" || view === "techniques") && <nav aria-label="Tags" className="nav-tags">{tags.map((t) => (
-          <button key={t} className={t === tag ? "on" : ""} onClick={() => setTag(tag === t ? "" : t)}>{t}</button>))}</nav>}
+        {showTags && (view === "recipes" || view === "techniques") && (
+          <section className="filter-panel" aria-label="Recipe filters">
+            <div className="filter-panel-head">
+              <h2>Filters</h2>
+              <button type="button" className="filter-clear-all" onClick={clearGroupedFilters}
+                disabled={!groupedFilterCount}>Clear all</button>
+            </div>
+            <div className="filter-groups">
+              <div className="filter-group" role="group" aria-label="Type">
+                <h3 className="filter-legend">Type</h3>
+                <div className="filter-options">
+                  <button type="button" className={cat === "All" ? "on" : ""} aria-pressed={cat === "All"}
+                    onClick={() => { setCat("All"); if (view !== "recipes") setView("recipes"); }}>All types</button>
+                  {cats.map((c) => (
+                    <button key={c} type="button" className={cat === c ? "on" : ""} aria-pressed={cat === c}
+                      onClick={() => { setCat(cat === c ? "All" : c); if (view !== "recipes") setView("recipes"); }}>
+                      {c[0].toUpperCase() + c.slice(1)}
+                      <span className="n">{recipesOnly.filter((r) => r.category === c).length}</span>
+                    </button>))}
+                </div>
+              </div>
+              <div className="filter-group" role="group" aria-label="Time">
+                <h3 className="filter-legend">Time</h3>
+                <div className="filter-options">
+                  <button type="button" className={!timeFilter ? "on" : ""} aria-pressed={!timeFilter}
+                    onClick={() => setTimeFilter("")}>Any time</button>
+                  {TIME_FILTERS.map((f) => (
+                    <button key={f.value} type="button" className={timeFilter === f.value ? "on" : ""}
+                      aria-pressed={timeFilter === f.value}
+                      onClick={() => setTimeFilter(timeFilter === f.value ? "" : f.value)}>
+                      {f.label}
+                      <span className="n">{recipesOnly.filter((r) => matchesTime(r, f.value)).length}</span>
+                    </button>))}
+                </div>
+              </div>
+              <div className="filter-group" role="group" aria-label="Difficulty">
+                <h3 className="filter-legend">Difficulty</h3>
+                <div className="filter-options">
+                  <button type="button" className={!difficulty ? "on" : ""} aria-pressed={!difficulty}
+                    onClick={() => setDifficulty("")}>Any difficulty</button>
+                  {["Easy", "Moderate", "A project"].map((d) => (
+                    <button key={d} type="button" className={difficulty === d ? "on" : ""}
+                      aria-pressed={difficulty === d}
+                      onClick={() => setDifficulty(difficulty === d ? "" : d)}>
+                      {d}
+                      <span className="n">{recipesOnly.filter((r) => difficultyOf(r) === d).length}</span>
+                    </button>))}
+                </div>
+              </div>
+              <div className="filter-group" role="group" aria-label="Flavor">
+                <h3 className="filter-legend">Flavor</h3>
+                <div className="filter-options">
+                  <button type="button" className={!tag ? "on" : ""} aria-pressed={!tag}
+                    onClick={() => setTag("")}>Any flavor</button>
+                  {flavors.map((f) => (
+                    <button key={f.value} type="button" className={tag === f.value ? "on" : ""}
+                      aria-pressed={tag === f.value}
+                      onClick={() => setTag(tag === f.value ? "" : f.value)}>
+                      {f.value}<span className="n">{f.count}</span>
+                    </button>))}
+                </div>
+              </div>
+            </div>
+          </section>)}
         {!loggedIn && (
           <p className="logged-out-note">Browsing as a guest.
             <button onClick={() => setSheet("profile")}>Log in</button>
