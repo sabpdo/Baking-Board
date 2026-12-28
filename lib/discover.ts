@@ -70,8 +70,8 @@ export async function insertReels(reels: DiscoverReel[]): Promise<number> {
  *  merged in memory behind the Neon rows instead of being re-inserted
  *  on every GET. Without a database the seed itself is served, clearly
  *  flagged configured:false. */
-export async function listReels(limit = 120): Promise<{ configured: boolean; reels: DiscoverReel[] }> {
-  if (!dbConfigured()) return { configured: false, reels: SEED_REELS.slice(0, limit) };
+export async function listReels(limit = 200): Promise<{ configured: boolean; reels: DiscoverReel[] }> {
+  if (!dbConfigured()) return { configured: false, reels: [...SEED_REELS].reverse().slice(0, limit) };
   await ensureSchema();
   const q = sql();
   const rows = await q`
@@ -84,7 +84,11 @@ export async function listReels(limit = 120): Promise<{ configured: boolean; ree
     searchQuery: r.search_query, discoveredAt: r.discovered_at,
   }));
   const seen = new Set(fromDb.map((r) => r.shortcode));
+  // Seed is appended oldest-first by the daily cron, so reverse it:
+  // newest discoveries lead the feed instead of being truncated behind
+  // older Neon rows when the limit is reached.
   const seedExtras = (SEED_REELS.map((r) => cleanReel(r)).filter(Boolean) as DiscoverReel[])
-    .filter((r) => !seen.has(r.shortcode));
-  return { configured: true, reels: [...fromDb, ...seedExtras].slice(0, limit) };
+    .filter((r) => !seen.has(r.shortcode))
+    .reverse();
+  return { configured: true, reels: [...seedExtras, ...fromDb].slice(0, limit) };
 }
