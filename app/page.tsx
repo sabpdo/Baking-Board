@@ -12,6 +12,7 @@ import { cleanIngredient, displayIngredient, missingIngredients, scaleAmount } f
 
 const KEY = "bakingProfilesV1";
 const SESSION_KEY = "bakingHubSession"; // profile id, or "out" when logged out
+const WELCOME_KEY = "bakingHubWelcomeSeenV1";
 const GUEST: Profile = { id: "guest", name: "Guest", emoji: "", pantry: [], favs: [], done: {}, ratings: {}, photos: {} };
 /** Recipe/idea photo with a cream drawn placeholder on load failure, so
  *  an expired or blocked image URL never shows a broken-image icon. */
@@ -125,6 +126,7 @@ export default function Home() {
   const [addOpen, setAddOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [cookbookOpen, setCookbookOpen] = useState(false);
+  const [welcomeOpen, setWelcomeOpen] = useState(false);
   const [showTags, setShowTags] = useState(false);
   const [cloud, setCloud] = useState(false); // accounts configured on the server
   const [loggedIn, setLoggedIn] = useState(false);
@@ -195,6 +197,21 @@ export default function Home() {
     if ("serviceWorker" in navigator)
       navigator.serviceWorker.register("/sw.js").catch(() => {});
   }, []);
+  // First visit only. A directly linked recipe never gets the welcome
+  // screen over it, and that visit does not count as seeing it.
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const directRecipe = ["recipe", "recipeId", "id", "r"].some((k) => params.has(k))
+        || /(?:^|[#&/])recipe(?:=|\/|$)/i.test(window.location.hash);
+      if (!directRecipe && !localStorage.getItem(WELCOME_KEY)) setWelcomeOpen(true);
+    } catch { /* storage unavailable: skip rather than nag every load */ }
+  }, []);
+  const closeWelcome = (then?: () => void) => {
+    try { localStorage.setItem(WELCOME_KEY, "1"); } catch { /* noop */ }
+    setWelcomeOpen(false);
+    then?.();
+  };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setSearchOpen((v) => !v); }
@@ -272,7 +289,11 @@ export default function Home() {
     return [...m.values()];
   }, [data, me, q, cat, tag, favOnly, doneOnly, allRecipes, recipesOnly, techniques, view]);
 
-  if (!data || !db || !me) return <BakingLoader />;
+  if (!data || !db || !me) return (<>
+    <BakingLoader />
+    {welcomeOpen && <WelcomeScreen onClose={() => closeWelcome()}
+      onLogin={() => closeWelcome(() => setSheet("profile"))} />}
+  </>);
   const cats = ["All", ...new Set(recipesOnly.map((r) => r.category))];
   const tags = [...new Set(recipesOnly.flatMap((r) => r.tags))].slice(0, 24);
   const open = allRecipes.find((r) => r.id === openId) ?? null;
@@ -509,7 +530,7 @@ export default function Home() {
         </>)}
       </main>
       <InstallPrompt />
-      <footer><p>Baking Hub</p></footer>
+      <footer><p>Baking Hub</p><button type="button" className="footer-how" onClick={() => setWelcomeOpen(true)}>How it works</button></footer>
 
       {open && <RecipeModal key={open.id} recipe={open} variants={allRecipes.filter((r) => r.groupLabel && r.groupLabel === open.groupLabel)}
         me={me} db={db} pantry={pantry} updateMe={updateMe} loggedIn={loggedIn} onRequireLogin={requireLogin}
@@ -523,11 +544,92 @@ export default function Home() {
         onClose={() => setSearchOpen(false)}
         onOpenRecipe={(id) => { setSearchOpen(false); setOpenId(id); }}
         onWatch={() => { setSearchOpen(false); setView("watch"); }} />}
+      {welcomeOpen && <WelcomeScreen onClose={() => closeWelcome()}
+        onLogin={() => closeWelcome(() => setSheet("profile"))} />}
       {cookbookOpen && <CookbookSheet recipes={recipesOnly} me={me} onClose={() => setCookbookOpen(false)} />}
     </>
   );
 }
 
+
+
+/* ---------- first-visit welcome ---------- */
+const WELCOME_FEATURES = [
+  { icon: "bookmark", title: "Save", text: "Keep recipes and reels in one place." },
+  { icon: "basket", title: "Shop", text: "Check your pantry and make a grocery list." },
+  { icon: "whisk", title: "Bake", text: "Follow large steps with timers and read-aloud." },
+  { icon: "play", title: "Watch", text: "Browse baking videos for ideas." },
+] as const;
+
+function WelcomeScreen({ onClose, onLogin }: { onClose: () => void; onLogin: () => void }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const startRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    startRef.current?.focus();
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      if (previouslyFocused?.isConnected) previouslyFocused.focus();
+    };
+  }, []);
+
+  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+      return;
+    }
+    if (e.key !== "Tab") return;
+    const focusable = [...(dialogRef.current?.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])') ?? [])]
+      .filter((el) => el.offsetParent !== null);
+    if (!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
+  return (
+    <div className="welcome-backdrop">
+      <div ref={dialogRef} className="welcome-dialog" role="dialog" aria-modal="true"
+        aria-labelledby="welcome-title" aria-describedby="welcome-intro"
+        onKeyDown={onKeyDown}>
+        <button type="button" className="welcome-close" onClick={onClose}
+          aria-label="Close welcome screen"><Icon name="x" /></button>
+        <h2 id="welcome-title">Welcome to Baking Hub!</h2>
+        <p id="welcome-intro" className="welcome-intro">
+          Find a recipe, check your ingredients, and bake it step by step.
+        </p>
+        <ul className="welcome-features">
+          {WELCOME_FEATURES.map((feature) => (
+            <li key={feature.title}>
+              <span className="welcome-feature-icon" aria-hidden="true">
+                <Icon name={feature.icon} />
+              </span>
+              <span>
+                <strong>{feature.title}</strong>
+                <span>{feature.text}</span>
+              </span>
+            </li>))}
+        </ul>
+        <div className="welcome-actions">
+          <button ref={startRef} type="button" className="btn btn-primary welcome-start"
+            onClick={onClose}>Start browsing</button>
+          <button type="button" className="btn welcome-login" onClick={onLogin}>Log in</button>
+        </div>
+      </div>
+    </div>);
+}
 
 /* ---------- drawn SVG icons (one consistent set, no emoji) ---------- */
 const ICON_PATHS: Record<string, React.ReactNode> = {
@@ -550,6 +652,7 @@ const ICON_PATHS: Record<string, React.ReactNode> = {
   volume: <><path d="M4 10v4h3.5L12 18V6L7.5 10Z" /><path d="M15.5 9.5a4 4 0 0 1 0 5M18 7a7.5 7.5 0 0 1 0 10" /></>,
   mute: <><path d="M4 10v4h3.5L12 18V6L7.5 10Z" /><path d="m15.5 10 5 5m0-5-5 5" /></>,
   bookmark: <path d="M6.5 3.5h11V21L12 16.8 6.5 21Z" />,
+  basket: <><path d="M5 9h14l-1.4 10.2a2 2 0 0 1-2 1.8H8.4a2 2 0 0 1-2-1.8Z" /><path d="M8.5 9 12 3.5 15.5 9M9 13v4M12 13v4M15 13v4" /></>,
   clock: <><circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" /></>,
   star: <path d="m12 4 2.3 4.9 5.4.7-4 3.7 1 5.3-4.7-2.6-4.7 2.6 1-5.3-4-3.7 5.4-.7Z" />,
   x: <path d="m6 6 12 12M18 6 6 18" />,
