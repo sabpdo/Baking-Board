@@ -26,7 +26,7 @@ export async function GET(req: Request) {
       q`SELECT baker_id, ingredient, expires_on::text AS expires_on, quantity FROM pantry_items`,
       q`SELECT baker_id, recipe_id FROM favorites`,
       q`SELECT baker_id, recipe_id, done_at::text AS done_at FROM bakes_done`,
-      q`SELECT baker_id, recipe_id, stars, review FROM ratings`,
+      q`SELECT baker_id, recipe_id, stars, review, photo FROM ratings`,
       q`SELECT baker_id, recipe_id, url FROM bake_photos ORDER BY id`,
       q`SELECT baker_id, recipe FROM imported_recipes ORDER BY recipe_id`,
       q`SELECT baker_id, data FROM baker_extras`,
@@ -43,7 +43,7 @@ export async function GET(req: Request) {
             { expires: r.expires_on ?? undefined, quantity: r.quantity || undefined }])),
         favs: own ? favs.filter((r: any) => r.baker_id === b.id).map((r: any) => r.recipe_id) : [],
         done: own ? Object.fromEntries(done.filter((r: any) => r.baker_id === b.id).map((r: any) => [r.recipe_id, r.done_at])) : {},
-        ratings: Object.fromEntries(ratings.filter((r: any) => r.baker_id === b.id).map((r: any) => [r.recipe_id, { stars: r.stars, review: r.review ?? "" }])),
+        ratings: Object.fromEntries(ratings.filter((r: any) => r.baker_id === b.id).map((r: any) => [r.recipe_id, { stars: r.stars, review: r.review ?? "", ...(r.photo != null ? { photo: r.photo } : {}) }])),
         imported: own ? imported.filter((r: any) => r.baker_id === b.id).map((r: any) => r.recipe) : [],
         photos: photos.filter((r: any) => r.baker_id === b.id).reduce((m: any, r: any) => ((m[r.recipe_id] ??= []).push(r.url), m), {}),
         ...(own ? (() => { const x = extras.find((r: any) => r.baker_id === b.id)?.data ?? {};
@@ -95,7 +95,10 @@ export async function POST(req: Request) {
       queries.push(q`INSERT INTO bakes_done VALUES (${me.id}, ${Number(id)}, ${String(at).slice(0, 10)}) ON CONFLICT DO NOTHING`);
   for (const [id, r] of Object.entries(p.ratings ?? {}).slice(0, 2000))
     if (r && r.stars >= 1 && r.stars <= 5)
-      queries.push(q`INSERT INTO ratings VALUES (${me.id}, ${Number(id)}, ${Math.round(r.stars)}, ${String(r.review ?? "").slice(0, 4000)}) ON CONFLICT DO NOTHING`);
+      queries.push(q`INSERT INTO ratings (baker_id, recipe_id, stars, review, photo)
+        VALUES (${me.id}, ${Number(id)}, ${Math.round(r.stars)}, ${String(r.review ?? "").slice(0, 4000)},
+          ${typeof r.photo === "string" && r.photo.length < 2_000_000 ? r.photo : null})
+        ON CONFLICT DO NOTHING`);
   for (const r of (p.imported ?? []).slice(0, 500))
     if (r && Number.isFinite(r.id) && r.title)
       queries.push(q`INSERT INTO imported_recipes VALUES (${me.id}, ${r.id}, ${JSON.stringify(r)}::jsonb) ON CONFLICT DO NOTHING`);

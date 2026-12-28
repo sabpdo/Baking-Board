@@ -11,7 +11,11 @@ export interface Recipe {
 }
 export interface Idea { id: number; title: string; creator: string; summary: string; tags: string[]; sourceUrl: string | null; embedUrl: string | null; whyFits: string; imageUrl?: string | null; imageCredit?: string | null }
 export interface BoardData { recipes: Recipe[]; ideas: Idea[]; pantry: string[]; exportedAt?: string }
-export interface Rating { stars: number; review: string }
+/** A review and its bake photo are one unit: `photo` is the attached
+ *  bake photo URL (also present in Profile.photos). Undefined = legacy
+ *  review (first bake photo is treated as attached); "" = explicitly
+ *  no photo. */
+export interface Rating { stars: number; review: string; photo?: string }
 /** Per-ingredient pantry detail for use-it-up suggestions. */
 export interface PantryMeta { expires?: string; quantity?: string }
 export interface ReelCollection { id: string; name: string; urls: string[] }

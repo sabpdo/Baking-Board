@@ -24,7 +24,7 @@ export function cleanReel(input: any): DiscoverReel | null {
   return {
     shortcode,
     url: `https://www.instagram.com/reel/${shortcode}/`,
-    embedUrl: `https://www.instagram.com/reel/${shortcode}/embed`,
+    embedUrl: `https://www.instagram.com/reel/${shortcode}/embed/`,
     title: title || "Baking reel",
     creator: String(input.creator ?? "").trim().slice(0, 80),
     caption, thumbnailUrl: thumb,

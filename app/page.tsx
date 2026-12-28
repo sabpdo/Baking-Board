@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { BoardData, Profile, ProfileDB, Recipe } from "@/lib/types";
 import BakingIcons from "./BakingIcons";
+import { useTimers } from "./TimerSystem";
 import BakingLoader, { BakingTraceInline } from "./BakingLoader";
 import { DEFAULT_RATE, loadVoices, pauseSpeaking, previewVoice, resumeSpeaking,
   savedVoiceURI, saveVoiceURI, speakText, stopSpeaking } from "./voice";
@@ -73,26 +74,8 @@ function useItUp(recipes: Recipe[], me: Profile, limit = 6) {
     .sort((a, b) => b.score - a.score).slice(0, limit);
 }
 
-/** Timer alert: service-worker notification when allowed (shows even
- *  with the tab in the background), plain Notification as a fallback.
- *  The in-page timer + spoken alert always happen either way. */
-function notifyTimerDone(label: string) {
-  try {
-    if (!("Notification" in window) || Notification.permission !== "granted") return;
-    const title = `${label} timer done`;
-    const body = "Your baking timer finished — back to the oven.";
-    if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.ready
-        .then((reg) => reg.showNotification(title, { body, icon: "/pwa-icon/192",
-          badge: "/pwa-icon/192", tag: `baking-timer-${label}` }))
-        .catch(() => { try { new Notification(title, { body, icon: "/pwa-icon/192" }); } catch { /* in-page only */ } });
-    } else {
-      new Notification(title, { body, icon: "/pwa-icon/192" });
-    }
-  } catch { /* in-page timer still shows it */ }
-}
-
 export default function Home() {
+  const { openManualTimer } = useTimers();
   const [data, setData] = useState<BoardData | null>(null);
   const [db, setDb] = useState<ProfileDB | null>(null);
   const [q, setQ] = useState(""); const [cat, setCat] = useState("All");
@@ -104,6 +87,7 @@ export default function Home() {
   const [queueStatus, setQueueStatus] = useState<Record<string, string>>({});
   const [extracted, setExtracted] = useState<Recipe[]>([]);
   const [catOpen, setCatOpen] = useState(false);
+  const [accountOpen, setAccountOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [cookbookOpen, setCookbookOpen] = useState(false);
   const [showTags, setShowTags] = useState(false);
@@ -179,9 +163,10 @@ export default function Home() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setSearchOpen((v) => !v); }
-      if (e.key === "Escape") { setOpenId(null); setSheet(null); setCatOpen(false); setSearchOpen(false); setCookbookOpen(false); } };
+      if (e.key === "Escape") { setOpenId(null); setSheet(null); setCatOpen(false); setAccountOpen(false); setSearchOpen(false); setCookbookOpen(false); } };
     const onDown = (e: PointerEvent) => {
       if (!(e.target as HTMLElement).closest(".cat-menu")) setCatOpen(false);
+      if (!(e.target as HTMLElement).closest(".account-menu")) setAccountOpen(false);
     };
     window.addEventListener("keydown", onKey);
     document.addEventListener("pointerdown", onDown);
@@ -314,7 +299,39 @@ export default function Home() {
       </div></header>
 
       <div className="toolbar"><div className="toolbar-inner">
-        <div className="toolbar-main">
+        <div className="nav-primary">
+          <nav aria-label="View" className="view-tabs">
+            <button className={view === "recipes" ? "on" : ""} aria-current={view === "recipes" ? "page" : undefined} onClick={() => setView("recipes")}>Recipes</button>
+            <button className={view === "today" ? "on" : ""} aria-current={view === "today" ? "page" : undefined} onClick={() => setView("today")}>Bake today</button>
+            <button className={view === "watch" ? "on" : ""} aria-current={view === "watch" ? "page" : undefined} onClick={() => setView("watch")}>Watch</button>
+            <button className={view === "techniques" ? "on" : ""} aria-current={view === "techniques" ? "page" : undefined} onClick={() => setView("techniques")}>Techniques</button>
+          </nav>
+          <div className="nav-primary-right">
+            <button className={`btn btn-primary nav-add${view === "extractor" ? " on" : ""}`}
+              onClick={() => setView("extractor")}><Icon name="plus" /> Add from a reel</button>
+            {loggedIn ? (
+              <div className={`account-menu${accountOpen ? " open" : ""}`}>
+                <button className="account-trigger" aria-haspopup="menu" aria-expanded={accountOpen}
+                  onClick={() => setAccountOpen(!accountOpen)}>
+                  <span className="monogram">{me.name.charAt(0)}</span>
+                  <span className="account-name">{me.name}</span>
+                  <svg className="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+                </button>
+                {accountOpen && (
+                  <div className="account-panel" role="menu" aria-label="Account">
+                    <button role="menuitem" onClick={() => { setAccountOpen(false); setSheet("profile"); }}>
+                      <Icon name="user" /> Profile</button>
+                    <button role="menuitem" onClick={() => { setAccountOpen(false); logOut(); }}>
+                      Log out</button>
+                  </div>)}
+              </div>
+            ) : (
+              <button className="login-btn" onClick={() => setSheet("profile")}><Icon name="user" /> Log in</button>
+            )}
+          </div>
+        </div>
+        <div className="nav-secondary">
+          <nav aria-label="Recipe filters" className="nav-filters">
           <div className={`cat-menu${catOpen ? " open" : ""}`}
             onMouseEnter={() => { if (window.matchMedia("(hover: hover)").matches) setCatOpen(true); }}
             onMouseLeave={() => { if (window.matchMedia("(hover: hover)").matches) setCatOpen(false); }}>
@@ -344,28 +361,18 @@ export default function Home() {
               })}
             </div>
           </div>
-          <nav aria-label="View" className="view-tabs">
-            <button className={view === "recipes" ? "on" : ""} onClick={() => setView("recipes")}><Icon name="book" /> Recipes</button>
-            <button className={view === "today" ? "on" : ""} onClick={() => setView("today")}><Icon name="sparkle" /> Bake today</button>
-            <button className={view === "watch" ? "on" : ""} onClick={() => setView("watch")}><Icon name="play" /> Watch</button>
-            <button className={view === "techniques" ? "on" : ""} onClick={() => setView("techniques")}><Icon name="whisk" /> Techniques <span className="n">{techniques.length}</span></button>
-            <button className={view === "extractor" ? "on" : ""} onClick={() => setView("extractor")}><Icon name="plus" /> Add from a reel</button>
+            <button className={showTags ? "on" : ""} aria-expanded={showTags} onClick={() => setShowTags(!showTags)}><Icon name="sliders" /> Filters</button>
+            <button className={favOnly ? "on" : ""} aria-pressed={favOnly} onClick={() => loggedIn ? setFavOnly(!favOnly) : requireLogin()}><HeartIcon filled={favOnly} /> Favorites</button>
+            <button className={doneOnly ? "on" : ""} aria-pressed={doneOnly} onClick={() => loggedIn ? setDoneOnly(!doneOnly) : requireLogin()}><Icon name="check" /> Done</button>
+          </nav>
+          <nav aria-label="My kitchen" className="nav-kitchen">
+            <span className="nav-group-label">My kitchen</span>
+            <button onClick={() => loggedIn ? setSheet("pantry") : requireLogin()}><Icon name="jar" /> Pantry{loggedIn && me.pantry.length ? <span className="n">{me.pantry.length}</span> : null}</button>
+            <button onClick={() => setCookbookOpen(true)}><Icon name="printer" /> Cookbook</button>
+            <button onClick={openManualTimer}><Icon name="clock" /> Timer</button>
           </nav>
         </div>
-        <nav aria-label="Your stuff" className="toolbar-actions">
-          <button onClick={() => loggedIn ? setSheet("pantry") : requireLogin()}><Icon name="jar" /> Pantry{loggedIn ? ` (${me.pantry.length})` : ""}</button>
-          <button onClick={() => setCookbookOpen(true)}><Icon name="printer" /> Cookbook</button>
-          <button className={favOnly ? "on" : ""} onClick={() => loggedIn ? setFavOnly(!favOnly) : requireLogin()}><HeartIcon filled={favOnly} /> Favorites</button>
-          <button className={doneOnly ? "on" : ""} onClick={() => loggedIn ? setDoneOnly(!doneOnly) : requireLogin()}><Icon name="check" /> Done</button>
-          <button className={showTags ? "on" : ""} aria-expanded={showTags} onClick={() => setShowTags(!showTags)}><Icon name="sliders" /> {showTags ? "Hide filters" : "More filters"}</button>
-          {loggedIn ? (<>
-            <button onClick={() => setSheet("profile")}><span className="monogram">{me.name.charAt(0)}</span> {me.name}</button>
-            <button onClick={logOut}>Log out</button>
-          </>) : (
-            <button className="login-btn" onClick={() => setSheet("profile")}><Icon name="user" /> Log in</button>
-          )}
-        </nav>
-        {showTags && <nav aria-label="Tags">{tags.map((t) => (
+        {showTags && <nav aria-label="Tags" className="nav-tags">{tags.map((t) => (
           <button key={t} className={t === tag ? "on" : ""} onClick={() => setTag(tag === t ? "" : t)}>{t}</button>))}</nav>}
         {!loggedIn && (
           <p className="logged-out-note">Browsing as a guest.
@@ -526,6 +533,16 @@ function AddToBookButton({ url, title, state, onAdd, compact = false, label }: {
 }
 
 /* ---------- Watch: Reels-style discovery feed, no overlay cards ---------- */
+// Always rebuild the embed URL from the shortcode. Stored embedUrls and
+// undocumented query params (?autoplay=1&muted=1) can make Instagram serve
+// its full reel page inside the frame, where every tap is a link out to
+// Instagram. The canonical /embed/ document is the inline player.
+const igShortcode = (u: string | null | undefined) =>
+  u?.match(/instagram\.com\/(?:reel|p)\/([\w-]+)/)?.[1] ?? null;
+const igEmbedUrl = (r: { url: string; embedUrl: string }) => {
+  const code = igShortcode(r.url) ?? igShortcode(r.embedUrl);
+  return code ? `https://www.instagram.com/reel/${code}/embed/` : "";
+};
 type DiscoverReel = {
   shortcode: string; url: string; embedUrl: string; title: string;
   creator: string; caption: string; thumbnailUrl: string | null; searchQuery: string;
@@ -554,6 +571,7 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
   // which is the one reliable way to stop it from here.
   const [pausedFor, setPausedFor] = useState<string | null>(null);
   const [loadedFor, setLoadedFor] = useState<string | null>(null);
+  const [failedFor, setFailedFor] = useState<string | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -567,10 +585,11 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
   const savedReels: DiscoverReel[] = saved
     .filter((r) => r.embedUrl || r.sourceUrl?.includes("instagram.com"))
     .map((r) => {
-      const code = r.sourceUrl?.match(/instagram\.com\/(?:reel|p)\/([\w-]+)/)?.[1];
+      const code = igShortcode(r.sourceUrl) ?? igShortcode(r.embedUrl);
       return {
-        shortcode: String(r.id), url: r.sourceUrl ?? r.embedUrl ?? "",
-        embedUrl: r.embedUrl || (code ? `https://www.instagram.com/reel/${code}/embed` : ""),
+        shortcode: String(r.id),
+        url: code ? `https://www.instagram.com/reel/${code}/` : (r.sourceUrl ?? ""),
+        embedUrl: code ? `https://www.instagram.com/reel/${code}/embed/` : "",
         title: r.groupLabel || r.title,
         creator: r.creator, caption: r.summary, thumbnailUrl: r.imageUrl ?? null,
         searchQuery: r.category,
@@ -626,6 +645,17 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
     root.querySelectorAll(".reel").forEach((el) => io.observe(el));
     return () => io.disconnect();
   }, [items.length, tab]);
+
+  // If the embed never loads (private/deleted/embed-disabled reel, or
+  // Instagram refusing the frame), swap in a calm fallback card instead of
+  // leaving a dead player whose only tap target leads to Instagram.
+  const activeItem = items[active];
+  const activeKey = activeItem ? `${tab}-${activeItem.shortcode}` : null;
+  useEffect(() => {
+    if (!activeKey || pausedFor === activeKey || loadedFor === activeKey) return;
+    const t = setTimeout(() => setFailedFor(activeKey), 9000);
+    return () => clearTimeout(t);
+  }, [activeKey, pausedFor, loadedFor]);
 
   const scrollTo = (i: number) => {
     const root = feedRef.current;
@@ -692,7 +722,9 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
             const isActive = i === active;
             const reelKey = `${tab}-${r.shortcode}`;
             const isPaused = pausedFor === reelKey;
-            const showPlayer = isActive && !isPaused && Boolean(r.embedUrl);
+            const embedSrc = igEmbedUrl(r);
+            const embedFailed = failedFor === reelKey || !embedSrc;
+            const showPlayer = isActive && !isPaused && !embedFailed;
             return (
               <article key={r.shortcode} data-i={i}
                 className={`reel${isActive ? " active" : ""}${showPlayer ? " playing" : ""}`}
@@ -724,16 +756,35 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
                   <span className="swipe-badge skip"><Icon name="x" /> Skip</span>)}
                 <div className="reel-media">
                   {showPlayer
-                    ? <iframe key={reelKey}
-                        src={`${r.embedUrl}${r.embedUrl.includes("?") ? "&" : "?"}autoplay=1&muted=1`}
-                        title={`${r.title} — tap the video to play or pause`}
+                    ? /* sandbox without allow-popups/allow-top-navigation:
+                         Instagram's header, footer and "Watch on Instagram"
+                         links inside the embed cannot navigate Sabrina away;
+                         the video itself still plays inline on tap. */
+                      <iframe key={reelKey}
+                        src={embedSrc}
+                        title={`${r.title} — tap the video to play it here`}
                         loading="eager" scrolling="no"
+                        sandbox="allow-scripts allow-same-origin allow-presentation"
+                        referrerPolicy="strict-origin-when-cross-origin"
                         onLoad={() => setLoadedFor(reelKey)}
                         allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
                         allowFullScreen />
-                    : r.thumbnailUrl
-                      ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={r.thumbnailUrl} alt="" />
-                      : <span className="media-initial">{r.title.charAt(0)}</span>}
+                    : isActive && embedFailed && !isPaused
+                      ? <div className="reel-fallback">
+                          {r.thumbnailUrl
+                            ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={r.thumbnailUrl} alt="" />
+                            : <span className="media-initial">{r.title.charAt(0)}</span>}
+                          <p>This reel could not be embedded here.</p>
+                          <a className="reel-fallback-open" href={r.url}
+                            target="_blank" rel="noreferrer">
+                            <Icon name="external" /> Open in Instagram</a>
+                          <button type="button" className="reel-fallback-retry"
+                            onClick={() => { setFailedFor(null); setLoadedFor(null); }}>
+                            Try loading it here again</button>
+                        </div>
+                      : r.thumbnailUrl
+                        ? /* eslint-disable-next-line @next/next/no-img-element */ <img src={r.thumbnailUrl} alt="" />
+                        : <span className="media-initial">{r.title.charAt(0)}</span>}
                 </div>
                 {showPlayer && loadedFor !== reelKey && (
                   <span className="reel-loading" role="status">Loading reel…</span>)}
@@ -774,6 +825,9 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
                           {collections.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
                         </select></label>)}
                   </div>
+                  <a className="reel-open-ig" href={r.url} target="_blank" rel="noreferrer"
+                    onClick={(e) => e.stopPropagation()}>
+                    <Icon name="external" /> Open in Instagram</a>
                   {!loggedIn && state === "add" && <span className="reel-login-note">Log in to save reels and collections</span>}
                 </div>
                 <div className="reel-rail">
@@ -802,15 +856,16 @@ function WatchFeed({ saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onR
                     <button type="button" className="rail-btn" aria-label="Open recipe" title="Open recipe"
                       onClick={() => onOpen(Number(r.shortcode))}><Icon name="book" /></button>)}
                   <a className="rail-btn" href={r.url} target="_blank" rel="noreferrer"
-                    aria-label="Watch on Instagram" title="Watch on Instagram"><Icon name="external" /></a>
+                    aria-label="Open in Instagram" title="Open in Instagram"><Icon name="external" /></a>
                 </div>
                 <span className="reel-index">{i + 1} / {items.length}</span>
               </article>);
           })}
         </div>)}
-      <p className="watch-footnote">Tap a reel to play or pause it in Instagram&apos;s player.
-        Swipe right on the title area to save, left to skip — or use the Save and Skip
-        buttons, or the left and right arrow keys. Up and down move between reels.</p>
+      <p className="watch-footnote">Tap the video to play it right here. The small
+        Instagram icon is the only way out to Instagram. Swipe right on the title
+        area to save, left to skip — or use the Save and Skip buttons, or the
+        left and right arrow keys. Up and down move between reels.</p>
     </section>
   );
 }
@@ -1082,25 +1137,16 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
     const missing = new Set(missingIngredients(r.ingredients, pantry));
     return new Set(detail0.map((d) => cleanIngredient(d.name)).filter((n) => n && !missing.has(n)));
   });
-  const [modalTimers, setModalTimers] = useState<{ id: number; label: string; left: number }[]>([]);
-  useEffect(() => {
-    if (!modalTimers.some((t) => t.left > 0)) return;
-    const iv = setInterval(() => setModalTimers((ts) => ts.map((t) => {
-      if (t.left === 1) { speakText(`${t.label} timer done!`, 1); notifyTimerDone(t.label); }
-      return { ...t, left: Math.max(0, t.left - 1) };
-    })), 1000);
-    return () => clearInterval(iv);
-  }, [modalTimers.length]); // eslint-disable-line
-  const startModalTimer = (sec: number, label: string) => {
-    try { if ("Notification" in window && Notification.permission === "default")
-      Notification.requestPermission().catch(() => {}); } catch { /* in-page only */ }
-    setModalTimers((ts) => [...ts, { id: Date.now() + Math.random(), label, left: sec }]);
-  };
+  const { openTimer } = useTimers();
+  const startModalTimer = (sec: number, label: string, lowSec?: number, highSec?: number) =>
+    openTimer({ sec, label, lowSec, highSec });
   const [baking, setBaking] = useState(false);
   const [reviewEdit, setReviewEdit] = useState(false);
   const [draftStars, setDraftStars] = useState(0);
   const [draftReview, setDraftReview] = useState("");
   const [draftPhotoUrl, setDraftPhotoUrl] = useState("");
+  const [draftPhoto, setDraftPhoto] = useState<string | null>(null);
+  const [photoView, setPhotoView] = useState<null | { src: string; name: string; stars?: number; review?: string }>(null);
   const [confirm, setConfirm] = useState<null | { kind: "review" } | { kind: "photo"; index: number }>(null);
   const [metric, setMetric] = useState(false); const [copied, setCopied] = useState(false);
   const [activeStep, setActiveStep] = useState<number | null>(null);
@@ -1124,41 +1170,70 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
     return { ...p, done };
   });
   const ownReview = me.ratings[r.id];
+  // A review and its bake photo are one unit. Legacy reviews (no photo
+  // field) link to that baker's first bake photo for the recipe.
+  const reviewPhotoOf = (p: Profile): string | null => {
+    const rating = p.ratings[r.id];
+    if (!rating) return null;
+    if (rating.photo !== undefined) return rating.photo || null;
+    return p.photos[r.id]?.[0] ?? null;
+  };
+  const ownReviewPhoto = reviewPhotoOf(me);
   const openReviewEditor = () => {
     if (!loggedIn) { onRequireLogin(); return; }
     setDraftStars(ownReview?.stars ?? 0);
     setDraftReview(ownReview?.review ?? "");
+    setDraftPhoto(ownReviewPhoto ?? me.photos[r.id]?.[0] ?? null);
     setDraftPhotoUrl("");
     setReviewEdit(true);
   };
   const saveReview = () => {
+    const photo = draftPhoto
+      ?? (/^https:\/\//.test(draftPhotoUrl.trim()) ? draftPhotoUrl.trim() : null);
     updateMe((p) => ({ ...p,
-      ratings: { ...p.ratings, [r.id]: { stars: draftStars, review: draftReview.trim() } },
-      photos: /^https:\/\//.test(draftPhotoUrl.trim())
-        ? { ...p.photos, [r.id]: [...(p.photos[r.id] ?? []), draftPhotoUrl.trim()] } : p.photos }));
+      ratings: { ...p.ratings, [r.id]: { stars: draftStars, review: draftReview.trim(), photo: photo ?? "" } },
+      photos: photo && !(p.photos[r.id] ?? []).includes(photo)
+        ? { ...p.photos, [r.id]: [photo, ...(p.photos[r.id] ?? [])] } : p.photos,
+      done: { ...p.done, [r.id]: p.done[r.id] ?? new Date().toISOString().slice(0, 10) } }));
     setReviewEdit(false);
   };
   const deleteReview = () => {
-    updateMe((p) => { const ratings = { ...p.ratings }; delete ratings[r.id]; return { ...p, ratings }; });
+    // The pair goes together: review + its attached bake photo.
+    updateMe((p) => { const ratings = { ...p.ratings }; delete ratings[r.id];
+      const attached = reviewPhotoOf(p);
+      return { ...p, ratings, photos: attached
+        ? { ...p.photos, [r.id]: (p.photos[r.id] ?? []).filter((src) => src !== attached) }
+        : p.photos }; });
     setConfirm(null);
   };
   const deletePhoto = (index: number) => {
-    updateMe((p) => ({ ...p, photos: { ...p.photos,
-      [r.id]: (p.photos[r.id] ?? []).filter((_, i) => i !== index) } }));
+    updateMe((p) => {
+      const src = (p.photos[r.id] ?? [])[index];
+      const detach = src && reviewPhotoOf(p) === src && p.ratings[r.id];
+      return { ...p,
+        ratings: detach ? { ...p.ratings, [r.id]: { ...p.ratings[r.id], photo: "" } } : p.ratings,
+        photos: { ...p.photos, [r.id]: (p.photos[r.id] ?? []).filter((_, i) => i !== index) } };
+    });
     setConfirm(null);
   };
   const copyList = () => { navigator.clipboard?.writeText(miss.join("\n")).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1600); }).catch(() => {}); };
-  const addPhoto = (file: File) => {
+  const fileToPhoto = (file: File, done: (dataUrl: string) => void) => {
     const img = new Image(); const url = URL.createObjectURL(file);
     img.onload = () => {
       const c = document.createElement("canvas"); const s = Math.min(1, 900 / img.width);
       c.width = img.width * s; c.height = img.height * s;
       c.getContext("2d")?.drawImage(img, 0, 0, c.width, c.height);
-      const dataUrl = c.toDataURL("image/jpeg", 0.82); URL.revokeObjectURL(url);
-      updateMe((p) => ({ ...p, photos: { ...p.photos, [r.id]: [...(p.photos[r.id] ?? []), dataUrl] },
-        done: { ...p.done, [r.id]: p.done[r.id] ?? new Date().toISOString().slice(0, 10) } }));
+      URL.revokeObjectURL(url);
+      done(c.toDataURL("image/jpeg", 0.82));
     }; img.src = url;
   };
+  const addPhoto = (file: File) => fileToPhoto(file, (dataUrl) =>
+    updateMe((p) => ({ ...p,
+      photos: { ...p.photos, [r.id]: [...(p.photos[r.id] ?? []), dataUrl] },
+      // If she has a review with no photo yet, this becomes its photo.
+      ratings: p.ratings[r.id] && !reviewPhotoOf(p)
+        ? { ...p.ratings, [r.id]: { ...p.ratings[r.id], photo: dataUrl } } : p.ratings,
+      done: { ...p.done, [r.id]: p.done[r.id] ?? new Date().toISOString().slice(0, 10) } })));
   useEffect(() => {
     if (activeStep === null || baking) return;
     const onKey = (e: KeyboardEvent) => {
@@ -1280,17 +1355,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
 
         <section className="method-col">
           <h3>Method</h3>
-          <p className="method-hint no-print">Select a step to highlight it — arrow keys move. Tap a time in any step to start a timer.</p>
-          {modalTimers.length > 0 && (
-            <div className="timer-row modal-timers no-print" aria-live="polite">
-              {modalTimers.map((t) => (
-                <span key={t.id} className={`timer-clock${t.left === 0 ? " done" : ""}`}>
-                  <Icon name="clock" /> {t.left === 0 ? `${t.label} done!`
-                    : `${t.label} · ${Math.floor(t.left / 60)}:${String(t.left % 60).padStart(2, "0")}`}
-                  <button className="timer-x" aria-label="Clear timer"
-                    onClick={() => setModalTimers((ts) => ts.filter((x) => x.id !== t.id))}><Icon name="x" /></button>
-                </span>))}
-            </div>)}
+          <p className="method-hint no-print">Select a step to highlight it — arrow keys move. Tap a time in any step to set a timer for it.</p>
           {activeStep !== null && (
             <div className="step-bar no-print">
               <span>Step {activeStep + 1} of {r.method.length}</span>
@@ -1312,7 +1377,8 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                 className={activeStep === i ? "active" : ""}
                 onClick={() => setActiveStep(activeStep === i ? null : i)}
                 onKeyDown={(e) => { if (e.key === "Enter") setActiveStep(activeStep === i ? null : i); }}>
-                <StepText text={s} onTimer={startModalTimer} /></li>))}
+                <StepText text={s} onTimer={(sec, _label, low, high) =>
+                  startModalTimer(sec, timerLabelForStep(s, i), low, high)} /></li>))}
           </ol>
           {r.notes && (
             <section className="notes-box" aria-label="Notes">
@@ -1328,7 +1394,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
 
       <section className="review-box no-print">
         <div className="review-head">
-          <h3>Reviews{rating ? ` · ${rating.avg.toFixed(1)} average (${rating.n})` : ""}</h3>
+          <h3>Reviews &amp; bake photos{rating ? ` · ${rating.avg.toFixed(1)} average (${rating.n})` : ""}</h3>
           {loggedIn && !ownReview && (
             <button type="button" className="btn" onClick={openReviewEditor}>
               <Icon name="pencil" /> Write a review</button>)}
@@ -1354,22 +1420,33 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                 </>}
               </span>
             </div>
-            {p.ratings[r.id].review && <p>{p.ratings[r.id].review}</p>}
+            <div className="review-body">
+              {reviewPhotoOf(p) && (
+                <button type="button" className="review-photo" aria-label={`Enlarge ${p.name}'s bake photo`}
+                  onClick={() => setPhotoView({ src: reviewPhotoOf(p)!, name: p.name,
+                    stars: p.ratings[r.id].stars, review: p.ratings[r.id].review })}>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src={reviewPhotoOf(p)!} alt={`${p.name}'s bake`} />
+                </button>)}
+              {p.ratings[r.id].review && <p>{p.ratings[r.id].review}</p>}
+            </div>
           </div>); })}
-      </section>
-
-      <section className="photos-box no-print">
-        <h3>Bake photos</h3>
         <div className="photo-grid">
           {db.profiles.flatMap((p) => (p.photos[r.id] ?? []).map((src, i) => (
             <figure key={`${p.id}-${i}`} className="bake-photo">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={src} alt={`${p.name}'s bake`} />
+              <button type="button" className="bake-photo-open" aria-label={`View ${p.name}'s bake photo${p.ratings[r.id] ? " and review" : ""}`}
+                onClick={() => setPhotoView({ src, name: p.name,
+                  stars: p.ratings[r.id]?.stars, review: p.ratings[r.id]?.review })}>
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src={src} alt={`${p.name}'s bake`} />
+              </button>
+              {reviewPhotoOf(p) === src && <span className="review-photo-tag">Review photo</span>}
               {loggedIn && p.id === me.id && (
                 <button type="button" className="photo-delete" aria-label="Delete this photo"
                   title="Delete photo" onClick={() => setConfirm({ kind: "photo", index: i })}>
                   <Icon name="trash" /></button>)}
-              <figcaption><span className="monogram">{p.name.charAt(0)}</span> {p.name}</figcaption>
+              <figcaption><span className="monogram">{p.name.charAt(0)}</span> {p.name}
+                {p.ratings[r.id]?.stars ? <Stars value={p.ratings[r.id].stars} /> : null}</figcaption>
             </figure>)))}
         </div>
         {!db.profiles.some((p) => p.photos[r.id]?.length) &&
@@ -1387,18 +1464,35 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
             aria-label={ownReview ? "Edit your review" : "Write a review"}
             onKeyDown={(e) => { if (e.key === "Escape") setReviewEdit(false); }}>
             <h3>{ownReview ? "Edit your review" : "Write a review"}</h3>
+            <p className="review-photo-note">Your review and bake photo are posted together.</p>
+            {draftPhoto ? (
+              <div className="draft-photo">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src={draftPhoto} alt="Your bake" />
+                <div className="draft-photo-actions">
+                  <label className="mini-btn upload-label">
+                    <Icon name="camera" /> Replace photo
+                    <input type="file" accept="image/*" className="sr-only-file" aria-label="Replace bake photo"
+                      onChange={(e) => e.target.files?.[0] && fileToPhoto(e.target.files[0], setDraftPhoto)} />
+                  </label>
+                  <button type="button" className="mini-btn" onClick={() => setDraftPhoto(null)}>Remove</button>
+                </div>
+              </div>) : (
+              <>
+                <label className="btn upload-label draft-photo-add">
+                  <Icon name="camera" /> Add your bake photo
+                  <input type="file" accept="image/*" className="sr-only-file" aria-label="Add your bake photo"
+                    onChange={(e) => e.target.files?.[0] && fileToPhoto(e.target.files[0], setDraftPhoto)} />
+                </label>
+                <label className="field-label">…or link a photo
+                  <input type="url" value={draftPhotoUrl} onChange={(e) => setDraftPhotoUrl(e.target.value)}
+                    placeholder="https://…" /></label>
+                <p className="review-photo-note">No photo handy? A text-only review is fine too.</p>
+              </>)}
             <StarPicker value={draftStars} onChange={setDraftStars} />
             <label className="field-label">Your review
               <textarea value={draftReview} onChange={(e) => setDraftReview(e.target.value)}
                 placeholder="Tweaks, timing, would you bake again?" rows={4} /></label>
-            <label className="btn upload-label">
-              <Icon name="camera" /> Add a bake photo
-              <input type="file" accept="image/*" className="sr-only-file" aria-label="Add a bake photo"
-                onChange={(e) => e.target.files?.[0] && addPhoto(e.target.files[0])} />
-            </label>
-            <label className="field-label">…or link a photo
-              <input type="url" value={draftPhotoUrl} onChange={(e) => setDraftPhotoUrl(e.target.value)}
-                placeholder="https://…" /></label>
             <div className="dialog-actions">
               <button type="button" className="btn" onClick={() => setReviewEdit(false)}>Cancel</button>
               <button type="button" className="btn btn-primary" disabled={!draftStars && !draftReview.trim()}
@@ -1408,55 +1502,49 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
         </div>)}
       {confirm?.kind === "review" && (
         <ConfirmDialog title="Delete your review?"
-          body="Your rating and review for this recipe will be removed. This cannot be undone."
+          body={ownReviewPhoto
+            ? "Your rating, review, and its attached bake photo will be removed together. This cannot be undone."
+            : "Your rating and review for this recipe will be removed. This cannot be undone."}
           confirmLabel="Delete review" onConfirm={deleteReview} onCancel={() => setConfirm(null)} />)}
       {confirm?.kind === "photo" && (
         <ConfirmDialog title="Delete this photo?"
-          body="This bake photo will be removed from the recipe. This cannot be undone."
+          body={ownReviewPhoto && (me.photos[r.id] ?? [])[confirm.index] === ownReviewPhoto
+            ? "This is your review photo — it will be removed from the recipe and from your review (the review text stays). This cannot be undone."
+            : "This bake photo will be removed from the recipe. This cannot be undone."}
           confirmLabel="Delete photo" onConfirm={() => deletePhoto(confirm.index)}
           onCancel={() => setConfirm(null)} />)}
+      {photoView && (
+        <div className="dialog-backdrop photo-view-backdrop" onClick={(e) => { if (e.target === e.currentTarget) setPhotoView(null); }}>
+          <div className="photo-view" role="dialog" aria-modal="true" aria-label={`${photoView.name}'s bake photo`}
+            onKeyDown={(e) => { if (e.key === "Escape") setPhotoView(null); }}>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={photoView.src} alt={`${photoView.name}'s bake`} />
+            <div className="photo-view-meta">
+              <span><span className="monogram">{photoView.name.charAt(0)}</span> {photoView.name}</span>
+              {photoView.stars ? <Stars value={photoView.stars} /> : null}
+            </div>
+            {photoView.review && <p className="photo-view-review">{photoView.review}</p>}
+            <button type="button" className="btn photo-view-close" onClick={() => setPhotoView(null)} autoFocus>
+              <Icon name="x" /> Close</button>
+          </div>
+        </div>)}
     </div></Backdrop>
   );
 }
 
 function BakingMode({ recipe: r, onExit, initialStep = 0 }: { recipe: Recipe; onExit: () => void; initialStep?: number }) {
   const [step, setStep] = useState(Math.min(initialStep, Math.max(0, r.method.length - 1))); const wake = useRef<{ release: () => void } | null>(null);
-  const [timers, setTimers] = useState<{ id: number; label: string; left: number }[]>([]);
+  const { openTimer, startTimer } = useTimers();
   const [autoRead, setAutoRead] = useState(false); const [rate, setRate] = useState(DEFAULT_RATE);
   useEffect(() => {
     (navigator as Navigator & { wakeLock?: { request: (t: string) => Promise<{ release: () => void }> } })
       .wakeLock?.request("screen").then((w) => { wake.current = w; }).catch(() => {});
     return () => { wake.current?.release(); stopSpeaking(); };
   }, []);
-  const notified = useRef<Set<number>>(new Set());
-  useEffect(() => {
-    if (!timers.some((t) => t.left > 0)) return;
-    const iv = setInterval(() => setTimers((ts) => ts.map((t) => {
-      if (t.left === 1 && !notified.current.has(t.id)) {
-        notified.current.add(t.id);
-        speakText(`${t.label} timer done!`, 1);
-        notifyTimerDone(t.label);
-      }
-      return { ...t, left: Math.max(0, t.left - 1) };
-    })), 1000);
-    return () => clearInterval(iv);
-  }, [timers.length]); // eslint-disable-line
-  const addTimer = (mins: number, label?: string) => {
-    // Ask once, on the tap that starts a timer, so the alert can show
-    // even if the tab goes to the background. Declining is fine: the
-    // on-screen timer and spoken alert still work.
-    try {
-      if ("Notification" in window && Notification.permission === "default")
-        Notification.requestPermission().catch(() => {});
-    } catch { /* notifications unsupported here */ }
-    setTimers((ts) => [...ts, { id: Date.now() + Math.random(), label: label ?? `Step ${step + 1}`, left: mins * 60 }]);
-  };
-  const addTimerSec = (sec: number, label: string) => {
-    try { if ("Notification" in window && Notification.permission === "default")
-      Notification.requestPermission().catch(() => {}); } catch { /* in-page only */ }
-    setTimers((ts) => [...ts, { id: Date.now() + Math.random(),
-      label: `Step ${step + 1} · ${label}`, left: sec }]);
-  };
+  const addTimer = (mins: number, label?: string) =>
+    startTimer(mins * 60, label ?? `Step ${step + 1}`);
+  const addTimerSec = (sec: number, _label: string, lowSec?: number, highSec?: number) =>
+    openTimer({ sec, label: timerLabelForStep(r.method[step], step), lowSec, highSec });
   const speak = () => speakText(`Step ${step + 1}. ${r.method[step]}`, rate);
   const go = (n: number) => { setStep(n);
     if (autoRead) speakText(`Step ${n + 1}. ${r.method[n]}`, rate); else stopSpeaking(); };
@@ -1476,13 +1564,7 @@ function BakingMode({ recipe: r, onExit, initialStep = 0 }: { recipe: Recipe; on
       {timerSecs.length > 0 && <p className="timer-hint">Tap a time in the step, or start one here:</p>}
       <div className="timer-row">
         {timerSecs.map((sec) => <button key={sec} className="btn" onClick={() => addTimerSec(sec, fmtDuration(sec))}>
-          <Icon name="clock" /> Start {fmtDuration(sec)} timer</button>)}
-        {timers.map((t) => (
-          <span key={t.id} className={`timer-clock${t.left === 0 ? " done" : ""}`}>
-            {t.left === 0 ? `${t.label} done!` : `${t.label} ${t.left >= 3600 ? `${Math.floor(t.left / 3600)}:${String(Math.floor((t.left % 3600) / 60)).padStart(2, "0")}:${String(t.left % 60).padStart(2, "0")}` : `${Math.floor(t.left / 60)}:${String(t.left % 60).padStart(2, "0")}`}`}
-            <button className="timer-x" aria-label="Clear timer"
-              onClick={() => setTimers((ts) => ts.filter((x) => x.id !== t.id))}><Icon name="x" /></button>
-          </span>))}
+          <Icon name="clock" /> Set {fmtDuration(sec)} timer</button>)}
       </div>
       <ol className="step-list" aria-label="All steps">
         {r.method.map((st, i) => (
@@ -2365,14 +2447,30 @@ function sourceLabel(r: Recipe): string {
   if (r.sourceUrl) { try { return new URL(r.sourceUrl).hostname.replace(/^www\./, ""); } catch { /* fall through */ } }
   return r.creator;
 }
-/** Durations written in a step: "25 minutes", "2-3 minutes" (uses the
- *  longer end), "1 hour", "30 seconds", "1 hour 15 minutes". */
-const DURATION_RE = /(\d+(?:\.\d+)?)\s*(?:-|–|to)\s*(\d+(?:\.\d+)?)\s*(hours?|hrs?|minutes?|mins?|seconds?|secs?)\b|(\d+(?:\.\d+)?)\s*(hours?|hrs?|minutes?|mins?|seconds?|secs?)\b/gi;
+/** Durations written in a step: "25 minutes", "25-30 minutes", "1 hour",
+ *  "30 seconds", "1 hour 15 minutes" (one compound duration). */
+const DURATION_RE = /(?:(?<ch>\d+(?:\.\d+)?)\s*(?:hours?|hrs?)\s*(?:and\s*)?(?<cm>\d+(?:\.\d+)?)\s*(?:minutes?|mins?)\b)|(?:(?<rl>\d+(?:\.\d+)?)\s*(?:-|–|to)\s*(?<rh>\d+(?:\.\d+)?)\s*(?<ru>hours?|hrs?|minutes?|mins?|seconds?|secs?)\b)|(?:(?<n>\d+(?:\.\d+)?)\s*(?<u>hours?|hrs?|minutes?|mins?|seconds?|secs?)\b)/gi;
 function durationSeconds(m: RegExpMatchArray): number {
-  const unit = (m[3] ?? m[5] ?? "").toLowerCase();
+  return durationRange(m).high;
+}
+/** Low/high seconds for a match; ranges keep both ends so the timer
+ *  modal can default to the midpoint and offer either end. */
+function durationRange(m: RegExpMatchArray): { low: number; high: number } {
+  const g = m.groups ?? {};
+  const cap = (n: number) => Math.min(6 * 3600, Math.round(n));
+  if (g.ch) { const s = cap(parseFloat(g.ch) * 3600 + parseFloat(g.cm) * 60);
+    return { low: s, high: s }; }
+  const unit = (g.ru ?? g.u ?? "").toLowerCase();
   const mult = unit.startsWith("h") ? 3600 : unit.startsWith("s") ? 1 : 60;
-  const n = m[2] ? parseFloat(m[2]) : parseFloat(m[4]);
-  return Math.min(6 * 3600, Math.round(n * mult));
+  return g.rh
+    ? { low: cap(parseFloat(g.rl) * mult), high: cap(parseFloat(g.rh) * mult) }
+    : { low: cap(parseFloat(g.n) * mult), high: cap(parseFloat(g.n) * mult) };
+}
+/** "Bake — step 6" style label from the step's own verb. */
+function timerLabelForStep(text: string, i: number): string {
+  const verb = text.match(/\b(bake|chill|rest|proof|rise|cool|freeze|marinate|boil|simmer|whisk|beat|knead|soak|steep|refrigerate|set|stand)\b/i)?.[1];
+  const name = verb ? verb[0].toUpperCase() + verb.slice(1).toLowerCase() : "Timer";
+  return `${name} — step ${i + 1}`;
 }
 function fmtDuration(sec: number): string {
   if (sec < 60) return `${sec} sec`;
@@ -2381,18 +2479,20 @@ function fmtDuration(sec: number): string {
   return `${Math.round(sec / 60)} min`;
 }
 /** Step text with each written duration as a tap-to-start timer. */
-function StepText({ text, onTimer }: { text: string; onTimer?: (sec: number, label: string) => void }) {
+function StepText({ text, onTimer }: { text: string;
+  onTimer?: (sec: number, label: string, lowSec?: number, highSec?: number) => void }) {
   const parts: React.ReactNode[] = [];
   let last = 0; let k = 0;
   for (const m of text.matchAll(DURATION_RE)) {
     const i = m.index ?? 0;
     if (i > last) parts.push(text.slice(last, i));
-    const sec = durationSeconds(m);
-    parts.push(onTimer && sec >= 10
+    const { low, high } = durationRange(m);
+    const sec = Math.round((low + high) / 2);
+    parts.push(onTimer && high >= 10
       ? <button key={k++} type="button" className="inline-timer"
-          aria-label={`Start a ${fmtDuration(sec)} timer`}
-          title={`Start a ${fmtDuration(sec)} timer`}
-          onClick={(e) => { e.stopPropagation(); onTimer(sec, fmtDuration(sec)); }}>
+          aria-label={`Set a timer for ${m[0]}`}
+          title={`Set a timer for ${m[0]}`}
+          onClick={(e) => { e.stopPropagation(); onTimer(sec, fmtDuration(sec), low, high); }}>
           <Icon name="clock" /> {m[0]}</button>
       : <span key={k++}>{m[0]}</span>);
     last = i + m[0].length;
