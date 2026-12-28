@@ -158,7 +158,7 @@ function explicitTotal(raw: string): TimePart | null {
  * - No stated duration is flagged as "Time not listed"; nothing is guessed
  *   from the method steps.
  */
-export function cardTime(raw: string | null | undefined): CardTime {
+function cardTimeFull(raw: string | null | undefined): CardTime {
   const text = String(raw ?? "").replace(/\s+/g, " ").trim();
   if (!text) return { label: "Time not listed", kind: "missing", missingTotal: true, totalMinutes: null };
 
@@ -268,4 +268,18 @@ export function cardTime(raw: string | null | undefined): CardTime {
     missingTotal: true,
     totalMinutes: null,
   };
+}
+
+/**
+ * Card label, kept short enough for a card. A long multi-stage label
+ * ("At least 45 min chill + overnight rest (min 2 hr) + 9–12 min
+ * bake") becomes "Overnight" on the card; the full timing is shown
+ * inside the recipe. Other long labels keep the first stage.
+ */
+export function cardTime(raw: string | null | undefined): CardTime {
+  const t = cardTimeFull(raw);
+  if (t.label.length <= 30) return t;
+  if (/overnight/i.test(t.label)) return { ...t, label: "Overnight" };
+  const first = t.label.split(" + ")[0];
+  return { ...t, label: first.length <= 22 ? `${first} + more` : "See recipe" };
 }

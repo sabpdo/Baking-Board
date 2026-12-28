@@ -10,6 +10,7 @@ import { DEFAULT_RATE, loadVoices, pauseSpeaking, previewVoice, resumeSpeaking,
 import { downloadPdf } from "@/lib/pdf";
 import { cleanIngredient, displayIngredient, missingIngredients, scaleAmount } from "@/lib/ingredients";
 import { cardTime } from "@/lib/recipe-time";
+import { ingredientsForSteps } from "@/lib/step-ingredients";
 
 const KEY = "bakingProfilesV1";
 const SESSION_KEY = "bakingHubSession"; // profile id, or "out" when logged out
@@ -324,11 +325,32 @@ export default function Home() {
     {welcomeOpen && <WelcomeScreen onClose={() => closeWelcome()}
       onLogin={() => closeWelcome(() => setSheet("profile"))} />}
   </>);
+  // Filter counts count grouped cards (versions collapse into one
+  // card), with the other active filters applied, so a count always
+  // matches the number of cards the grid will show.
+  const groupCount = (dimension: "cat" | "time" | "difficulty" | "flavor",
+    predicate: (r: Recipe) => boolean) => {
+    const query = q.toLowerCase();
+    const keys = new Set<string>();
+    for (const r of recipesOnly) {
+      if (!predicate(r)) continue;
+      if (dimension !== "cat" && cat !== "All" && r.category !== cat) continue;
+      if (dimension !== "flavor" && tag && !hasFlavor(r, tag)) continue;
+      if (dimension !== "time" && !matchesTime(r, timeFilter)) continue;
+      if (dimension !== "difficulty" && difficulty && difficultyOf(r) !== difficulty) continue;
+      if (favOnly && !me.favs.includes(r.id)) continue;
+      if (doneOnly && !me.done[r.id]) continue;
+      if (query && !`${r.title} ${r.groupLabel ?? ""} ${r.creator} ${r.tags.join(" ")} ${r.summary}`
+        .toLowerCase().includes(query)) continue;
+      keys.add(r.groupLabel || r.title);
+    }
+    return keys.size;
+  };
   const cats = [...new Set(recipesOnly.map((r) => r.category))]
-    .sort((a, b) => recipesOnly.filter((r) => r.category === b).length
-      - recipesOnly.filter((r) => r.category === a).length);
+    .sort((a, b) => groupCount("cat", (r) => r.category === b)
+      - groupCount("cat", (r) => r.category === a));
   const flavors = FLAVORS
-    .map((f) => ({ value: f, count: recipesOnly.filter((r) => hasFlavor(r, f)).length }))
+    .map((f) => ({ value: f, count: groupCount("flavor", (r) => hasFlavor(r, f)) }))
     .filter((f) => f.count > 0)
     .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value))
     .slice(0, 18);
@@ -474,7 +496,7 @@ export default function Home() {
                     <button key={c} type="button" className={cat === c ? "on" : ""} aria-pressed={cat === c}
                       onClick={() => { setCat(cat === c ? "All" : c); if (view !== "recipes") setView("recipes"); }}>
                       {c[0].toUpperCase() + c.slice(1)}
-                      <span className="n">{recipesOnly.filter((r) => r.category === c).length}</span>
+                      <span className="n">{groupCount("cat", (r) => r.category === c)}</span>
                     </button>))}
                 </div>
               </div>
@@ -488,7 +510,7 @@ export default function Home() {
                       aria-pressed={timeFilter === f.value}
                       onClick={() => setTimeFilter(timeFilter === f.value ? "" : f.value)}>
                       {f.label}
-                      <span className="n">{recipesOnly.filter((r) => matchesTime(r, f.value)).length}</span>
+                      <span className="n">{groupCount("time", (r) => matchesTime(r, f.value))}</span>
                     </button>))}
                 </div>
               </div>
@@ -502,7 +524,7 @@ export default function Home() {
                       aria-pressed={difficulty === d}
                       onClick={() => setDifficulty(difficulty === d ? "" : d)}>
                       {d}
-                      <span className="n">{recipesOnly.filter((r) => difficultyOf(r) === d).length}</span>
+                      <span className="n">{groupCount("difficulty", (r) => difficultyOf(r) === d)}</span>
                     </button>))}
                 </div>
               </div>
@@ -1895,6 +1917,9 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
         <div><dt>Steps</dt><dd>{r.method.length}</dd></div>
       </dl>
 
+      {r.timeText && cardTime(r.timeText).kind !== "total" && (
+        <p className="time-detail">Timing: {r.timeText}</p>)}
+
       {variants.length > 1 && (
         <div className="versions no-print"><span>Versions</span>{variants.map((v) => (
           <button key={v.id} className={v.id === r.id ? "on" : ""} onClick={() => onSwitch(v.id)}>
@@ -2136,47 +2161,12 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
 }
 
 /* ---------- Section 2: baking mode ---------- */
-const ING_STOP = new Set(["unsalted","salted","large","medium","small","fresh","dried","ground",
-  "finely","roughly","room","temperature","divided","optional","melted","softened","cold","warm",
-  "hot","plus","more","for","dusting","serving","garnish","prepared","chilled","the","a","an","of"]);
-function normWords(t: string): string[] {
-  return t.toLowerCase().replace(/[’']/g, "").replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/)
-    .filter(Boolean).map((w) => w.length > 3 && w.endsWith("ies") ? w.slice(0, -3) + "y"
-      : w.length > 3 && w.endsWith("es") ? w.slice(0, -2)
-      : w.length > 3 && w.endsWith("s") ? w.slice(0, -1) : w);
-}
-/** Ingredients named in this step, with their listed amounts. Matching is
- *  by name only — amounts are never guessed; a missing amount stays missing. */
-function ingredientsForStep(stepText: string,
-  detail: { amount: string | null; name: string }[]) {
-  const text = " " + normWords(stepText).join(" ") + " ";
-  const scored = detail.map((ing) => {
-    const clean = cleanIngredient(displayIngredient(ing.name).name);
-    const words = normWords(clean);
-    const core = words.filter((w) => !ING_STOP.has(w));
-    const candidates: [string, number][] = [
-      [words.join(" "), 3],
-      [core.join(" "), 2],
-      [core.slice(-2).join(" "), 2],
-      [core.slice(0, 2).join(" "), 2],
-      [core[core.length - 1] ?? "", 1],
-    ];
-    let score = 0;
-    for (const [phrase, pts] of candidates)
-      if (phrase.length >= 3 && text.includes(" " + phrase + " ")) score = Math.max(score, pts);
-    return { ing, score, head: core[core.length - 1] ?? "" };
-  }).filter((x) => x.score > 0);
-  // "brown sugar" in the step should not also pull in granulated sugar
-  // on the shared head word alone; a bare "sugar" keeps both.
-  return scored.filter((x) => x.score > 1 ||
-    !scored.some((y) => y !== x && y.head === x.head && y.score > 1))
-    .map((x) => x.ing);
-}
 /** First step that needs the oven, and the temperature as written
  *  (null when the recipe never states one — shown as missing). */
 function ovenInfo(r: Recipe): { ovenStep: number; preheatStep: number; temp: string | null } {
   const ovenStep = r.method.findIndex((t) =>
-    /\b(bake|roast|broil)\b/i.test(t) || /\b(into|in) the oven\b/i.test(t));
+    /\b(bake|roast|broil)\b/i.test(t) || /\b(into|in) the oven\b/i.test(t) ||
+    /\b(heat|preheat) (the )?oven\b/i.test(t) || /\boven to \d/i.test(t));
   const preheatStep = r.method.findIndex((t) => /\bpreheat\b/i.test(t));
   const hay = [...r.method, r.notes ?? ""].join(" ");
   const m = hay.match(/(\d{3})\s*(?:°\s*)?([FC])\b/) ??
@@ -2209,13 +2199,16 @@ function BakingMode({ recipe: r, ingredients, scale, metric, onExit, initialStep
       document.body.style.overflow = prev; };
   }, []);
   const stepText = r.method[step] ?? "";
-  const stepIngs = ingredientsForStep(stepText, ingredients);
+  const stepIngs = ingredientsForSteps(r.method, ingredients)[step] ?? [];
   const oven = ovenInfo(r);
-  // Remind before the recipe's own preheat step; if it never says
-  // preheat, remind on every step up to the first oven step.
+  // Remind once, on the step right before the oven is needed (while
+  // dough chills, say) — not on every step. If the oven step itself
+  // never says preheat/heat, remind there too when jumped straight to.
+  const ovenTarget = oven.preheatStep >= 0 ? oven.preheatStep : oven.ovenStep;
   const showPreheat = oven.ovenStep >= 0 &&
-    (oven.preheatStep >= 0 ? step < oven.preheatStep : step <= oven.ovenStep) &&
-    !/\bpreheat\b/i.test(stepText);
+    (step === Math.max(0, ovenTarget - 1) && step < ovenTarget ||
+      (step === oven.ovenStep && oven.preheatStep < 0 &&
+        !/\b(preheat|heat (the )?oven)\b/i.test(stepText)));
   // Every written time gets its own named timer, duplicates included.
   const seenLabels = new Map<string, number>();
   const timersInStep = [...stepText.matchAll(DURATION_RE)]
@@ -2244,13 +2237,16 @@ function BakingMode({ recipe: r, ingredients, scale, metric, onExit, initialStep
       aria-label={`Baking mode: ${r.title}`}>
       <div className="bake-inner">
         <div className="bake-top">
-          <button className="btn bake-exit" onClick={onExit}>← Exit baking mode</button>
+          <button className="btn bake-exit" onClick={onExit} aria-label="Exit baking mode">
+            ← Exit<span className="bake-exit-long"> baking mode</span></button>
           <span className="bake-top-actions">
-            <button type="button" className="btn" onClick={speak}>
-              <Icon name="volume" /> Read this step</button>
-            <button type="button" className="btn" aria-expanded={settingsOpen}
+            <button type="button" className="btn bake-icon-btn" onClick={speak}
+              aria-label="Read this step" title="Read this step">
+              <Icon name="volume" /><span className="bake-btn-label"> Read this step</span></button>
+            <button type="button" className="btn bake-icon-btn" aria-expanded={settingsOpen}
+              aria-label="Settings" title="Settings"
               onClick={() => setSettingsOpen(!settingsOpen)}>
-              <Icon name="sliders" /> Settings</button>
+              <Icon name="sliders" /><span className="bake-btn-label"> Settings</span></button>
           </span>
         </div>
         {settingsOpen && (
@@ -2308,10 +2304,12 @@ function BakingMode({ recipe: r, ingredients, scale, metric, onExit, initialStep
           {stepIngs.length ? (
             <ul>{stepIngs.map((ing, i) => { const amt = amountOf(ing);
               const d = displayIngredient(ing.name); return (
-              <li key={i}>{amt
+              <li key={i}>{ing.plain
+                ? <>{ing.name}</>
+                : amt
                 ? <><b>{amt}</b> {d.name}</>
                 : <>{d.name} <span className="missing-note">— amount not listed</span></>}
-                {d.note && <span className="note">, {d.note}</span>}</li>); })}
+                {!ing.plain && d.note && <span className="note">, {d.note}</span>}</li>); })}
             </ul>)
           : <p className="bake-ings-none">No ingredients are named in this step.</p>}
           <details className="bake-all-ings">

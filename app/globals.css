@@ -2350,3 +2350,15 @@ body.baking-mode-open .timer-overlay{bottom:104px}
 .pantry-guest-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:24px}
 .pantry-guest-actions .btn{min-height:48px}
 @media(max-width:640px){.pantry-guest-actions .btn{flex:1 1 100%}}
+
+/* --- Step-ingredient audit fixes --- */
+.time-detail{margin:10px 0 0;color:var(--cocoa);font-size:.95rem}
+.bake-nav .btn:disabled{background:transparent;border:2px solid #575046;
+  color:#8d8271;opacity:1;box-shadow:none;cursor:not-allowed}
+@media(max-width:640px){
+  .bake-top{flex-wrap:nowrap}
+  .bake-top-actions{flex-wrap:nowrap;flex:none}
+  .bake-btn-label,.bake-exit-long{display:none}
+  .bake-top .bake-icon-btn{width:48px;padding:10px 0;justify-content:center}
+  .bake-exit{white-space:nowrap}
+}
