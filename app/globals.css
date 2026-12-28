@@ -2134,3 +2134,25 @@ nav button.on{border-bottom:0;background:linear-gradient(transparent 55%,var(--b
 .cookbook-cover .img-fallback b{font-size:56px;line-height:1}
 .discover-entry-cover .img-fallback b{font-size:34px;line-height:1}
 .cookbook-cover .media-initial{font-style:normal;font-weight:900;color:var(--tomato-dark)}
+
+/* Audit Dec 28: compact header off home, one top search, phone menu */
+.hero-compact .hero-inner{padding:18px 24px 16px}
+.hero-compact h1{font-size:clamp(1.6rem,3vw,2.2rem)}
+.hero-compact .hero-search-bar{margin-top:12px}
+.hero-compact .baking-icons-hero{opacity:.35}
+.count{min-height:1.2em}
+@media(max-width:640px){
+  .search-kbd{display:none}
+  .hero-search input{padding-right:16px}
+  .sheet-top-actions .icon-btn{padding:8px 10px}
+}
+.recipe-more{display:contents}
+.recipe-more-btn{display:none}
+@media(max-width:640px){
+  .recipe-more-btn{display:inline-flex}
+  .recipe-more{display:none;position:absolute;right:12px;top:56px;z-index:5;flex-direction:column;gap:6px;background:var(--cream);border:2px solid var(--ink);border-radius:12px;padding:8px}
+  .recipe-more.open{display:flex}
+  .sheet-top{position:relative}
+}
+.nav-secondary{padding:0;border-top:0}
+.toolbar-inner{gap:2px}

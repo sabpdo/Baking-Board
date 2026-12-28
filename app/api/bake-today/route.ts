@@ -44,7 +44,8 @@ const isTechnique = (r: any) =>
 const plainSummary = (raw: string) => {
   const t = raw.replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
   const m = t.match(/^.*?[.!?](?=\s|$)/);
-  const first = m && m[0].length >= 20 ? m[0] : t.slice(0, 140);
+  let first = m && m[0].length >= 20 ? m[0] : t;
+  if (first.length > 140) first = first.slice(0, 140).replace(/\s+\S*$/, "") + ".";
   return first.replace(/\b(pillowy|fragrant|silky|decadent|luscious|heavenly|dreamy|irresistible|delicious|amazing|ultimate|perfect)\s+/gi, "")
     .replace(/\s+([,.])/g, "$1").trim();
 };
@@ -73,7 +74,7 @@ async function mealDb(q: string): Promise<Result[]> {
         out.push({
           kind: "web", id: `mealdb-${m.idMeal}`, title: m.strMeal,
           creator: m.strArea ? `${m.strArea} · TheMealDB` : "TheMealDB",
-          summary: plainSummary(String(m.strInstructions ?? "")),
+          summary: `${m.strMeal}.`,
           tags: String(m.strTags ?? "").split(",").map((t: string) => t.trim()).filter(Boolean).slice(0, 4),
           imageUrl: m.strMealThumb ?? null,
           sourceUrl: m.strSource || `https://www.themealdb.com/meal/${m.idMeal}`,
@@ -97,10 +98,10 @@ async function spoonacular(q: string): Promise<{ results: Result[]; status: "off
       { signal: AbortSignal.timeout(8000) });
     if (!res.ok) return { results: [], status: "error" };
     const d = await res.json();
-    return { status: "on", results: (d.results ?? []).map((r: any) => ({
+    return { status: "on", results: (d.results ?? []).filter((r: any) => typeof r.spoonacularScore !== "number" || r.spoonacularScore >= 60).map((r: any) => ({
       kind: "web" as const, id: `spoon-${r.id}`, title: r.title,
       creator: r.sourceName ?? "Spoonacular",
-      summary: plainSummary(String(r.summary ?? "")),
+      summary: `${r.title}.`,
       tags: [...(r.dishTypes ?? []), ...(r.diets ?? [])].slice(0, 4),
       imageUrl: r.image ?? null, sourceUrl: r.sourceUrl ?? null,
       source: "Spoonacular",
@@ -134,7 +135,7 @@ export async function GET(req: Request) {
         + (favs.has(r.id) ? 4 : 0) + (r.featured ? 1 : 0);
       return {
         kind: "saved" as const, id: `saved-${r.id}`, recipeId: r.id,
-        title: r.groupLabel || r.title, creator: r.creator, summary: r.summary ?? "",
+        title: r.title, creator: r.creator, summary: r.summary ?? "",
         tags: (r.tags ?? []).slice(0, 4), imageUrl: r.imageUrl ?? null,
         sourceUrl: r.sourceUrl ?? null, source: "Your recipe book",
         timeText: r.timeText ?? null, rating: null, ratingCount: null, likes: null, score,
@@ -153,7 +154,7 @@ export async function GET(req: Request) {
         `${r.title} ${r.caption}`.toLowerCase().includes(i)).length;
       return {
         kind: "reel" as const, id: `reel-${r.shortcode}`, title: r.title,
-        creator: r.creator, summary: r.caption, tags: [r.searchQuery].filter(Boolean),
+        creator: r.creator, summary: plainSummary(r.caption || r.title), tags: [r.searchQuery].filter(Boolean),
         imageUrl: r.thumbnailUrl ?? null, sourceUrl: r.url,
         source: "Instagram reel", timeText: null, rating: null, ratingCount: null, likes: null,
         score: qm * 10 + interestHits * 3, _qm: qm,

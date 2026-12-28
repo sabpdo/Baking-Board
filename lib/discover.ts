@@ -15,13 +15,26 @@ export const SEED_REELS = seed as DiscoverReel[];
 
 const BAKING = /cookie|cake|cheesecake|tiramisu|brownie|blondie|croissant|banana bread|tart|muffin|baking|bake|pastry|bread|pavlova|meringue|macaron|scone|crumble|pie\b|frosting|icing|dough/i;
 
+/** One plain line about the bake. Raw AI captions describing the
+ *  creator, stopping mid-sentence, or running long become a line
+ *  built from the title. */
+export function cleanCaption(title: string, raw: string): string {
+  const c = raw.replace(/\s+/g, " ").trim();
+  const bad = !c || c.length > 110
+    || /\b(hair|wearing|outfit|dress|shirt|smiling|woman|man|girl|guy|creator|demonstrat\w*|step-by-step|short-form|video)\b/i.test(c)
+    || !/[.!?]$/.test(c);
+  if (!bad) return c;
+  const t = title.replace(/\s+/g, " ").trim();
+  return t ? `${t.charAt(0).toUpperCase() + t.slice(1)}.` : "";
+}
+
 export function cleanReel(input: any): DiscoverReel | null {
   const url = typeof input?.url === "string" ? input.url.trim() : "";
   const m = url.match(/^https:\/\/(?:www\.)?instagram\.com\/(?:reel|p)\/([\w-]+)\/?/i);
   if (!m) return null;
   const shortcode = m[1];
   const title = String(input.title ?? "").trim().slice(0, 140);
-  const caption = String(input.caption ?? "").trim().slice(0, 500);
+  const caption = cleanCaption(title, String(input.caption ?? ""));
   if (!BAKING.test(`${title} ${caption} ${input.searchQuery ?? ""}`)) return null;
   const thumb = typeof input.thumbnailUrl === "string" && /^https:\/\//.test(input.thumbnailUrl)
     ? input.thumbnailUrl : null;
@@ -173,7 +186,7 @@ export async function listReels(limit = 200): Promise<{ configured: boolean; ree
     FROM discover_reels ORDER BY discovered_at DESC, shortcode LIMIT ${limit}`;
   const fromDb: DiscoverReel[] = rows.map((r: any) => ({
     shortcode: r.shortcode, url: r.url, embedUrl: r.embed_url, title: r.title,
-    creator: r.creator, caption: r.caption, thumbnailUrl: r.thumbnail_url,
+    creator: r.creator, caption: cleanCaption(r.title, r.caption ?? ""), thumbnailUrl: r.thumbnail_url,
     searchQuery: r.search_query, discoveredAt: r.discovered_at,
   }));
   const seen = new Set(fromDb.map((r) => r.shortcode));

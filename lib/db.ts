@@ -99,7 +99,15 @@ CREATE INDEX IF NOT EXISTS scheduled_pushes_due_idx
 
 let schemaReady: Promise<void> | null = null;
 export function ensureSchema() {
-  schemaReady ??= (async () => { const q = sql(); for (const stmt of SCHEMA_SQL.split(";").map(s => s.trim()).filter(Boolean)) await q.query(stmt); })()
+  schemaReady ??= (async () => { const q = sql(); for (const stmt of SCHEMA_SQL.split(";").map(s => s.trim()).filter(Boolean)) await q.query(stmt);
+    // One-time privacy cleanup (Dec 28, 2026): an apartment floor plan was
+    // uploaded as a bake photo and shown publicly as Sabrina's cookbook
+    // cover. Delete that exact stored image (matched by owner, recipe and
+    // stored length) from both places it can live, so no direct copy of
+    // the data URL remains in the database.
+    await q`DELETE FROM bake_photos WHERE baker_id = 'p1' AND recipe_id = 5 AND length(url) = 139571`;
+    await q`UPDATE ratings SET photo = NULL WHERE baker_id = 'p1' AND recipe_id = 5 AND length(photo) = 139571`;
+  })()
     .catch((e) => { schemaReady = null; throw e; });
   return schemaReady;
 }
