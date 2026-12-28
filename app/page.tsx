@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { BoardData, Profile, ProfileDB, Recipe } from "@/lib/types";
 import BakingIcons from "./BakingIcons";
 import { useTimers } from "./TimerSystem";
+import { useKeepAwake } from "./keepAwake";
 import BakingLoader, { BakingTraceInline } from "./BakingLoader";
 import { DEFAULT_RATE, loadVoices, pauseSpeaking, previewVoice, resumeSpeaking,
   savedVoiceURI, saveVoiceURI, speakText, stopSpeaking } from "./voice";
@@ -1376,6 +1377,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
     return new Set(detail0.map((d) => cleanIngredient(d.name)).filter((n) => n && !missing.has(n)));
   });
   const { openTimer } = useTimers();
+  useKeepAwake(true); // recipe open: phone stays awake while baking
   const startModalTimer = (sec: number, label: string, lowSec?: number, highSec?: number) =>
     openTimer({ sec, label, lowSec, highSec });
   const [baking, setBaking] = useState(false);
@@ -1771,14 +1773,11 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
 }
 
 function BakingMode({ recipe: r, onExit, initialStep = 0 }: { recipe: Recipe; onExit: () => void; initialStep?: number }) {
-  const [step, setStep] = useState(Math.min(initialStep, Math.max(0, r.method.length - 1))); const wake = useRef<{ release: () => void } | null>(null);
+  const [step, setStep] = useState(Math.min(initialStep, Math.max(0, r.method.length - 1)));
   const { openTimer, startTimer } = useTimers();
+  const awake = useKeepAwake(true); // reacquires after tab switches
   const [autoRead, setAutoRead] = useState(false); const [rate, setRate] = useState(DEFAULT_RATE);
-  useEffect(() => {
-    (navigator as Navigator & { wakeLock?: { request: (t: string) => Promise<{ release: () => void }> } })
-      .wakeLock?.request("screen").then((w) => { wake.current = w; }).catch(() => {});
-    return () => { wake.current?.release(); stopSpeaking(); };
-  }, []);
+  useEffect(() => () => stopSpeaking(), []);
   const addTimer = (mins: number, label?: string) =>
     startTimer(mins * 60, label ?? `Step ${step + 1}`);
   const addTimerSec = (sec: number, _label: string, lowSec?: number, highSec?: number) =>
@@ -1792,6 +1791,15 @@ function BakingMode({ recipe: r, onExit, initialStep = 0 }: { recipe: Recipe; on
   return (
     <div className="bake-mode">
       <button className="btn bake-exit" onClick={onExit}>← Exit baking mode</button>
+      <button type="button" className="btn bake-awake" aria-pressed={awake.enabled}
+        disabled={!awake.supported}
+        title={awake.supported ? "Keep the screen on while you bake"
+          : "This browser cannot keep the screen on"}
+        onClick={() => awake.setEnabled(!awake.enabled)}>
+        {awake.supported
+          ? awake.enabled ? (awake.held ? "Screen staying on" : "Keep screen on")
+            : "Screen can sleep"
+          : "Keep screen on unavailable"}</button>
       <h2>{r.title}</h2>
       <p className="step-count">Step {step + 1} of {r.method.length}
         <span className="step-count-pct"> · {Math.round(((step + 1) / r.method.length) * 100)}%</span></p>

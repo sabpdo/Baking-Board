@@ -211,10 +211,19 @@ strip in Bake Today when something is expiring (top 3).
 - Baking-mode timers ask for notification permission on the tap that
   starts a timer and alert through the service worker, so they show
   with the tab in the background; in-page timer + spoken alert are the
-  fallback. **True push to a fully closed app is not set up:** that
-  needs Web Push with VAPID keys (`VAPID_PUBLIC_KEY` /
-  `VAPID_PRIVATE_KEY` in Vercel), a push-subscription table, and a
-  server sender — documented here rather than faked in the UI.
+  fallback.
+- **Closed-app alerts (Dec 28, 2026):** Web Push with VAPID keys in
+  Vercel (`VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` /
+  `PUSH_DISPATCH_TOKEN`). Per-device subscriptions + scheduled timer
+  alerts in Neon (`push_subscriptions`, `scheduled_pushes`); starting,
+  pausing, adjusting, or deleting a timer syncs its schedule. The
+  dispatch endpoint self-chains (Hobby cron cannot run per minute) and
+  the 5-minute extractor cron sweeps it as backup. Toggle lives in the
+  timer footer; iOS needs the installed home-screen app (16.4+).
+- **Keep screen on (Dec 28, 2026):** Screen Wake Lock while a recipe
+  or baking mode is open or a timer runs, reacquired on tab return,
+  toggle in the timer footer and baking mode, plain fallback note on
+  unsupported browsers.
 
 ## Improvements (Dec 26, 2026)
 - **Search everything** (Ctrl/Cmd+K or the header button): one overlay

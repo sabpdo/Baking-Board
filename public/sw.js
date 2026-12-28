@@ -1,9 +1,8 @@
 /* Baking Hub service worker: offline shell + timer notifications.
-   Local notifications only — true push to a closed app needs Web Push
-   with VAPID keys and a server sender, which is not set up (see README).
-   Nothing here fakes that: timers alert while the app is open or in
-   the background, and the in-page timer always shows the result. */
-const CACHE = "baking-hub-v1";
+   Timer alerts arrive two ways: local messages from the page while it
+   is open/background, and Web Push from the server when the app is
+   fully closed (installed PWA + permission; see app/pushClient.ts). */
+const CACHE = "baking-hub-v2";
 const SHELL = ["/", "/manifest.webmanifest", "/icon.svg",
   "/pwa-icon/192", "/pwa-icon/512", "/data-a.json", "/data-b.json"];
 
@@ -74,6 +73,40 @@ self.addEventListener("message", (event) => {
       data: { url: "/" },
     }).catch(() => {}));
   }
+});
+
+/* Closed-app timer alert, sent by the server at the timer's end. */
+self.addEventListener("push", (event) => {
+  let data = {};
+  try { data = event.data ? event.data.json() : {}; } catch { /* plain text */ }
+  event.waitUntil(self.registration.showNotification(data.title || "Timer done", {
+    body: data.body || "Your baking timer finished — back to the oven.",
+    icon: "/pwa-icon/192",
+    badge: "/pwa-icon/192",
+    tag: data.tag || "baking-timer",
+    renotify: true,
+    vibrate: [220, 110, 220],
+    data: { url: data.url || "/" },
+  }));
+});
+
+/* Push service rotated the subscription: re-subscribe and tell the
+   server, so closed-app alerts keep working. */
+self.addEventListener("pushsubscriptionchange", (event) => {
+  event.waitUntil((async () => {
+    try {
+      const cfg = await fetch("/api/push", { cache: "no-store" }).then((r) => r.json());
+      if (!cfg.publicKey) return;
+      const padding = "=".repeat((4 - (cfg.publicKey.length % 4)) % 4);
+      const raw = atob((cfg.publicKey + padding).replace(/-/g, "+").replace(/_/g, "/"));
+      const key = Uint8Array.from([...raw].map((c) => c.charCodeAt(0)));
+      const sub = await self.registration.pushManager.subscribe({
+        userVisibleOnly: true, applicationServerKey: key });
+      await fetch("/api/push", { method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "subscribe", subscription: sub.toJSON() }) });
+    } catch { /* next app open re-checks subscription state */ }
+  })());
 });
 
 self.addEventListener("notificationclick", (event) => {

@@ -81,7 +81,21 @@ CREATE INDEX IF NOT EXISTS login_attempts_ip_time_idx
   ON login_attempts (ip_hash, attempted_at);
 CREATE TABLE IF NOT EXISTS baker_extras (
   baker_id TEXT PRIMARY KEY REFERENCES bakers(id) ON DELETE CASCADE,
-  data JSONB NOT NULL DEFAULT '{}'::jsonb);`;
+  data JSONB NOT NULL DEFAULT '{}'::jsonb);
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  endpoint TEXT PRIMARY KEY,
+  p256dh TEXT NOT NULL, auth TEXT NOT NULL,
+  baker_id TEXT REFERENCES bakers(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS scheduled_pushes (
+  id TEXT PRIMARY KEY,
+  endpoint TEXT NOT NULL REFERENCES push_subscriptions(endpoint) ON DELETE CASCADE,
+  timer_id TEXT NOT NULL, label TEXT NOT NULL DEFAULT 'Timer',
+  fire_at TIMESTAMPTZ NOT NULL,
+  sent_at TIMESTAMPTZ, cancelled BOOLEAN NOT NULL DEFAULT false,
+  created_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS scheduled_pushes_due_idx
+  ON scheduled_pushes (fire_at) WHERE sent_at IS NULL AND NOT cancelled;`;
 
 let schemaReady: Promise<void> | null = null;
 export function ensureSchema() {

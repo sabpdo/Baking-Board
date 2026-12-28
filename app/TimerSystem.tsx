@@ -6,11 +6,15 @@
  * it can be moved, minimized to a pill, or closed while timers keep
  * running. Multiple timers stack in the overlay, survive navigating
  * between recipes/views, and persist (end timestamps) across refresh.
- * Alerts: chime + spoken + notification while the app is open or in the
- * background. After fully closing the app they cannot fire (no push yet).
+ * Alerts: chime + spoken + notification while open/background, plus
+ * Web Push after fully closing (installed PWA + permission, toggled
+ * in the timer footer). Screen stays awake while a timer runs.
  */
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { speakText } from "./voice";
+import { useKeepAwake } from "./keepAwake";
+import { cancelPush, currentPushState, disablePush, enablePush,
+  schedulePush, type PushState } from "./pushClient";
 
 export type TimerPreset = { label: string; sec: number; lowSec?: number; highSec?: number };
 type BakeTimer = {
@@ -140,6 +144,9 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
   }, []);
 
   const anyRunning = timers.some((t) => t.endsAt && !t.done);
+  const awake = useKeepAwake(anyRunning);
+  const [pushState, setPushState] = useState<PushState>("checking");
+  useEffect(() => { currentPushState().then(setPushState).catch(() => setPushState("error")); }, []);
   useEffect(() => {
     if (!anyRunning && !panel) return;
     const iv = setInterval(() => setNow(Date.now()), 500);
@@ -158,6 +165,7 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
         }
         try { navigator.vibrate?.([220, 110, 220]); } catch { /* no haptics here */ }
         notifyDone(t.label);
+        cancelPush(t.id);
         setUi((prev) => ({ ...prev, open: true, minimized: false }));
         setPanel({ kind: "timer", id: t.id });
         setTimers((ts) => ts.map((x) => x.id === t.id
@@ -175,7 +183,9 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
   const startTimer = useCallback((sec: number, label: string) => {
     askNotify();
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-    setTimers((ts) => [...ts, { id, label, total: sec, endsAt: Date.now() + sec * 1000, left: sec, done: false }]);
+    const endsAt = Date.now() + sec * 1000;
+    setTimers((ts) => [...ts, { id, label, total: sec, endsAt, left: sec, done: false }]);
+    schedulePush(id, label, endsAt);
     return id;
   }, []);
   const openTimer = useCallback((preset: TimerPreset) => {
@@ -193,16 +203,21 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
     t.done ? 0 : t.endsAt ? Math.max(0, (t.endsAt - now) / 1000) : t.left;
   const patch = (id: string, fn: (t: BakeTimer) => BakeTimer) =>
     setTimers((ts) => ts.map((t) => (t.id === id ? fn(t) : t)));
-  const pause = (t: BakeTimer) => patch(t.id, (x) => ({ ...x, endsAt: null, left: leftOf(x) }));
-  const resume = (t: BakeTimer) => { askNotify(); patch(t.id, (x) => ({ ...x, endsAt: Date.now() + x.left * 1000 })); };
-  const adjust = (t: BakeTimer, deltaSec: number) => patch(t.id, (x) => {
-    const left = Math.max(5, leftOf(x) + deltaSec);
-    return { ...x, total: Math.max(left, x.total + deltaSec), done: false,
-      endsAt: x.endsAt ? Date.now() + left * 1000 : null, left };
-  });
-  const reset = (t: BakeTimer) => { fired.current.delete(t.id);
+  const pause = (t: BakeTimer) => { cancelPush(t.id);
+    patch(t.id, (x) => ({ ...x, endsAt: null, left: leftOf(x) })); };
+  const resume = (t: BakeTimer) => { askNotify();
+    const endsAt = Date.now() + t.left * 1000;
+    schedulePush(t.id, t.label, endsAt);
+    patch(t.id, (x) => ({ ...x, endsAt })); };
+  const adjust = (t: BakeTimer, deltaSec: number) => {
+    const left = Math.max(5, leftOf(t) + deltaSec);
+    if (t.endsAt) schedulePush(t.id, t.label, Date.now() + left * 1000);
+    patch(t.id, (x) => ({ ...x, total: Math.max(left, x.total + deltaSec), done: false,
+      endsAt: x.endsAt ? Date.now() + left * 1000 : null, left }));
+  };
+  const reset = (t: BakeTimer) => { fired.current.delete(t.id); cancelPush(t.id);
     patch(t.id, (x) => ({ ...x, endsAt: null, left: x.total, done: false })); };
-  const remove = (id: string) => {
+  const remove = (id: string) => { cancelPush(id);
     setTimers((ts) => ts.filter((t) => t.id !== id));
     setPanel((m) => (m?.kind === "timer" && m.id === id ? { kind: "manual", nonce: Date.now() } : m));
   };
@@ -255,6 +270,8 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
           key={panel.kind === "timer" ? panel.id : `${panel.kind}-${panel.nonce}`}
           panel={panel} timer={panelTimer} left={panelTimer ? leftOf(panelTimer) : 0}
           muted={muted} onToggleMute={() => setMuted(!muted)}
+          awake={awake} pushState={pushState} setPushState={setPushState}
+          runningTimers={timers.filter((t) => t.endsAt && !t.done)}
           onClose={() => setUi((prev) => ({ ...prev, open: false }))}
           onMinimize={() => setUi((prev) => ({ ...prev, minimized: true }))}
           panelRef={panelRef}
@@ -272,10 +289,12 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
   );
 }
 
-function TimerPanel({ panel, timer, left, muted, onToggleMute, onClose, onMinimize, panelRef, style, onDragStart, onDragMove, onDragEnd, onStart,
+function TimerPanel({ panel, timer, left, muted, onToggleMute, awake, pushState, setPushState, runningTimers, onClose, onMinimize, panelRef, style, onDragStart, onDragMove, onDragEnd, onStart,
   onPause, onResume, onAdjust, onReset, onRemove, timers, leftOf, onOpenTimer, onNewTimer }: {
   panel: NonNullable<PanelState>; timer?: BakeTimer; left: number;
   muted: boolean; onToggleMute: () => void; onClose: () => void;
+  awake: ReturnType<typeof useKeepAwake>; pushState: PushState;
+  setPushState: (s: PushState) => void; runningTimers: BakeTimer[];
   onMinimize: () => void; panelRef: React.RefObject<HTMLDivElement | null>;
   style?: React.CSSProperties;
   onDragStart: (e: React.PointerEvent) => void;
@@ -420,10 +439,44 @@ function TimerPanel({ panel, timer, left, muted, onToggleMute, onClose, onMinimi
           </div>)}
 
         <div className="timer-foot">
-          <button type="button" className="timer-mute" aria-pressed={muted}
-            onClick={onToggleMute}>{muted ? "Sound off" : "Sound on"}</button>
-          <p>Alerts arrive while Baking Hub is open or in the background,
-            not after fully closing the app.</p>
+          <div className="timer-foot-btns">
+            <button type="button" className="timer-mute" aria-pressed={muted}
+              onClick={onToggleMute}>{muted ? "Sound off" : "Sound on"}</button>
+            <button type="button" className="timer-mute" aria-pressed={awake.enabled}
+              disabled={!awake.supported}
+              title={awake.supported ? "Keep the screen on while baking"
+                : "This browser cannot keep the screen on"}
+              onClick={() => awake.setEnabled(!awake.enabled)}>
+              {awake.supported
+                ? awake.enabled ? (awake.held ? "Screen staying on" : "Keep screen on")
+                  : "Screen can sleep"
+                : "Keep screen on unavailable"}</button>
+            {pushState !== "checking" && pushState !== "unconfigured" && (
+              <button type="button" className="timer-mute" aria-pressed={pushState === "on"}
+                disabled={pushState === "unsupported" || pushState === "denied"}
+                onClick={async () => {
+                  if (pushState === "on") { setPushState(await disablePush()); return; }
+                  const next = await enablePush();
+                  setPushState(next);
+                  if (next === "on")
+                    runningTimers.forEach((t) => t.endsAt && schedulePush(t.id, t.label, t.endsAt));
+                }}>
+                {pushState === "on" ? "Closed-app alerts on"
+                  : pushState === "needs-install" ? "Install app for closed-app alerts"
+                  : pushState === "denied" ? "Notifications blocked"
+                  : pushState === "unsupported" ? "Closed-app alerts unsupported"
+                  : "Turn on closed-app alerts"}</button>)}
+          </div>
+          <p>{pushState === "on"
+            ? "Timer alerts arrive even after fully closing the app."
+            : pushState === "needs-install"
+              ? "On iPhone, closed-app alerts need Baking Hub on your home screen: Share, then Add to Home Screen, then turn them on here."
+              : pushState === "denied"
+                ? "Notifications are blocked for Baking Hub in your browser settings; in-page alerts still work."
+                : "Alerts arrive while Baking Hub is open or in the background. Turn on closed-app alerts to get them after fully closing it."}
+            {awake.supported && awake.enabled
+              ? " The screen stays on while a timer runs or a recipe is open."
+              : ""}</p>
         </div>
     </div>
   );

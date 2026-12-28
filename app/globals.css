@@ -1843,3 +1843,10 @@ h1,h2,h3,.card h3,.reel-bottom h3,.dialog h3{overflow-wrap:break-word}
 .recipe-hero .img-fallback{height:460px}
 @media(max-width:640px){.recipe-hero .img-fallback{height:400px}}
 @media(max-width:420px){.recipe-hero .img-fallback{height:320px}}
+
+/* Keep-awake + closed-app alerts (Dec 28, 2026) */
+.timer-foot{flex-direction:column}
+.timer-foot-btns{display:flex;flex-wrap:wrap;gap:8px}
+.timer-mute:disabled{opacity:.55;cursor:default}
+.bake-awake{margin-left:10px}
+@media(max-width:640px){.bake-awake{margin:10px 0 0}}
