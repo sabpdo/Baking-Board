@@ -39,6 +39,99 @@ export function cleanReel(input: any): DiscoverReel | null {
   };
 }
 
+
+/** Broad bake category for variety ordering (not shown as a label). */
+export function reelTheme(r: DiscoverReel): string {
+  const t = `${r.searchQuery} ${r.title}`.toLowerCase();
+  if (/cheesecake/.test(t)) return "cheesecake";
+  if (/tiramisu|panna cotta|mousse|no-bake|no bake|chilled/.test(t)) return "chilled";
+  if (/blondie|brownie|bar\b/.test(t)) return "brownies & bars";
+  if (/banana bread|zucchini bread|pumpkin bread|quick bread|loaf/.test(t)) return "quick breads";
+  if (/croissant|laminated|pastry|danish|puff/.test(t)) return "pastry";
+  if (/bun|bread|roll|brioche|shokupan|focaccia|sourdough/.test(t)) return "breads & buns";
+  if (/cookie|crinkle|shortbread|biscotti/.test(t)) return "cookies";
+  if (/tart|pie\b|galette/.test(t)) return "tarts & pies";
+  if (/muffin|scone|coffee cake/.test(t)) return "muffins & scones";
+  if (/cake|cupcake|bundt|sponge/.test(t)) return "cakes";
+  if (/macaron|meringue|pavlova/.test(t)) return "meringues & macarons";
+  return "other bakes";
+}
+/** Sabrina's known tastes — kept a minority of the early feed. */
+const TASTE = /ube|matcha|hojicha|black sesame|brown butter|tiramisu|asian bakery|korean cream/i;
+export const isTasteReel = (r: DiscoverReel) => TASTE.test(`${r.searchQuery} ${r.title}`);
+
+function hashStr(s: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0) / 4294967296;
+}
+/** Today's rotation key (her timezone), so the mix reshuffles daily
+ *  but stays stable within a day. */
+export function watchDayKey(now = new Date()): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles" }).format(now);
+}
+
+/** Variety ordering for Watch: interleave broad themes and creators,
+ *  cap any one search theme / creator early in the feed, keep known
+ *  tastes a minority of the first 20, rotate the starting mix daily.
+ *  Input order (newest first) is only a weak freshness signal. */
+export function varietyOrder(reels: DiscoverReel[], day = watchDayKey()): DiscoverReel[] {
+  const pool = reels.map((r, i) => ({
+    r, i, theme: reelTheme(r), taste: isTasteReel(r),
+    query: (r.searchQuery || reelTheme(r)).toLowerCase(),
+    creator: (r.creator || "").toLowerCase(),
+    jitter: hashStr(`${day}:${r.shortcode}`),
+    themeSpin: hashStr(`${day}:theme:${reelTheme(r)}`),
+  }));
+  const out: typeof pool = [];
+  const themeN = new Map<string, number>(), queryN = new Map<string, number>(),
+    creatorN = new Map<string, number>();
+  let tasteN = 0;
+  while (pool.length) {
+    const pos = out.length;
+    const prev = out[out.length - 1];
+    let best = -1, bestScore = Infinity;
+    for (let k = 0; k < pool.length; k++) {
+      const c = pool[k];
+      // Hard caps early: no theme floods the first screenfuls.
+      if (pos < 20 && (queryN.get(c.query) ?? 0) >= 2) continue;
+      if (pos < 20 && c.creator && (creatorN.get(c.creator) ?? 0) >= 1) continue;
+      if (pos < 20 && (themeN.get(c.theme) ?? 0) >= 4) continue;
+      if (pos < 20 && c.taste && tasteN >= 7) continue; // <=35% of first 20
+      let score = c.jitter * 2 + c.themeSpin + c.i / Math.max(1, reels.length);
+      score += (themeN.get(c.theme) ?? 0) * 3;
+      score += (queryN.get(c.query) ?? 0) * 6;
+      score += (creatorN.get(c.creator) ?? 0) * 5;
+      if (prev && prev.theme === c.theme) score += 8;
+      if (prev && prev.query === c.query) score += 12;
+      if (prev && c.creator && prev.creator === c.creator) score += 12;
+      if (c.taste && pos < 20) score += 1.5;
+      if (score < bestScore) { bestScore = score; best = k; }
+    }
+    if (best < 0) {
+      // Caps exhausted the pool (narrow seed): relax to the least
+      // repetitive remaining reel instead of the freshest, so a single
+      // theme cannot flood the tail of the first 20.
+      let fbScore = Infinity;
+      for (let k = 0; k < pool.length; k++) {
+        const c = pool[k];
+        let score = c.jitter + (queryN.get(c.query) ?? 0) * 6
+          + (themeN.get(c.theme) ?? 0) * 3 + (creatorN.get(c.creator) ?? 0) * 5
+          + (c.taste ? 40 : 0); // tastes stay a minority even when relaxing
+        if (prev && prev.query === c.query) score += 12;
+        if (score < fbScore) { fbScore = score; best = k; }
+      }
+    }
+    const [pick] = pool.splice(best, 1);
+    out.push(pick);
+    themeN.set(pick.theme, (themeN.get(pick.theme) ?? 0) + 1);
+    queryN.set(pick.query, (queryN.get(pick.query) ?? 0) + 1);
+    if (pick.creator) creatorN.set(pick.creator, (creatorN.get(pick.creator) ?? 0) + 1);
+    if (pick.taste) tasteN++;
+  }
+  return out.map((x) => x.r);
+}
+
 /** Insert reels in one batched statement, deduped by shortcode.
  *  Returns how many were new. */
 export async function insertReels(reels: DiscoverReel[]): Promise<number> {
@@ -65,13 +158,13 @@ export async function insertReels(reels: DiscoverReel[]): Promise<number> {
   return (inserted as unknown[]).length;
 }
 
-/** Newest-first discovery feed. Reads are read-only: the bundled seed
+/** Variety-ordered discovery feed (see varietyOrder). Reads are read-only: the bundled seed
  *  (lib/discover-seed.json, refreshed by the daily discovery cron) is
  *  merged in memory behind the Neon rows instead of being re-inserted
  *  on every GET. Without a database the seed itself is served, clearly
  *  flagged configured:false. */
 export async function listReels(limit = 200): Promise<{ configured: boolean; reels: DiscoverReel[] }> {
-  if (!dbConfigured()) return { configured: false, reels: [...SEED_REELS].reverse().slice(0, limit) };
+  if (!dbConfigured()) return { configured: false, reels: varietyOrder([...SEED_REELS].reverse()).slice(0, limit) };
   await ensureSchema();
   const q = sql();
   const rows = await q`
@@ -90,5 +183,5 @@ export async function listReels(limit = 200): Promise<{ configured: boolean; ree
   const seedExtras = (SEED_REELS.map((r) => cleanReel(r)).filter(Boolean) as DiscoverReel[])
     .filter((r) => !seen.has(r.shortcode))
     .reverse();
-  return { configured: true, reels: [...seedExtras, ...fromDb].slice(0, limit) };
+  return { configured: true, reels: varietyOrder([...seedExtras, ...fromDb]).slice(0, limit) };
 }
