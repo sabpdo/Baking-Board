@@ -2,8 +2,10 @@
  * Backfill recipe card images from each recipe's source page:
  * og:image / twitter:image (JSON-LD + hero <img> are handled at import
  * time in app/api/import/route.ts). Stores the image URL (hotlink,
- * credited on the card to the source host). Instagram CDN URLs are
- * signed and can expire — rerun this to refresh them.
+ * credited on the card to the source host). Bundled recipe photos were
+ * rehosted to Vercel Blob on Dec 28, 2026 (recipes/<id>.jpg in the
+ * baking-recipe-images store); do not rerun with --force or the stable
+ * Blob URLs will be replaced by expiring signed CDN URLs again.
  * Usage: node scripts/backfill-images.mjs [--force]
  */
 import { readFile, writeFile } from "node:fs/promises";
