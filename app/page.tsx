@@ -1204,11 +1204,11 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
     const c = counts[owner.id] ?? { followers: 0, likes: 0 };
     return (
       <div className="cookbook-social">
-        <button type="button" className={following ? "on" : ""} aria-pressed={following}
+        <button type="button" className={`follow-btn${following ? " on" : ""}`} aria-pressed={following}
           onClick={() => toggleList("followingCookbooks", owner.id, "follow")}>
           <Icon name="user" /> {following ? "Following" : "Follow"}{c.followers ? ` · ${c.followers}` : ""}
         </button>
-        <button type="button" className={liked ? "on" : ""} aria-pressed={liked}
+        <button type="button" className={`like-btn${liked ? " on" : ""}`} aria-pressed={liked}
           onClick={() => toggleList("likedCookbooks", owner.id, "like")}>
           <HeartIcon filled={liked} /> {liked ? "Liked" : "Like"}{c.likes ? ` · ${c.likes}` : ""}
         </button>
@@ -2009,7 +2009,7 @@ function Stars({ value }: { value: number }) {
 function HeartIcon({ filled = false }: { filled?: boolean }) {
   return (
     <svg className="heart-icon" viewBox="0 0 24 24" aria-hidden="true"
-      fill={filled ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.8">
+      fill={filled ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round">
       <path d="M12 20.5C7 16.5 3.5 13.2 3.5 9.6 3.5 6.9 5.5 5 8 5c1.7 0 3.2.9 4 2.2C12.8 5.9 14.3 5 16 5c2.5 0 4.5 1.9 4.5 4.6 0 3.6-3.5 6.9-8.5 10.9Z" />
     </svg>);
 }
@@ -4088,6 +4088,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
   // truly gone stay visible as such instead of silently vanishing.
   const [bakeSort, setBakeSort] = useState<"recent" | "rating">("recent");
   const [favOnly, setFavOnly] = useState(false);
+  const [showAllBakes, setShowAllBakes] = useState(false);
   const allBakes = Object.entries(me.done)
     .map(([id, date]) => ({ id: Number(id), date: String(date).slice(0, 10),
       recipe: recipes.find((x) => x.id === Number(id))
@@ -4261,7 +4262,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
             </div>)}
           {bakes.length ? (
             <ul className="account-bakes">
-              {bakes.map(({ id, date, recipe, stars, favorite }) => (
+              {(showAllBakes ? bakes : bakes.slice(0, 8)).map(({ id, date, recipe, stars, favorite }) => (
                 <li key={id}>
                   {recipe ? (
                     <button type="button" onClick={() => onOpen(recipe.id)}>
@@ -4284,6 +4285,10 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                 </li>
               ))}
             </ul>
+            {bakes.length > 8 && (
+              <button type="button" className="btn ghost small" aria-expanded={showAllBakes}
+                onClick={() => setShowAllBakes(!showAllBakes)}>
+                {showAllBakes ? "Show fewer" : `Show all ${bakes.length} bakes`}</button>)}
           ) : (
             <p className="account-empty">{favOnly && allBakes.length
               ? "None of your made recipes are favorites yet — tap Save on a recipe to favorite it."

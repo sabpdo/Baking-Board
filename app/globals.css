@@ -2617,3 +2617,51 @@ input.field-missing::placeholder,textarea.field-missing::placeholder{color:#b455
 .tools-box{border:1.5px dashed var(--line);border-radius:8px;padding:12px 16px;margin:14px 0}
 .tools-box h4{margin:0 0 8px;font-size:.95rem}
 .tools-box ul{margin:0;padding-left:18px;display:grid;gap:3px;color:#4c463c}
+
+/* Like button: heart turns tomato and pops; distinct from Follow */
+.cookbook-social .like-btn .heart-icon{width:18px;height:18px;color:var(--cocoa)}
+.cookbook-social .like-btn.on{background:#fdeee9;color:var(--tomato-dark,#b02a1e);
+  border-color:var(--tomato,#d93a2b);box-shadow:2px 2px 0 var(--tomato,#d93a2b)}
+.cookbook-social .like-btn.on .heart-icon{color:var(--tomato,#d93a2b);
+  animation:heart-pop .35s ease}
+@keyframes heart-pop{0%{transform:scale(.6)}55%{transform:scale(1.35)}100%{transform:scale(1)}}
+@media(prefers-reduced-motion:reduce){.cookbook-social .like-btn.on .heart-icon{animation:none}}
+/* Favorite badge on cards: clean circle, centered tomato heart */
+.card .badge.fav-badge{width:34px;height:34px;padding:0;border-radius:50%;
+  display:grid;place-items:center;transform:none;
+  background:rgba(250,246,238,.95);border:1.5px solid var(--card-ink,#241a12)}
+.card .badge.fav-badge .heart-icon{width:17px;height:17px;color:var(--tomato,#d93a2b);
+  vertical-align:0}
+/* Saved state in the recipe sheet */
+.icon-btn.faved .heart-icon{color:var(--tomato,#d93a2b)}
+
+/* Condensed profile page */
+.account-sheet{max-width:680px}
+.account-header{gap:14px;padding:14px 0 10px}
+.account-avatar{width:56px;height:56px;font-size:1.5rem}
+.account-id .eyebrow{display:none}
+.account-id h2{font-size:1.55rem}
+.account-sub{margin-top:3px;font-size:.92rem}
+.profile-photo-actions{margin:2px 0 10px;gap:8px}
+.profile-photo-actions .btn{min-height:38px;padding:6px 12px;font-size:.88rem}
+.account-stats{grid-template-columns:repeat(5,1fr)}
+.account-stat{padding:9px 8px}
+.account-stat dd{font-size:1.15rem}
+.account-stat dt{margin-top:2px;font-size:.64rem}
+.account-section{padding:16px 0 2px}
+.account-section-head{margin-bottom:8px}
+.account-section-head h3{font-size:1.12rem}
+.account-bakes button{padding:8px 2px;gap:10px}
+.account-bake-title{font-size:1rem}
+.bake-controls{margin:0 0 8px}
+.bake-photo-grid{grid-template-columns:repeat(auto-fill,minmax(min(120px,100%),1fr));gap:8px}
+.account-settings,.account-danger{margin-top:18px;padding-top:12px}
+@media(max-width:640px){
+  .account-avatar{width:52px;height:52px}
+  .account-stats{grid-template-columns:repeat(5,1fr)}
+  .account-stat{padding:8px 4px}
+  .account-stat+.account-stat{border-left:1px solid var(--line)}
+  .account-stat:nth-child(n+4){border-top:0}
+  .account-stat dd{font-size:1.02rem}
+  .account-bakes button{flex-direction:row;align-items:baseline}
+}
