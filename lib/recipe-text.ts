@@ -1,3 +1,5 @@
+import { extractTools } from "./recipe-tools.ts";
+
 /** Parse pasted/OCR'd recipe text into title, ingredients, method.
  *
  *  Heading handling (the "funny headings" fix): section subheadings
@@ -47,7 +49,8 @@ export function componentOfIngredientLine(line: string): string | null {
 
 export function parsePastedRecipe(text: string):
   { title: string; ingredients: string[]; method: string[];
-    components: string[]; ingredientComponents: (string | null)[] } {
+    components: string[]; ingredientComponents: (string | null)[];
+    tools: string[] } {
   const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
   const firstSection = lines.findIndex((l) => ING_HEADING.test(l) || STEP_HEADING.test(l));
   const titleLine = lines.slice(0, firstSection >= 0 ? firstSection : lines.length)
@@ -100,5 +103,6 @@ export function parsePastedRecipe(text: string):
   }
 
   const components = [...new Set(ingredientComponents.filter(Boolean) as string[])];
-  return { title, ingredients, method, components, ingredientComponents };
+  return { title, ingredients, method, components, ingredientComponents,
+    tools: extractTools({ lines, method }) };
 }

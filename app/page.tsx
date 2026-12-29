@@ -19,6 +19,7 @@ import { decodePhoto, renderForOcr, renderForVision } from "./photo-client";
 import { PdfImportError, isPdfFile, readPdf } from "./pdf-client";
 import { missingImportFields, type MissingField } from "@/lib/import-checks";
 import { componentOfIngredientLine, parsePastedRecipe as parsePasted } from "@/lib/recipe-text";
+import { groupVersions, sameItem, versionKey } from "@/lib/versions";
 
 /** Missing-field highlights for import review / recipe editing.
  *  Derived from the current draft, so filling a field clears it.
@@ -221,6 +222,9 @@ export default function Home() {
   const dbRef = useRef<ProfileDB | null>(null);
   const authRef = useRef({ cloud: false, loggedIn: false, meId: null as string | null });
   const lastLocalWriteRef = useRef<string | null>(null);
+  const refreshRef = useRef<(() => void) | null>(null);
+  const feedRefreshRef = useRef<(() => void) | null>(null);
+  const lastRefreshRef = useRef(0);
 
   useEffect(() => {
     Promise.all(["/data-a.json", "/data-b.json"].map((u) => fetch(u).then((r) => r.json())))
@@ -267,11 +271,18 @@ export default function Home() {
         }).catch(() => {});
       });
   }, []);
-  // Done extractor-queue recipes join the grid.
-  useEffect(() => { let live = true;
-    fetch("/api/extractor").then(r => r.json()).then(d => { if (live && d.configured) setExtracted(d.recipes ?? []); }).catch(() => {}).finally(() => { if (live) setExtractedReady(true); });
-    fetch("/api/discover").then(r => r.json()).then(d => { if (live && d.queue) setQueueStatus(d.queue); }).catch(() => {});
-    return () => { live = false; }; }, []);
+  // Done extractor-queue recipes join the grid. Refreshed on
+  // navigation and on a timer too — a long-lived tab used to show
+  // yesterday's queue until a manual reload.
+  const refreshFeeds = () => {
+    fetch("/api/extractor", { cache: "no-store" }).then(r => r.json())
+      .then(d => { if (d.configured) setExtracted(d.recipes ?? []); })
+      .catch(() => {}).finally(() => setExtractedReady(true));
+    fetch("/api/discover", { cache: "no-store" }).then(r => r.json())
+      .then(d => { if (d.queue) setQueueStatus(d.queue); }).catch(() => {});
+  };
+  feedRefreshRef.current = refreshFeeds;
+  useEffect(() => { refreshFeeds(); }, []); // eslint-disable-line
   useEffect(() => { dbRef.current = db;
     if (db) try { const raw = JSON.stringify(db);
       lastLocalWriteRef.current = raw; localStorage.setItem(KEY, raw);
@@ -314,25 +325,52 @@ export default function Home() {
         if (next.profiles?.length) setDb(next); } catch { /* ignore */ }
     };
     const refetch = async () => {
-      const id = cleanMine(); if (!id) return;
+      const { cloud: c, loggedIn: l, meId: id } = authRef.current;
+      if (!c) return;
+      // Logged in with an unsaved edit: never overwrite it. Guests
+      // and clean tabs always take the newest server copy, so other
+      // bakers' new reviews/photos show up without a reload.
+      if (l && !cleanMine()) return;
       try {
         const s = await (await fetch("/api/state", { cache: "no-store" })).json();
-        if (!s.configured || s.me?.id !== id || !s.profiles?.length) return;
-        const serverMine = (s.profiles as Profile[]).find((sp) => sp.id === id);
-        if (!serverMine || JSON.stringify(serverMine) === syncedRef.current) return;
-        if (!cleanMine()) return; // an edit landed while fetching
-        syncedRef.current = JSON.stringify(serverMine);
+        if (!s.configured || !s.profiles?.length) return;
+        if (l && s.me?.id !== id) return;
+        const serverMine = l
+          ? (s.profiles as Profile[]).find((sp) => sp.id === id) : undefined;
+        if (l && (!serverMine || JSON.stringify(serverMine) === syncedRef.current)) {
+          // My profile is current, but other bakers may not be.
+          setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) =>
+            p.id === id ? p
+              : (s.profiles as Profile[]).find((sp) => sp.id === p.id) ?? p) }));
+          return;
+        }
+        if (l && !cleanMine()) return; // an edit landed while fetching
+        if (serverMine) syncedRef.current = JSON.stringify(serverMine);
         setDb((prev) => prev && ({ ...prev, profiles: [
           ...(s.profiles as Profile[]),
           ...prev.profiles.filter((p) => !(s.profiles as Profile[]).some((sp) => sp.id === p.id)),
         ] }));
       } catch { /* offline: keep showing the local copy */ }
     };
-    const onVisible = () => { if (document.visibilityState === "visible") void refetch(); };
+    // Navigation and a 45s visible-tab timer refresh everything,
+    // throttled so rapid tab-hopping doesn't hammer the APIs.
+    const refreshAll = () => {
+      const now = Date.now();
+      if (now - lastRefreshRef.current < 10_000) return;
+      lastRefreshRef.current = now;
+      void refetch();
+      feedRefreshRef.current?.();
+    };
+    refreshRef.current = refreshAll;
+    const onVisible = () => { if (document.visibilityState === "visible") refreshAll(); };
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") refreshAll();
+    }, 45_000);
     window.addEventListener("storage", onStorage);
     window.addEventListener("focus", onVisible);
     document.addEventListener("visibilitychange", onVisible);
-    return () => { window.removeEventListener("storage", onStorage);
+    return () => { clearInterval(timer);
+      window.removeEventListener("storage", onStorage);
       window.removeEventListener("focus", onVisible);
       document.removeEventListener("visibilitychange", onVisible); };
   }, []);
@@ -460,9 +498,9 @@ export default function Home() {
       (!favOnly || me.favs.includes(r.id)) && (!doneOnly || me.done[r.id]) &&
       (!mineOnly || (me.imported ?? []).some((x) => x.id === r.id)) &&
       (!query || `${r.title} ${r.groupLabel ?? ""} ${r.creator} ${r.tags.join(" ")} ${r.summary}`.toLowerCase().includes(query)));
-    const m = new Map<string, Recipe[]>();
-    for (const r of list) { const k = r.groupLabel || r.title; m.set(k, [...(m.get(k) ?? []), r]); }
-    return [...m.values()];
+    // Versions only for the same exact item (see lib/versions):
+    // distinct bakes that share a broad label stay separate cards.
+    return groupVersions(list);
   }, [data, me, q, cat, tag, timeFilter, difficulty, favOnly, doneOnly, mineOnly, allRecipes, recipesOnly, techniques, view]);
 
   if (!data || !db || !me) return (<>
@@ -488,7 +526,7 @@ export default function Home() {
       if (mineOnly && !(me.imported ?? []).some((x) => x.id === r.id)) continue;
       if (query && !`${r.title} ${r.groupLabel ?? ""} ${r.creator} ${r.tags.join(" ")} ${r.summary}`
         .toLowerCase().includes(query)) continue;
-      keys.add(r.groupLabel || r.title);
+      keys.add(versionKey(r.title));
     }
     return keys.size;
   };
@@ -554,6 +592,7 @@ export default function Home() {
   // above the viewport and look like nothing happened.
   const goView = (v: typeof view) => {
     setView(v);
+    refreshRef.current?.(); // navigation never shows stale data
     // Double rAF: the hero shrinks on non-recipe views, so wait for
     // that layout before measuring where the toolbar lands.
     requestAnimationFrame(() => requestAnimationFrame(() =>
@@ -794,7 +833,7 @@ export default function Home() {
       <InstallPrompt />
       <footer><p>Baking Hub</p><button type="button" className="footer-how" onClick={() => setWelcomeOpen(true)}>How it works</button></footer>
 
-      {open && <RecipeModal key={open.id} recipe={open} variants={allRecipes.filter((r) => r.groupLabel && r.groupLabel === open.groupLabel)}
+      {open && <RecipeModal key={open.id} recipe={open} variants={allRecipes.filter((r) => sameItem(r, open))}
         me={me} db={db} pantry={pantry} updateMe={updateMe} loggedIn={loggedIn} onRequireLogin={requireLogin}
         onSwitch={setOpenId} backLabel={recipeBackLabel} onClose={closeRecipe} />}
       {sheet === "pantry" && <PantrySheet data={data} me={me} recipes={allRecipes} updateMe={updateMe}
@@ -1091,7 +1130,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
     if (!loggedIn) { onRequireLogin(); return; }
     if (me.favs.includes(recipe.id)) { showToast("Already saved in your book"); return; }
     updateMe((p) => ({ ...p, favs: [...new Set([...p.favs, recipe.id])] }));
-    showToast(`Saved ${recipe.groupLabel || recipe.title} to your book`);
+    showToast(`Saved ${recipe.title} to your book`);
   };
   // IG-style avatar: gradient ring, photo if the baker added one,
   // otherwise their initial. Public bits only, as everywhere here.
@@ -1153,19 +1192,19 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
             {entries.map(({ recipe, rating, photos }) => (
               <div key={recipe.id} className="baker-tile">
                 <button type="button" className="baker-tile-main" onClick={() => onOpen(recipe.id)}
-                  aria-label={`${recipe.groupLabel || recipe.title}${rating?.stars ? `, rated ${rating.stars} of 5` : ""}`}>
+                  aria-label={`${recipe.title}${rating?.stars ? `, rated ${rating.stars} of 5` : ""}`}>
                   {photos[0] || recipe.imageUrl
                     ? <SafeImage src={photos[0] ?? recipe.imageUrl!} label={recipe.title} loading="lazy" />
                     : <span className="media-initial">{recipe.title.charAt(0)}</span>}
                   <span className="baker-tile-meta">
-                    <strong>{recipe.groupLabel || recipe.title}</strong>
+                    <strong>{recipe.title}</strong>
                     {rating?.stars ? <span aria-hidden="true">{"★".repeat(rating.stars)}</span> : null}
                   </span>
                 </button>
                 <button type="button" className="baker-tile-save" onClick={() => saveRecipe(recipe)}
                   aria-label={me.favs.includes(recipe.id)
-                    ? `${recipe.groupLabel || recipe.title} is saved in your book`
-                    : `Save ${recipe.groupLabel || recipe.title} to my book`}>
+                    ? `${recipe.title} is saved in your book`
+                    : `Save ${recipe.title} to my book`}>
                   <Icon name={me.favs.includes(recipe.id) ? "check" : "bookmark"}
                     filled={me.favs.includes(recipe.id)} />
                 </button>
@@ -1177,7 +1216,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
               {reviewed.map(({ recipe, rating }) => (
                 <button key={recipe.id} type="button" className="baker-review"
                   onClick={() => onOpen(recipe.id)}>
-                  <strong>{recipe.groupLabel || recipe.title}</strong>
+                  <strong>{recipe.title}</strong>
                   {rating?.stars ? <span className="discover-stars"
                     aria-label={`${rating.stars} out of 5 stars`}>
                     {"★".repeat(rating.stars)}{"☆".repeat(5 - rating.stars)}</span> : null}
@@ -1235,7 +1274,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
                 <span className="discover-entry-text">
                   <span className="feed-owner">
                     {bakerAvatar(owner)} {owner.name} baked</span>
-                  <strong>{recipe.groupLabel || recipe.title}</strong>
+                  <strong>{recipe.title}</strong>
                   {rating?.stars ? <span className="discover-stars" aria-label={`${rating.stars} out of 5 stars`}>
                     {"★".repeat(rating.stars)}{"☆".repeat(5 - rating.stars)}</span> : null}
                   {rating?.review?.trim() && <span className="discover-review">“{rating.review.trim()}”</span>}
@@ -1405,7 +1444,7 @@ function WatchFeed({ query, saved, onOpen, addState, onAdd, loggedIn, me, update
         shortcode: String(r.id),
         url: code ? `https://www.instagram.com/reel/${code}/` : (r.sourceUrl ?? ""),
         embedUrl: code ? `https://www.instagram.com/reel/${code}/embed/` : "",
-        title: r.groupLabel || r.title,
+        title: r.title,
         creator: r.creator, caption: r.summary, thumbnailUrl: r.imageUrl ?? null,
         searchQuery: r.category,
       };
@@ -1810,7 +1849,7 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
             <div className="use-up-grid">
               {picks.map(({ recipe: r, matched, missing, expiring }) => (
                 <button key={r.id} type="button" className="use-up-card" onClick={() => onOpen(r.id)}>
-                  <span className="use-up-title">{r.groupLabel || r.title}</span>
+                  <span className="use-up-title">{r.title}</span>
                   <span className="use-up-meta">Uses {matched.length} from your pantry
                     {" · "}uses up {expiring.join(", ")}</span>
                   <span className="use-up-missing">{missing.length
@@ -1973,8 +2012,7 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
       </div>
       <div className="body card-body-slim">
         <h3>{r.title}</h3>
-        <p className="meta card-meta-min">{group.length > 1 && r.groupLabel &&
-          r.groupLabel.toLowerCase() !== r.category.toLowerCase() ? `${r.groupLabel} · ` : ""}{r.creator}
+        <p className="meta card-meta-min">{r.creator}
           {time?.label ? ` · ${time.label}` : ""} · {difficultyOf(r)}
           {rating ? ` · ${rating.avg.toFixed(1)} stars` : ""}</p>
       </div>
@@ -2054,18 +2092,19 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
   const [recipeEdit, setRecipeEdit] = useState(false);
   const [editDraft, setEditDraft] = useState<null | {
     title: string; summary: string; ingredients: string; method: string;
-    timeText: string; yieldText: string; imageUrl: string | null }>(null);
+    timeText: string; yieldText: string; imageUrl: string | null; tools: string }>(null);
   const openRecipeEditor = () => {
     setEditDraft({ title: r.title, summary: r.summary ?? "",
       ingredients: r.ingredients.join("\n"), method: r.method.join("\n"),
       timeText: r.timeText ?? "", yieldText: r.yieldText ?? "",
-      imageUrl: r.imageUrl ?? null });
+      imageUrl: r.imageUrl ?? null, tools: (r.tools ?? []).join("\n") });
     setRecipeEdit(true);
   };
   const editDirty = Boolean(editDraft) && JSON.stringify(editDraft) !== JSON.stringify({
     title: r.title, summary: r.summary ?? "", ingredients: r.ingredients.join("\n"),
     method: r.method.join("\n"), timeText: r.timeText ?? "",
-    yieldText: r.yieldText ?? "", imageUrl: r.imageUrl ?? null });
+    yieldText: r.yieldText ?? "", imageUrl: r.imageUrl ?? null,
+    tools: (r.tools ?? []).join("\n") });
   const [confirmEditDiscard, setConfirmEditDiscard] = useState(false);
   const resetRecipeEdit = () => { openRecipeEditor(); setConfirmEditDiscard(false); };
   const saveRecipeEdit = () => {
@@ -2079,6 +2118,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
       timeText: editDraft.timeText.trim() || null,
       yieldText: editDraft.yieldText.trim() || null,
       imageUrl: editDraft.imageUrl,
+      tools: editDraft.tools.split("\n").map((l) => l.trim()).filter(Boolean),
     }) }));
     setRecipeEdit(false);
   };
@@ -2323,6 +2363,11 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                 </label>
               </li></Fragment>); })}
           </ul>
+          {r.tools && r.tools.length > 0 && (
+            <section className="tools-box" aria-label="Special tools and pans">
+              <h4>Special tools &amp; pans</h4>
+              <ul>{r.tools.map((t) => <li key={t}>{t}</li>)}</ul>
+            </section>)}
           <div className={`need-box${miss.length ? "" : " ok"}`}>
             {miss.length
               ? <><b>Your grocery list</b><span>{miss.join(", ")}</span>
@@ -2537,6 +2582,10 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
             <label className="field-label">Method (one step per line)
               <textarea rows={7} className={missingClass(missingImportFields(editDraft), "method")} value={editDraft.method}
                 onChange={(e) => setEditDraft({ ...editDraft, method: e.target.value })} /></label>
+            <label className="field-label">Special tools &amp; pans (optional, one per line)
+              <textarea rows={2} value={editDraft.tools}
+                placeholder="Only if the recipe needs something special"
+                onChange={(e) => setEditDraft({ ...editDraft, tools: e.target.value })} /></label>
             {editDraft.imageUrl ? (
               <div className="draft-photo">
                 {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -3034,7 +3083,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
   const [dragId, setDragId] = useState<string | null>(null);
   const [draft, setDraft] = useState<null | { title: string; creator: string; summary: string;
     ingredients: string; method: string; imageUrl: string | null; sourceUrl: string | null;
-    timeText: string | null; yieldText: string | null }>(null);
+    timeText: string | null; yieldText: string | null; tools?: string }>(null);
   // A guest's draft survives the login prompt (and a refresh): it is kept
   // on this device until it is saved to an account or replaced.
   const draftRestored = useRef(false);
@@ -3078,6 +3127,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
         const { timeText, yieldText } = labeledTimeYield(result.text);
         setDraft({ title: p.title, creator: "PDF import", summary: "",
           ingredients: p.ingredients.join("\n"), method: p.method.join("\n"),
+          tools: p.tools.join("\n"),
           imageUrl: null, sourceUrl: null, timeText, yieldText });
         setStatus(`Read ${result.pageCount} page${result.pageCount === 1 ? "" : "s"} from the PDF — ` +
           "check it over below. Anything the PDF didn't show is highlighted, not guessed.");
@@ -3214,6 +3264,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
       const { timeText, yieldText } = labeledTimeYield(text);
       setDraft({ title: p.title, creator: "Photo import", summary: "",
         ingredients: p.ingredients.join("\n"), method: p.method.join("\n"),
+          tools: p.tools.join("\n"),
         imageUrl: null, sourceUrl: null, timeText, yieldText });
       setStatus("Read on this device — check every amount against your photos above, then save. " +
         "Anything the photo didn't show was left blank, not guessed.");
@@ -3323,6 +3374,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
       setDraft({ title: r.title, creator: r.creator, summary: r.summary ?? "",
         ingredients: (r.ingredients.length ? r.ingredients : parsed?.ingredients ?? []).join("\n"),
         method: (r.method.length ? r.method : parsed?.method ?? []).join("\n"),
+        tools: (r.tools?.length ? r.tools : parsed?.tools ?? []).join("\n"),
         imageUrl: r.imageUrl, sourceUrl: r.sourceUrl, timeText: r.timeText, yieldText: r.yieldText });
       setStatus(d.structured ? "Found the recipe — check it over, then save."
         : "No structured recipe on that page — I prefilled what I could; edit before saving.");
@@ -3333,6 +3385,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
     const p = parsePasted(paste);
     setDraft({ title: p.title, creator: "Imported by " + me.name, summary: "",
       ingredients: p.ingredients.join("\n"), method: p.method.join("\n"),
+          tools: p.tools.join("\n"),
       imageUrl: null, sourceUrl: url || null, timeText: null, yieldText: null });
     setStatus("Parsed — check it over, then save.");
   };
@@ -3356,6 +3409,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
       sourceUrl: draft.sourceUrl, embedUrl: null, featured: false,
       groupLabel: null, variantNote: null, extractionSource: "import", sortOrder: 999,
       imageUrl: draft.imageUrl, imported: true,
+      tools: (draft.tools ?? "").split("\n").map((l) => l.trim()).filter(Boolean),
     };
     updateMe((p) => ({ ...p, imported: [...(p.imported ?? []), recipe],
       ratings: importStars > 0
@@ -3495,6 +3549,9 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
           <label>Method (one step per line)<textarea rows={8} className={missingClass(missing, "method")}
             value={draft.method}
             onChange={(e) => setDraft({ ...draft, method: e.target.value })} /></label>
+          <label>Special tools &amp; pans (optional, one per line)<textarea rows={2}
+            value={draft.tools ?? ""} placeholder="Only if the recipe needs something special — e.g. 9-inch springform pan"
+            onChange={(e) => setDraft({ ...draft, tools: e.target.value })} /></label>
           <div className="import-rate">
             <span>Rate it now (optional)</span>
             <StarPicker value={importStars} onChange={setImportStars} />
@@ -3711,7 +3768,7 @@ function PantrySheet({ data, me, recipes, updateMe, onClose, onOpen, backLabel }
           <div className="use-up-grid">
             {picks.map(({ recipe: r, matched, missing, expiring }) => (
               <button key={r.id} type="button" className="use-up-card" onClick={() => onOpen(r.id)}>
-                <span className="use-up-title">{r.groupLabel || r.title}</span>
+                <span className="use-up-title">{r.title}</span>
                 <span className="use-up-meta">Uses {matched.length} of {matched.length + missing.length} ingredients from your pantry
                   {expiring.length ? ` · uses up ${expiring.join(", ")}` : ""}</span>
                 <span className="use-up-missing">{missing.length
@@ -3911,7 +3968,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
       const recipe = recipes.find((x) => x.id === id)
         ?? data.recipes.find((x) => x.id === id);
       out.push({ src: srcUrl, recipeId: id,
-        title: recipe?.groupLabel || recipe?.title || "A recipe no longer in the book",
+        title: recipe?.title || "A recipe no longer in the book",
         date: me.done[id] ? String(me.done[id]).slice(0, 10) : null,
         stars: me.ratings[id]?.stars ?? 0,
         review: me.ratings[id]?.review?.trim() ?? "" });
@@ -4189,7 +4246,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
             {favorites.map((recipe) => (
               <li key={recipe.id}>
                 <button type="button" onClick={() => onOpen(recipe.id)}>
-                  <span className="account-bake-title">{recipe.groupLabel || recipe.title}</span>
+                  <span className="account-bake-title">{recipe.title}</span>
                   <span className="account-bake-meta">
                     {recipe.imported && <span className="kind-chip kind-imported">Imported</span>}
                     {me.done[recipe.id]
@@ -4211,7 +4268,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
             {recommended.map(({ recipe, because }) => (
               <li key={recipe.id}>
                 <button type="button" onClick={() => onOpen(recipe.id)}>
-                  <span className="account-bake-title">{recipe.groupLabel || recipe.title}</span>
+                  <span className="account-bake-title">{recipe.title}</span>
                   <span className="account-bake-meta">{because}</span>
                 </button>
               </li>))}
@@ -4409,7 +4466,7 @@ function GlobalSearch({ recipes, techniques, ideas, onClose, onOpenRecipe, onWat
   const recipeHits: SearchHit[] = recipes
     .filter((r) => match(r.title, r.creator, r.category, r.tags.join(" "), r.summary, r.ingredients.join(" ")))
     .slice(0, query ? 8 : 5)
-    .map((r) => ({ key: `r${r.id}`, title: r.groupLabel || r.title,
+    .map((r) => ({ key: `r${r.id}`, title: r.title,
       sub: [r.creator, cardTime(r.timeText).label, difficultyOf(r)].filter(Boolean).join(" · "),
       img: r.imageUrl ?? null, act: () => onOpenRecipe(r.id) }));
   const techniqueHits: SearchHit[] = techniques
@@ -4421,7 +4478,7 @@ function GlobalSearch({ recipes, techniques, ideas, onClose, onOpenRecipe, onWat
     .filter((r) => (r.embedUrl || r.sourceUrl?.includes("instagram.com")) &&
       match(r.title, r.creator, r.tags.join(" ")))
     .slice(0, 4)
-    .map((r) => ({ key: `s${r.id}`, title: r.groupLabel || r.title,
+    .map((r) => ({ key: `s${r.id}`, title: r.title,
       sub: `${r.creator} · in your book`, img: r.imageUrl ?? null,
       act: () => onOpenRecipe(r.id) }));
   const discoverHits: SearchHit[] = reels
@@ -4568,7 +4625,7 @@ function CookbookSheet({ recipes, me, loggedIn, onClose, backLabel }: {
                   : <span className="media-initial">{r.title.charAt(0)}</span>}
               </span>
               <span className="cookbook-item-text">
-                <span>{r.groupLabel || r.title}</span>
+                <span>{r.title}</span>
                 <span className="meta">{[r.creator, cardTime(r.timeText).label, difficultyOf(r)].filter(Boolean).join(" · ")}</span>
               </span>
             </label>

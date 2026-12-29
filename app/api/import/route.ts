@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { methodFromInstructions, sectionNames, segmentIngredients } from "@/lib/import-sections";
+import { extractTools } from "@/lib/recipe-tools";
 export const dynamic = "force-dynamic";
 
 /** Import a recipe from a URL: server-fetch the page, prefer JSON-LD
@@ -133,7 +134,9 @@ export async function POST(req: Request) {
         return (m && m[0].length >= 20 ? m[0] : t.slice(0, 140))
           .replace(/\b(pillowy|fragrant|silky|decadent|luscious|heavenly|dreamy|irresistible|delicious|amazing|ultimate|perfect)\s+/gi, "")
           .replace(/\s+([,.])/g, "$1").trim(); })(),
-      ingredients, method, imageUrl: image, imageCredit: u.hostname.replace(/^www\./, ""),
+      ingredients, method,
+      tools: extractTools({ lines, method, structured: ld?.tool ?? ld?.tools }),
+      imageUrl: image, imageCredit: u.hostname.replace(/^www\./, ""),
       timeText: labelledDuration(ld?.totalTime, "total")
         ?? labelledDuration(ld?.cookTime, "bake")
         ?? labelledDuration(ld?.prepTime, "prep"),

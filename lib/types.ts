@@ -13,6 +13,8 @@ export interface Recipe {
   groupLabel: string | null; variantNote: string | null;
   extractionSource: string | null; sortOrder: number;
   imageUrl?: string | null; imported?: boolean;
+  /** Optional special tools & pans, only when the source names them. */
+  tools?: string[];
 }
 export interface Idea { id: number; title: string; creator: string; summary: string; tags: string[]; sourceUrl: string | null; embedUrl: string | null; imageUrl?: string | null; imageCredit?: string | null }
 export interface BoardData { recipes: Recipe[]; ideas: Idea[]; pantry: string[]; exportedAt?: string }
