@@ -2048,6 +2048,7 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
         {(r.imported || r.category.toLowerCase() === "imported")
           ? <span className="badge imported-badge">Imported</span>
           : <span className="badge">{r.category}</span>}
+        <span className="badge-stack">
         {group.length > 1 && <span className="badge versions"
           title={`${group.length} takes on this bake, grouped into one card. Open it to switch between them.`}>
           <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"
@@ -2056,6 +2057,7 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
           </svg>{group.length} versions</span>}
         {me.done[r.id] && <span className="badge done-badge"><Icon name="check" /> Made it</span>}
         {me.favs.includes(r.id) && <span className="badge fav-badge" aria-label="Favorite"><HeartIcon filled /></span>}
+        </span>
         {r.imageUrl && r.sourceUrl && (
           <span className="image-credit">Photo: {(() => { try { return new URL(r.sourceUrl).hostname.replace(/^www\./, ""); } catch { return r.creator; } })()}</span>)}
         <span className="media-fade" aria-hidden="true" />
@@ -2400,27 +2402,42 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
             {" · "}{miss.length} on your grocery list
             <button onClick={() => saveChecked(new Set(detail.map((d, i) => ingKey(d, i))))}>I have everything</button>
             <button onClick={() => saveChecked(new Set())}>reset</button></p>
-          <ul className="ingredients">
-            {detail.map((ing, i) => { const d = displayIngredient(ing.name);
+          {(() => {
+            // Component boxes: cake / soak / frosting each get their
+            // own box when extraction segmented the recipe.
+            const groups: { comp: string | null; rows: { ing: typeof detail[number]; i: number }[] }[] = [];
+            detail.forEach((ing, i) => {
+              const comp = detailComponent(ing);
+              const last = groups[groups.length - 1];
+              if (last && last.comp === comp) last.rows.push({ ing, i });
+              else groups.push({ comp, rows: [{ ing, i }] });
+            });
+            const hasComponents = groups.some((g) => g.comp);
+            const row = ({ ing, i }: { ing: typeof detail[number]; i: number }) => {
+              const d = displayIngredient(ing.name);
               const amt = ing.amount ? scaleAmount(ing.amount, scale) : null;
               const comp = detailComponent(ing);
-              const prevComp = i > 0 ? detailComponent(detail[i - 1]) : null;
-              const hasComponents = detail.some((x) => detailComponent(x));
               const key = ingKey(ing, i);
-              return (<Fragment key={i}>
-              {hasComponents && comp !== prevComp && (
-                <li key={`h-${i}`} className="ingredient-group" aria-hidden="true">
-                  {comp ? `For the ${comp}` : "Main"}</li>)}
-              <li key={i} className={checked.has(key) ? "done" : ""}>
-                <label>
-                  <input type="checkbox" checked={checked.has(key)}
-                    aria-label={`I have ${displayIngredient(ing.name).name}${comp ? ` for the ${comp}` : ""}`}
-                    onChange={() => toggleIngredient(key)} />
-                  <span>{amt && <span className="amt">{metric ? toMetric(amt) : amt} </span>}
-                    {d.name}{d.note && <span className="note">, {d.note}</span>}</span>
-                </label>
-              </li></Fragment>); })}
-          </ul>
+              return (
+                <li key={i} className={checked.has(key) ? "done" : ""}>
+                  <label>
+                    <input type="checkbox" checked={checked.has(key)}
+                      aria-label={`I have ${d.name}${comp ? ` for the ${comp}` : ""}`}
+                      onChange={() => toggleIngredient(key)} />
+                    <span>{amt && <span className="amt">{metric ? toMetric(amt) : amt} </span>}
+                      {d.name}{d.note && <span className="note">, {d.note}</span>}</span>
+                  </label>
+                </li>);
+            };
+            if (!hasComponents)
+              return <ul className="ingredients">{groups.flatMap((g) => g.rows.map(row))}</ul>;
+            return groups.map((g, gi) => (
+              <section key={gi} className="component-box"
+                aria-label={g.comp ? `For the ${g.comp}` : "Main ingredients"}>
+                <h4>{g.comp ? `For the ${g.comp}` : "Main"}</h4>
+                <ul className="ingredients">{g.rows.map(row)}</ul>
+              </section>));
+          })()}
           {r.tools && r.tools.length > 0 && (
             <section className="tools-box" aria-label="Special tools and pans">
               <h4>Special tools &amp; pans</h4>
@@ -2459,15 +2476,43 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
               <button className="icon-btn" onClick={() => setBaking(true)}>Baking mode from here</button>
               <button className="icon-btn" onClick={() => setActiveStep(null)}>Show all</button>
             </div>)}
-          <ol className={`method${activeStep !== null ? " focusing" : ""}`}>
-            {r.method.map((s, i) => (
+          {(() => {
+            // Method steps segmented by component ("For the Earl Grey
+            // Cake: preheat…") render in matching component boxes.
+            const compOf = (step: string) => {
+              const m = step.match(/^For the ([^:]{2,60}):\s*/i);
+              return m ? { comp: m[1].trim(), text: step.slice(m[0].length) }
+                : { comp: null as string | null, text: step };
+            };
+            const groups: { comp: string | null; rows: { text: string; raw: string; i: number }[] }[] = [];
+            r.method.forEach((raw, i) => {
+              const { comp, text } = compOf(raw);
+              const last = groups[groups.length - 1];
+              // Untagged steps continue the current component.
+              const effective = comp ?? last?.comp ?? null;
+              if (last && last.comp === effective) last.rows.push({ text, raw, i });
+              else groups.push({ comp: effective, rows: [{ text, raw, i }] });
+            });
+            const stepLi = ({ text, raw, i }: { text: string; raw: string; i: number }) => (
               <li key={i} tabIndex={0} role="button" aria-pressed={activeStep === i}
                 className={activeStep === i ? "active" : ""}
                 onClick={() => setActiveStep(activeStep === i ? null : i)}
                 onKeyDown={(e) => { if (e.key === "Enter") setActiveStep(activeStep === i ? null : i); }}>
-                <StepText text={scaleMethodText(s, scale)} onTimer={(sec, _label, low, high) =>
-                  startModalTimer(sec, timerLabelForStep(s, i), low, high)} /></li>))}
-          </ol>
+                <StepText text={scaleMethodText(text, scale)} onTimer={(sec, _label, low, high) =>
+                  startModalTimer(sec, timerLabelForStep(raw, i), low, high)} /></li>);
+            if (!groups.some((g) => g.comp))
+              return <ol className={`method${activeStep !== null ? " focusing" : ""}`}>
+                {groups.flatMap((g) => g.rows.map(stepLi))}</ol>;
+            return groups.map((g, gi) => (
+              <section key={gi} className="component-box method-box"
+                aria-label={g.comp ? `For the ${g.comp}` : "Method"}>
+                {g.comp && <h4>For the {g.comp}</h4>}
+                <ol className={`method${activeStep !== null ? " focusing" : ""}`}
+                  start={g.rows[0].i + 1}>
+                  {g.rows.map(stepLi)}
+                </ol>
+              </section>));
+          })()}
           {r.notes && (
             <section className="notes-box" aria-label="Notes">
               <h4>Notes</h4><p>{r.notes}</p>

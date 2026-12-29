@@ -2687,3 +2687,15 @@ input.field-missing::placeholder,textarea.field-missing::placeholder{color:#b455
 .personal-photo-list{display:flex;gap:10px;flex-wrap:wrap;list-style:none;padding:0;margin:0}
 .personal-photo-list li{display:grid;gap:4px;justify-items:center}
 .personal-photo-list img{width:84px;height:84px;object-fit:cover;border-radius:10px}
+
+/* Badge stack: right-side badges flow in a column, no fixed offsets
+   that gap or overlap when only some badges are present. */
+.badge-stack{position:absolute;top:12px;right:12px;z-index:3;display:flex;
+  flex-direction:column;align-items:flex-end;gap:6px;pointer-events:none}
+.card .badge-stack .badge{position:static;top:auto;right:auto;left:auto;margin:0}
+/* Component boxes (cake / soak / frosting) */
+.component-box{border:1.5px solid var(--line,#e3d5c0);border-radius:14px;
+  padding:10px 14px 6px;margin:0 0 12px;background:rgba(255,252,245,.55)}
+.component-box h4{margin:2px 0 8px;font-size:.95rem;letter-spacing:.01em}
+.component-box .ingredients{margin:0}
+.component-box.method-box{padding-bottom:2px}
