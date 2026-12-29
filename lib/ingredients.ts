@@ -97,13 +97,17 @@ export function cleanAmount(amount: string | null): string {
 
 /** Singular/plural pairs for units and yield nouns. */
 const PLURALS: Record<string, string> = {
-  cup: "cups", ounce: "ounces", pound: "pounds", gram: "grams",
+  cup: "cups", tablespoon: "tablespoons", teaspoon: "teaspoons",
+  ounce: "ounces", pound: "pounds", gram: "grams",
   kilogram: "kilograms", liter: "liters", litre: "litres",
   pinch: "pinches", clove: "cloves", can: "cans", stick: "sticks",
   egg: "eggs", cookie: "cookies", brownie: "brownies", muffin: "muffins",
   cupcake: "cupcakes", slice: "slices", serving: "servings", loaf: "loaves",
   bun: "buns", roll: "rolls", tart: "tarts", cake: "cakes", pie: "pies",
   bar: "bars", ball: "balls", piece: "pieces", person: "people",
+  square: "squares", portion: "portions", round: "rounds",
+  disk: "disks", disc: "discs", log: "logs", mound: "mounds",
+  scoop: "scoops", dollop: "dollops", patty: "patties",
 };
 const SINGULARS: Record<string, string> = Object.fromEntries(
   Object.entries(PLURALS).map(([one, many]) => [many, one]));
@@ -170,6 +174,12 @@ const METHOD_UNITS = [
   "pounds?", "lbs?", "grams?", "g", "kilograms?", "kg", "milliliters?",
   "ml", "liters?", "litres?", "pinches", "pinch", "cloves?", "cans?",
   "sticks?", "eggs?",
+  // Piece counts written in the method scale with the batch:
+  // "divide into 12 balls", "cut into 16 squares", "roll 24 pieces".
+  "balls?", "pieces?", "squares?", "portions?", "rounds?", "disks?",
+  "discs?", "logs?", "mounds?", "scoops?", "dollops?", "patties",
+  "cookies?", "brownies?", "muffins?", "cupcakes?", "slices?",
+  "servings?", "buns?", "rolls?", "tarts?", "cakes?", "pies?", "bars?",
 ].join("|");
 /** Scale ingredient amounts written inside method steps:
  *  "add ½ cup sugar" x2 -> "add 1 cup sugar". Proportions ("half the
@@ -177,12 +187,21 @@ const METHOD_UNITS = [
  *  no ingredient unit after the number, so they stay put. */
 export function scaleMethodText(text: string, factor: number): string {
   if (factor === 1) return text;
+  // One pass, ranges included ("1–2 tbsp", "12-14 cookies"), so a
+  // range end is never scaled a second time as a lone amount.
   const re = new RegExp(
-    `(?:${NUMBER_RE.source})(\\s+(?:${METHOD_UNITS})\\b)`, "gi");
+    `(?:${NUMBER_RE.source})(?:\\s*[-–—]\\s*(?:${NUMBER_RE.source}))?(\\s*(?:${METHOD_UNITS})\\b)`, "gi");
   return text.replace(re, (m, ...args) => {
-    const groups = args.slice(0, 8) as (string | undefined)[];
-    const unit = (args[8] as string).trim();
-    const value = numberValue(m, groups) * factor;
-    return `${formatNumber(value)} ${agree(unit, value)}`;
+    const g1 = args.slice(0, 8) as (string | undefined)[];
+    const g2 = args.slice(8, 16) as (string | undefined)[];
+    const unit = (args[16] as string).trim();
+    const lo = numberValue(m, g1) * factor;
+    if (!/[-–—]/.test(m))
+      return `${formatNumber(lo)} ${agree(unit, lo)}`;
+    // Decimal second end has no fraction groups; read it after the dash.
+    const hi = (g2.some((g) => g !== undefined)
+      ? numberValue(m, g2)
+      : parseFloat(m.split(/[-–—]/)[1] ?? "")) * factor;
+    return `${formatNumber(lo)}–${formatNumber(hi)} ${agree(unit, hi)}`;
   });
 }

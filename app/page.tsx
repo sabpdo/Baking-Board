@@ -1692,7 +1692,7 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
         <h3>{r.title}</h3>
         <p className="meta card-meta-min">{group.length > 1 && r.groupLabel &&
           r.groupLabel.toLowerCase() !== r.category.toLowerCase() ? `${r.groupLabel} · ` : ""}{r.creator}
-          {time ? ` · ${time.label}` : ""} · {difficultyOf(r)}
+          {time?.label ? ` · ${time.label}` : ""} · {difficultyOf(r)}
           {rating ? ` · ${rating.avg.toFixed(1)} stars` : ""}</p>
       </div>
     </article>
@@ -1733,10 +1733,19 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
   const detail0 = r.ingredientsDetail?.length ? r.ingredientsDetail
     : r.ingredients.map((name) => ({ amount: null, name }));
   const [checked, setChecked] = useState<Set<string>>(() => {
+    // Guests always start with nothing checked. Saved ticks belong to
+    // the logged-in baker only (the API never sends another baker's).
+    if (!loggedIn) return new Set<string>();
     const saved = me.checkedIngredients?.[r.id];
     if (saved) return new Set(saved);
-    const missing = new Set(missingIngredients(r.ingredients, pantry));
-    return new Set(detail0.map((d) => cleanIngredient(d.name)).filter((n) => n && !missing.has(n)));
+    // First open: pre-check only what is actually in my pantry, matched
+    // against the detail names shown. (Matching against r.ingredients
+    // was wrong for imported recipes, whose ingredient strings carry
+    // amounts — "125 gr flour" never matched "flour", so everything
+    // fell through as checked: Salted Egg Yolk Cookies opened 11/12.)
+    const pantryClean = [...pantry].map(cleanIngredient).filter(Boolean);
+    return new Set(detail0.map((d) => cleanIngredient(d.name))
+      .filter((n) => n && pantryClean.some((pc) => n.includes(pc) || pc.includes(n))));
   });
   const { openTimer } = useTimers();
   useKeepAwake(true); // recipe open: phone stays awake while baking
@@ -2237,7 +2246,7 @@ function BakingMode({ recipe: r, ingredients, scale, metric, onExit, initialStep
     startNamed(mins * 60, label ?? `Step ${step + 1}`);
   const speak = () => speakText(`Step ${step + 1}. ${stepText}`, rate);
   const go = (n: number) => { const next = Math.max(0, Math.min(total - 1, n)); setStep(next);
-    if (autoRead) speakText(`Step ${next + 1}. ${r.method[next]}`, rate); else stopSpeaking(); };
+    if (autoRead) speakText(`Step ${next + 1}. ${scaleMethodText(r.method[next] ?? "", scale)}`, rate); else stopSpeaking(); };
   const amountOf = (ing: { amount: string | null; name: string }) =>
     ing.amount ? (metric ? toMetric(scaleAmount(ing.amount, scale))
       : scaleAmount(ing.amount, scale)) : null;

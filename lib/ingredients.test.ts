@@ -49,3 +49,26 @@ test("method amounts scale; proportions, times, temps do not", () => {
   assert.equal(scaleMethodText("Pour in ¾ cup milk.", 2),
     "Pour in 1½ cups milk.");
 });
+
+test("tablespoon/teaspoon plurals agree", () => {
+  assert.equal(scaleAmount("1 tablespoon", 2), "2 tablespoons");
+  assert.equal(scaleAmount("2 tablespoons", 0.5), "1 tablespoon");
+  assert.equal(scaleAmount("1 teaspoon", 3), "3 teaspoons");
+  assert.equal(scaleMethodText("Add 1 tablespoon oil.", 2), "Add 2 tablespoons oil.");
+  assert.equal(scaleMethodText("Add 2 tablespoons oil.", 0.5), "Add 1 tablespoon oil.");
+});
+
+test("method piece counts scale", () => {
+  assert.equal(scaleMethodText("Divide into 12 balls and roll 24 pieces.", 2),
+    "Divide into 24 balls and roll 48 pieces.");
+  assert.equal(scaleMethodText("Cut into 16 squares.", 0.5), "Cut into 8 squares.");
+  assert.equal(scaleMethodText("Shape into 12 rounds, bake 12 minutes.", 3),
+    "Shape into 36 rounds, bake 12 minutes.");
+});
+
+test("method ranges and no-space units scale once", () => {
+  assert.equal(scaleMethodText("Add 1–2 tbsp water.", 2), "Add 2–4 tbsp water.");
+  assert.equal(scaleMethodText("Makes 12-14 cookies.", 2), "Makes 24–28 cookies.");
+  assert.equal(scaleMethodText("Whisk 100g flour with 2tbsp sugar.", 2),
+    "Whisk 200 g flour with 4 tbsp sugar.");
+});
