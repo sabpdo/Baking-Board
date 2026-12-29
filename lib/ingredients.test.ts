@@ -72,3 +72,21 @@ test("method ranges and no-space units scale once", () => {
   assert.equal(scaleMethodText("Whisk 100g flour with 2tbsp sugar.", 2),
     "Whisk 200 g flour with 4 tbsp sugar.");
 });
+
+test("per-cookie amounts, times and temps do not scale", () => {
+  assert.equal(
+    scaleMethodText("Scoop 65 g dough per cookie, roll into 12 balls. Bake 12 minutes at 350°F.", 2),
+    "Scoop 65 g dough per cookie, roll into 24 balls. Bake 12 minutes at 350°F.");
+  assert.equal(scaleMethodText("Pipe 1 tsp cream for each cookie.", 3),
+    "Pipe 1 tsp cream for each cookie.");
+  assert.equal(scaleAmount("about 1 tsp per cookie", 2), "about 1 tsp per cookie");
+  assert.equal(scaleMethodText("Chill 2 hours, then cut into 16 squares.", 0.5),
+    "Chill 2 hours, then cut into 8 squares.");
+});
+
+test("egg plurals agree in amounts and method", () => {
+  assert.equal(scaleAmount("1 egg", 2), "2 eggs");
+  assert.equal(scaleAmount("2 eggs", 0.5), "1 egg");
+  assert.equal(scaleMethodText("Whisk 1 egg with 1 teaspoon vanilla.", 2),
+    "Whisk 2 eggs with 2 teaspoons vanilla.");
+});

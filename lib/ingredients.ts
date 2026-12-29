@@ -128,6 +128,10 @@ export function scaleAmount(amount: string | null, factor: number): string {
   if (!amount) return "";
   const cleaned = cleanAmount(amount);
   if (factor === 1) return cleaned;
+  // Per-piece amounts ("about 1 tsp per cookie") stay put at any scale;
+  // only the batch total / piece count grows.
+  if (/\b(per|each|for each)\s+(cookie|ball|piece|muffin|cupcake|brownie|serving|portion|slice|tart|bun|roll)s?\b/i.test(cleaned))
+    return cleaned;
   if (cleaned === "a pinch") {
     // Scaling a pinch: keep it a pinch until it is plainly more.
     return factor <= 2 ? "a pinch" : `${formatNumber(factor / 16)} tsp`;
@@ -195,6 +199,14 @@ export function scaleMethodText(text: string, factor: number): string {
     const g1 = args.slice(0, 8) as (string | undefined)[];
     const g2 = args.slice(8, 16) as (string | undefined)[];
     const unit = (args[16] as string).trim();
+    const offset = args[17] as number;
+    // Per-piece amounts do not scale: "scoop 65 g dough per cookie",
+    // "1 tsp for each cookie", "2 tbsp on each ball" stay as written.
+    // Batch piece counts ("divide into 12 balls") still scale, and
+    // times/temperatures have no ingredient unit, so they never match.
+    const after = text.slice(offset + m.length, offset + m.length + 40);
+    if (/^[^.,;]{0,30}\b(per|for each|on each|in each|into each|each)\s+(cookie|ball|piece|muffin|cupcake|brownie|serving|portion|slice|tart|bun|roll)s?\b/i.test(after))
+      return m;
     const lo = numberValue(m, g1) * factor;
     if (!/[-–—]/.test(m))
       return `${formatNumber(lo)} ${agree(unit, lo)}`;
