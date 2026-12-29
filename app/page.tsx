@@ -8,7 +8,7 @@ import BakingLoader, { BakingTraceInline } from "./BakingLoader";
 import { DEFAULT_RATE, loadVoices, pauseSpeaking, previewVoice, resumeSpeaking,
   savedVoiceURI, saveVoiceURI, speakText, stopSpeaking } from "./voice";
 import { downloadPdf } from "@/lib/pdf";
-import { cleanIngredient, displayIngredient, missingIngredients, scaleAmount } from "@/lib/ingredients";
+import { cleanIngredient, displayIngredient, missingIngredients, scaleAmount, scaleMethodText, scaleYield } from "@/lib/ingredients";
 import { cardTime } from "@/lib/recipe-time";
 import { ingredientsForSteps } from "@/lib/step-ingredients";
 
@@ -1706,11 +1706,20 @@ function Backdrop({ onClose, children }: { onClose: () => void; children: React.
 /** Rough US->metric for amounts that don't already carry metric: cups/tbsp/tsp/oz. */
 function toMetric(amount: string): string {
   if (/\b(ml|g|kg)\b/i.test(amount)) return amount;
+  const FR: Record<string, number> = { "½": .5, "⅓": 1/3, "⅔": 2/3, "¼": .25, "¾": .75, "⅛": .125, "⅜": 3/8, "⅝": 5/8, "⅞": 7/8 };
+  const NUM = "(\\d+\\s*[½⅓⅔¼¾⅛⅜⅝⅞]|\\d+\\s+\\d+/\\d+|\\d+/\\d+|[½⅓⅔¼¾⅛⅜⅝⅞]|[\\d.]+)";
+  const val = (t: string) => {
+    const mix = t.match(/^(\d+)\s*([½⅓⅔¼¾⅛⅜⅝⅞])$/);
+    if (mix) return +mix[1] + FR[mix[2]];
+    const ascii = t.match(/^(?:(\d+)\s+)?(\d+)\/(\d+)$/);
+    if (ascii) return +(ascii[1] ?? 0) + +ascii[2] / +ascii[3];
+    return FR[t] ?? parseFloat(t);
+  };
   return amount
-    .replace(/([\d.]+)\s*cups?\b/gi, (_, n) => `${Math.round(parseFloat(n) * 240)} ml`)
-    .replace(/([\d.]+)\s*(tbsp|tablespoons?)\b/gi, (_, n) => `${Math.round(parseFloat(n) * 15)} ml`)
-    .replace(/([\d.]+)\s*(tsp|teaspoons?)\b/gi, (_, n) => `${Math.round(parseFloat(n) * 5)} ml`)
-    .replace(/([\d.]+)\s*oz\b/gi, (_, n) => `${Math.round(parseFloat(n) * 28)} g`);
+    .replace(new RegExp(`${NUM}\\s*cups?\\b`, "gi"), (_, n) => `${Math.round(val(n) * 240)} ml`)
+    .replace(new RegExp(`${NUM}\\s*(?:tbsp|tablespoons?)\\b`, "gi"), (_, n) => `${Math.round(val(n) * 15)} ml`)
+    .replace(new RegExp(`${NUM}\\s*(?:tsp|teaspoons?)\\b`, "gi"), (_, n) => `${Math.round(val(n) * 5)} ml`)
+    .replace(new RegExp(`${NUM}\\s*oz\\b`, "gi"), (_, n) => `${Math.round(val(n) * 28)} g`);
 }
 
 function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, onRequireLogin, onSwitch, onClose }: {
@@ -1877,14 +1886,14 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
           <button className="icon-btn" onClick={() => window.print()}><Icon name="printer" /> Print</button>
           <button className="icon-btn" onClick={() => downloadPdf(
             r.title.toLowerCase().replace(/[^a-z0-9]+/g, "-"), r.title, [
-              { text: `${r.creator}${r.timeText ? ` · ${r.timeText}` : ""}${r.yieldText ? ` · ${r.yieldText}` : ""}`, size: 11, gap: 6 },
+              { text: `${r.creator}${r.timeText ? ` · ${r.timeText}` : ""}${r.yieldText ? ` · ${scaleYield(r.yieldText, scale)}` : ""}`, size: 11, gap: 6 },
               ...(r.summary ? [{ text: r.summary, gap: 8 }] : []),
               { text: "Ingredients", size: 16, bold: true, gap: 4 },
               ...detail.map((ing) => ({ text: `-  ${ing.amount ? `${metric ? toMetric(scaleAmount(ing.amount, scale)) : scaleAmount(ing.amount, scale)} ` : ""}${displayIngredient(ing.name).name}` })),
               ...(miss.length ? [{ text: "Need to get", size: 16, bold: true, gap: 4 },
                 ...miss.map((m) => ({ text: `-  ${m}` }))] : []),
               { text: "Method", size: 16, bold: true, gap: 4 },
-              ...r.method.map((stepText, i) => ({ text: `${i + 1}.  ${stepText}`, gap: 4 })),
+              ...r.method.map((stepText, i) => ({ text: `${i + 1}.  ${scaleMethodText(stepText, scale)}`, gap: 4 })),
               ...(r.notes ? [{ text: "Notes", size: 16, bold: true, gap: 4 }, { text: r.notes }] : []),
               { rule: true },
               { text: `Baking Hub${r.sourceUrl ? ` · Source: ${r.sourceUrl}` : ""}`, size: 10 },
@@ -1912,7 +1921,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
       <dl className="stat-strip">
         {cardTime(r.timeText).kind === "total" && (
           <div><dt>Total time</dt><dd>{cardTime(r.timeText).label.replace(/ total$/, "")}</dd></div>)}
-        <div><dt>Yield</dt><dd>{r.yieldText ?? "—"}</dd></div>
+        <div><dt>Yield</dt><dd>{r.yieldText ? scaleYield(r.yieldText, scale) : "—"}</dd></div>
         <div><dt>Pantry</dt><dd>{miss.length ? `${miss.length} to get` : "All set"}</dd></div>
         <div><dt>Steps</dt><dd>{r.method.length}</dd></div>
       </dl>
@@ -2003,7 +2012,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                 className={activeStep === i ? "active" : ""}
                 onClick={() => setActiveStep(activeStep === i ? null : i)}
                 onKeyDown={(e) => { if (e.key === "Enter") setActiveStep(activeStep === i ? null : i); }}>
-                <StepText text={s} onTimer={(sec, _label, low, high) =>
+                <StepText text={scaleMethodText(s, scale)} onTimer={(sec, _label, low, high) =>
                   startModalTimer(sec, timerLabelForStep(s, i), low, high)} /></li>))}
           </ol>
           {r.notes && (
@@ -2198,7 +2207,7 @@ function BakingMode({ recipe: r, ingredients, scale, metric, onExit, initialStep
     return () => { document.body.classList.remove("baking-mode-open");
       document.body.style.overflow = prev; };
   }, []);
-  const stepText = r.method[step] ?? "";
+  const stepText = scaleMethodText(r.method[step] ?? "", scale);
   const stepIngs = ingredientsForSteps(r.method, ingredients)[step] ?? [];
   const oven = ovenInfo(r);
   // Remind once, on the step right before the oven is needed (while
@@ -2342,11 +2351,11 @@ function BakingMode({ recipe: r, ingredients, scale, metric, onExit, initialStep
           </button>
           {stepsOpen && (
             <ol className="step-list">
-              {r.method.map((st, i) => (
+              {r.method.map((st0, i) => { const st = scaleMethodText(st0, scale); return (
                 <li key={i} className={i === step ? "current" : i < step ? "done" : ""}>
                   <button type="button" onClick={() => go(i)}
                     aria-current={i === step ? "step" : undefined}>{st}</button>
-                </li>))}
+                </li>); })}
             </ol>)}
         </section>
         <Assistant recipe={r} step={step} go={go} setTimerMins={(m) => addTimer(m, "Assistant")} />

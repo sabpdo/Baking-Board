@@ -1989,7 +1989,7 @@ nav button.on{border-bottom:0;background:linear-gradient(transparent 55%,var(--b
 .stat-strip dt{color:var(--tomato-dark);font-weight:800;font-size:.9rem}
 .stat-strip dd{font-size:1.7rem;font-weight:900;color:var(--card-ink);line-height:1.1}
 .ingredients-col{background:var(--butter-pale);border:2px solid var(--card-ink);
-  border-radius:14px;box-shadow:6px 6px 0 var(--tomato)}
+  border-radius:14px;box-shadow:6px 6px 0 var(--tomato);padding-left:16px;padding-right:16px}
 .ingredients-col h3,.method-col h3{font-size:1.9rem;font-weight:900}
 .ingredients .amt{font-family:var(--font-serif),Fraunces,serif;font-weight:900;
   font-size:1.22em;color:var(--tomato-dark)}

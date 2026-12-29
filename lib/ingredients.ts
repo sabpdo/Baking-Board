@@ -48,16 +48,34 @@ export function missingIngredients(ingredients: string[], pantry: Set<string>): 
 }
 
 const FRACTIONS: [number, string][] = [
-  [1 / 16, "1/16"], [1 / 8, "1/8"], [3 / 16, "3/16"], [1 / 4, "1/4"], [1 / 3, "1/3"],
-  [3 / 8, "3/8"], [1 / 2, "1/2"], [5 / 8, "5/8"], [2 / 3, "2/3"],
-  [3 / 4, "3/4"], [7 / 8, "7/8"],
+  [1 / 16, "1/16"], [1 / 8, "⅛"], [3 / 16, "3/16"], [1 / 4, "¼"], [1 / 3, "⅓"],
+  [3 / 8, "⅜"], [1 / 2, "½"], [5 / 8, "⅝"], [2 / 3, "⅔"],
+  [3 / 4, "¾"], [7 / 8, "⅞"],
 ];
+const UNICODE_FRAC: Record<string, number> = {
+  "½": 1 / 2, "⅓": 1 / 3, "⅔": 2 / 3, "¼": 1 / 4, "¾": 3 / 4,
+  "⅛": 1 / 8, "⅜": 3 / 8, "⅝": 5 / 8, "⅞": 7 / 8,
+};
+const FRAC_CHARS = Object.keys(UNICODE_FRAC).join("");
+/** One number token: mixed unicode (1½), mixed ascii (1 1/2), ascii
+ *  fraction (1/2), lone unicode fraction (½), or decimal. Mixed forms
+ *  must come first so 1½ is scaled once as 1.5, not as 1 and ½. */
+const NUMBER_RE = new RegExp(
+  `(\\d+)\\s*([${FRAC_CHARS}])|(\\d+)\\s+(\\d+)\\/(\\d+)|(\\d+)\\/(\\d+)|([${FRAC_CHARS}])|\\d+(?:\\.\\d+)?`, "g");
+function numberValue(m: string, g: (string | undefined)[]): number {
+  if (g[0] !== undefined) return +g[0] + UNICODE_FRAC[g[1]!];
+  if (g[2] !== undefined) return +g[2] + +g[3]! / +g[4]!;
+  if (g[5] !== undefined) return +g[5] / +g[6]!;
+  if (g[7] !== undefined) return UNICODE_FRAC[g[7]];
+  return parseFloat(m);
+}
 function formatNumber(n: number): string {
   const whole = Math.floor(n + 1e-9);
   const rest = n - whole;
   if (rest < 0.01) return String(whole);
+  if (rest > 0.99) return String(whole + 1);
   const frac = FRACTIONS.find(([value]) => Math.abs(rest - value) < 0.01);
-  if (frac) return whole ? `${whole} ${frac[1]}` : frac[1];
+  if (frac) return whole ? `${whole}${frac[1]}` : frac[1];
   const rounded = Math.round(n * 100) / 100;
   return Number.isInteger(rounded) ? String(rounded) : String(rounded).replace(/0$/, "");
 }
@@ -69,10 +87,39 @@ export function cleanAmount(amount: string | null): string {
   const s = stripEditorial(amount);
   const tiny = s.match(/^(\d+)\s*\/\s*(\d+)\s*(tsp|teaspoons?)\b\.?$/i);
   if (tiny && Number(tiny[1]) / Number(tiny[2]) <= 1 / 16) return "a pinch";
-  return s;
+  return s.replace(/\d+\.\d+/g, (m) => {
+    const n = parseFloat(m);
+    const rest = n - Math.floor(n);
+    return FRACTIONS.some(([v]) => Math.abs(rest - v) < 0.01)
+      ? formatNumber(n) : m;
+  });
 }
 
-/** Scale leading numbers/fractions in an amount string: "1 1/2 cups (360 ml)" x2 -> "3 cups (720 ml)" */
+/** Singular/plural pairs for units and yield nouns. */
+const PLURALS: Record<string, string> = {
+  cup: "cups", ounce: "ounces", pound: "pounds", gram: "grams",
+  kilogram: "kilograms", liter: "liters", litre: "litres",
+  pinch: "pinches", clove: "cloves", can: "cans", stick: "sticks",
+  egg: "eggs", cookie: "cookies", brownie: "brownies", muffin: "muffins",
+  cupcake: "cupcakes", slice: "slices", serving: "servings", loaf: "loaves",
+  bun: "buns", roll: "rolls", tart: "tarts", cake: "cakes", pie: "pies",
+  bar: "bars", ball: "balls", piece: "pieces", person: "people",
+};
+const SINGULARS: Record<string, string> = Object.fromEntries(
+  Object.entries(PLURALS).map(([one, many]) => [many, one]));
+function agree(word: string, value: number): string {
+  const lower = word.toLowerCase();
+  const fixed = value <= 1 + 1e-9
+    ? (SINGULARS[lower] ?? lower)
+    : (PLURALS[lower] ?? lower);
+  return word[0] === word[0]?.toUpperCase()
+    ? fixed[0].toUpperCase() + fixed.slice(1) : fixed;
+}
+const UNIT_WORDS = Object.keys(PLURALS).concat(Object.values(PLURALS))
+  .sort((a, b) => b.length - a.length).join("|");
+
+/** Scale leading numbers/fractions in an amount string, once each:
+ *  "½ tsp" x2 -> "1 tsp", x3 -> "1½ tsp"; "1½ cups" x2 -> "3 cups". */
 export function scaleAmount(amount: string | null, factor: number): string {
   if (!amount) return "";
   const cleaned = cleanAmount(amount);
@@ -81,14 +128,61 @@ export function scaleAmount(amount: string | null, factor: number): string {
     // Scaling a pinch: keep it a pinch until it is plainly more.
     return factor <= 2 ? "a pinch" : `${formatNumber(factor / 16)} tsp`;
   }
-  const frac: Record<string, number> = { "½": .5, "⅓": 1/3, "⅔": 2/3, "¼": .25, "¾": .75, "⅛": .125 };
-  const scaled = cleaned.replace(
-    /(\d+)\s+(\d+)\/(\d+)|(\d+)\/(\d+)|[½⅓⅔¼¾⅛]|\d+(?:\.\d+)?/g,
-    (m, a, b, c, d, e) => {
-      const value = a !== undefined ? +a + +b / +c
-        : d !== undefined ? +d / +e
-        : frac[m] ?? parseFloat(m);
-      return formatNumber(value * factor);
-    });
+  // Number plus an optional following unit word, so plurals can agree:
+  // "2 cups" at ½x -> "1 cup", "1 cup" at 2x -> "2 cups".
+  const re = new RegExp(
+    `(?:${NUMBER_RE.source})(\\s+(?:${UNIT_WORDS})\\b)?`, "gi");
+  const scaled = cleaned.replace(re, (m, ...args) => {
+    const groups = args.slice(0, 8) as (string | undefined)[];
+    const unit = args[8] as string | undefined;
+    const value = numberValue(m, groups) * factor;
+    if (!unit) return formatNumber(value);
+    const word = unit.trim();
+    return `${formatNumber(value)} ${agree(word, value)}`;
+  });
   return cleanAmount(scaled);
+}
+
+/** Scale a yield line: "12 cookies" x2 -> "24 cookies",
+ *  "1 loaf" x2 -> "2 loaves", "Serves 4" x½ -> "Serves 2".
+ *  Pan sizes ("9-inch") and times are left alone. */
+export function scaleYield(yieldText: string | null, factor: number): string {
+  if (!yieldText) return "";
+  if (factor === 1) return yieldText;
+  const re = new RegExp(
+    `(?:${NUMBER_RE.source})(\\s+(?:${UNIT_WORDS})\\b)?`, "gi");
+  return yieldText.replace(re, (m, ...args) => {
+    const groups = args.slice(0, 8) as (string | undefined)[];
+    const unit = args[8] as string | undefined;
+    const offset = args[9] as number;
+    const after = yieldText.slice(offset + m.length);
+    // "9-inch pan", "350°F" style numbers are not yields.
+    if (/^\s*[-–]?\s*(inch|in\.|cm|mm|°|degrees?|minutes?|hours?)\b/i.test(after))
+      return m;
+    const value = numberValue(m, groups) * factor;
+    if (!unit) return formatNumber(value);
+    return `${formatNumber(value)} ${agree(unit.trim(), value)}`;
+  });
+}
+
+const METHOD_UNITS = [
+  "teaspoons?", "tablespoons?", "tsp", "tbsp", "cups?", "ounces?", "oz",
+  "pounds?", "lbs?", "grams?", "g", "kilograms?", "kg", "milliliters?",
+  "ml", "liters?", "litres?", "pinches", "pinch", "cloves?", "cans?",
+  "sticks?", "eggs?",
+].join("|");
+/** Scale ingredient amounts written inside method steps:
+ *  "add ½ cup sugar" x2 -> "add 1 cup sugar". Proportions ("half the
+ *  flour", "½ of the dough"), temperatures, times and pan sizes have
+ *  no ingredient unit after the number, so they stay put. */
+export function scaleMethodText(text: string, factor: number): string {
+  if (factor === 1) return text;
+  const re = new RegExp(
+    `(?:${NUMBER_RE.source})(\\s+(?:${METHOD_UNITS})\\b)`, "gi");
+  return text.replace(re, (m, ...args) => {
+    const groups = args.slice(0, 8) as (string | undefined)[];
+    const unit = (args[8] as string).trim();
+    const value = numberValue(m, groups) * factor;
+    return `${formatNumber(value)} ${agree(unit, value)}`;
+  });
 }
