@@ -158,6 +158,7 @@ function mergeProfile(server: Profile, local?: Profile): Profile {
     // Server photo wins once claimed (so removing it sticks);
     // a photo added on this device before claiming carries over.
     avatarUrl: server.avatarUrl ?? (server.claimed ? null : local.avatarUrl ?? null),
+    caption: server.caption ?? local.caption ?? "",
     photos, imported };
 }
 
@@ -1236,6 +1237,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
         </div>
         <div className="baker-profile-id">
           <h2>{owner.name}</h2>
+          {owner.caption && <p className="baker-caption">{owner.caption}</p>}
           <p>Public cookbook · ratings, reviews and bake photos they chose to share</p>
           {socialButtons(owner)}
         </div>
@@ -3134,6 +3136,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
 }) {
   const [url, setUrl] = useState(""); const [paste, setPaste] = useState("");
   const [importStars, setImportStars] = useState(0);
+  const [personalPhotos, setPersonalPhotos] = useState<string[]>([]);
   const [status, setStatus] = useState(""); const [busy, setBusy] = useState(false);
   const [photos, setPhotos] = useState<PhotoItem[]>([]);
   const [dragId, setDragId] = useState<string | null>(null);
@@ -3445,6 +3448,18 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
       imageUrl: null, sourceUrl: url || null, timeText: null, yieldText: null });
     setStatus("Parsed — check it over, then save.");
   };
+  const addPersonalPhoto = (file: File) => {
+    const img = new Image(); const url = URL.createObjectURL(file);
+    img.onload = () => {
+      const c = document.createElement("canvas");
+      const sc = Math.min(1, 900 / img.width);
+      c.width = img.width * sc; c.height = img.height * sc;
+      c.getContext("2d")?.drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      setPersonalPhotos((prev) => [...prev, c.toDataURL("image/jpeg", 0.82)].slice(0, 12));
+    };
+    img.src = url;
+  };
   const save = () => {
     if (!draft) return;
     if (!loggedIn) {
@@ -3468,9 +3483,16 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
       tools: (draft.tools ?? "").split("\n").map((l) => l.trim()).filter(Boolean),
     };
     updateMe((p) => ({ ...p, imported: [...(p.imported ?? []), recipe],
-      ratings: importStars > 0
-        ? { ...p.ratings, [id]: { stars: importStars, review: "", photo: "" } }
-        : p.ratings }));
+      ratings: importStars > 0 || personalPhotos.length
+        ? { ...p.ratings, [id]: { stars: importStars, review: "",
+            photo: personalPhotos[0] ?? "" } }
+        : p.ratings,
+      photos: personalPhotos.length
+        ? { ...p.photos, [id]: [...personalPhotos, ...(p.photos[id] ?? [])] }
+        : p.photos,
+      done: importStars > 0 || personalPhotos.length
+        ? { ...p.done, [id]: p.done[id] ?? new Date().toISOString().slice(0, 10) }
+        : p.done }));
     try { localStorage.removeItem(IMPORT_DRAFT_KEY); } catch { /* noop */ }
     onSaved(id);
   };
@@ -3478,7 +3500,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
   const discardDraft = () => {
     // Clears only the unsaved import draft (and its on-device copy).
     // Saved recipes in the book are never touched.
-    setDraft(null); setUrl(""); setPaste(""); setImportStars(0); setConfirmDiscard(false);
+    setDraft(null); setUrl(""); setPaste(""); setImportStars(0); setPersonalPhotos([]); setConfirmDiscard(false);
     for (const p of photos) if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
     setPhotos([]);
     try { localStorage.removeItem(IMPORT_DRAFT_KEY); } catch { /* noop */ }
@@ -3613,6 +3635,32 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
             <StarPicker value={importStars} onChange={setImportStars} />
             {importStars > 0 && <button type="button" className="btn btn-small"
               onClick={() => setImportStars(0)}>Clear rating</button>}
+          </div>
+          <div className="import-personal-photos">
+            <span>Your photos of this bake (optional)</span>
+            <label className="btn upload-label"
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => { e.preventDefault();
+                for (const f of Array.from(e.dataTransfer.files ?? []))
+                  if (f.type.startsWith("image/")) addPersonalPhoto(f); }}>
+              <Icon name="camera" /> Add your photos — or drop them here
+              <input type="file" accept="image/*" multiple className="sr-only-file"
+                aria-label="Add your photos of this bake"
+                onChange={(e) => { for (const f of Array.from(e.target.files ?? []))
+                  addPersonalPhoto(f); e.target.value = ""; }} />
+            </label>
+            {personalPhotos.length > 0 && (
+              <ul className="personal-photo-list" aria-label="Your photos to add">
+                {personalPhotos.map((src, i) => (
+                  <li key={i}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={src} alt={`Your bake photo ${i + 1}`} />
+                    <button type="button" className="mini-btn"
+                      aria-label={`Remove your photo ${i + 1}`}
+                      onClick={() => setPersonalPhotos(personalPhotos.filter((_, j) => j !== i))}>
+                      Remove</button>
+                  </li>))}
+              </ul>)}
           </div>
           {!loggedIn && <p className="import-status" role="status">You are browsing as a guest.
             Log in to save — this draft is kept on this device until you do.</p>}
@@ -4044,6 +4092,11 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
       : p) });
   const [photoStatus, setPhotoStatus] = useState("");
   const [avatarDrag, setAvatarDrag] = useState(false);
+  const [mergePw, setMergePw] = useState("");
+  // Another account with a matching name likely holds this baker's
+  // history (split identity) — offer the password-proved merge.
+  const sibling = loggedIn ? db.profiles.find((p) =>
+    p.id !== me.id && sameBakerName(p.name, me.name)) : undefined;
   const setAvatar = (avatarUrl: string | null) => {
     setDb({ ...db, profiles: db.profiles.map((p) =>
       p.id === me.id ? { ...p, avatarUrl } : p) });
@@ -4180,17 +4233,49 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
 
       {loggedIn && (
         <div className="profile-photo-actions">
-          <label className="btn profile-photo-btn">
-            <Icon name="camera" /> {me.avatarUrl ? "Change profile photo" : "Add profile photo"}
-            <input type="file" accept="image/*" className="visually-hidden"
-              aria-label={me.avatarUrl ? "Change profile photo" : "Add profile photo"}
-              onChange={(e) => { const f = e.target.files?.[0]; e.target.value = "";
-                if (f) void setProfilePhoto(f); }} />
-          </label>
+          <span className="profile-photo-hint">Tap your profile picture, or drop a photo on it, to change it.</span>
           {me.avatarUrl && (
             <button type="button" className="btn" onClick={() => setAvatar(null)}>
               Remove photo</button>)}
           {photoStatus && <p className="import-status" role="status">{photoStatus}</p>}
+        </div>)}
+
+      {loggedIn && (
+        <label className="field-label profile-caption-field">Profile caption
+          <input type="text" maxLength={160} defaultValue={me.caption ?? ""}
+            key={me.id + (me.caption ?? "")}
+            placeholder="One line about you as a baker"
+            aria-label="Profile caption"
+            onBlur={(e) => {
+              const caption = e.target.value.trim().slice(0, 160);
+              if (caption !== (me.caption ?? ""))
+                setDb({ ...db, profiles: db.profiles.map((p) =>
+                  p.id === me.id ? { ...p, caption } : p) });
+            }}
+            onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }} />
+        </label>)}
+
+      {loggedIn && cloud && sibling && (
+        <div className="merge-account" role="note">
+          <h3>Your bakes may be under your other account</h3>
+          <p>This account shows {doneCount} {doneCount === 1 ? "bake" : "bakes"}.
+            There is another account named {sibling.name}. Enter its password to
+            merge its bakes, favorites, ratings and photos into this account.</p>
+          <form className="auth-form" onSubmit={async (e) => {
+            e.preventDefault();
+            const d = await authCall({ action: "merge-account",
+              username: sibling.name, password: mergePw });
+            if (d) { setMergePw("");
+              setStatus(`Merged ${d.mergedFrom}: ${d.bakesBefore} to ${d.bakesAfter} bakes. Reloading your profile…`);
+              setTimeout(() => window.location.reload(), 900); }
+          }}>
+            <label>{sibling.name} password
+              <input type="password" value={mergePw} autoComplete="current-password"
+                onChange={(e) => setMergePw(e.target.value)} /></label>
+            <button className="btn btn-primary" type="submit" disabled={busy || !mergePw}>
+              Merge {sibling.name} into {me.name}</button>
+          </form>
+          {status && <p className="import-status" role="status">{status}</p>}
         </div>)}
 
       {loggedIn && (

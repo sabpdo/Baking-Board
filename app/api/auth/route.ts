@@ -206,5 +206,53 @@ export async function POST(req: Request) {
     return json({ ok: true }, 200, await createSession(me.id));
   }
 
+
+  if (action === "merge-account") {
+    // Split identity rescue, server-side: the same baker can hold two
+    // accounts ("Sabrina" with the history, "sabrinado" empty). With
+    // the other account's password as proof, union-copy its data into
+    // the logged-in account. The other account is left intact.
+    const me = await sessionBaker(req);
+    if (!me) return json({ error: "Log in first." }, 401);
+    const username = clip(body.username, 60);
+    if (!username || typeof body.password !== "string")
+      return json({ error: "Enter the other account's username and password." }, 400);
+    const rateKey = `merge:${username.toLowerCase()}`;
+    if (await loginRateLimited(req, rateKey))
+      return json({ error: "Too many tries — wait 15 minutes and try again." }, 429);
+    const rows = await q`SELECT id, name, password_hash FROM bakers
+      WHERE lower(name) = ${username.toLowerCase()} ORDER BY created_at LIMIT 1`;
+    if (!rows.length || rows[0].id === me.id || !rows[0].password_hash
+        || !(await verifyPassword(body.password, rows[0].password_hash))) {
+      await recordLoginFailure(req, rateKey);
+      return json({ error: "That username and password did not match another account." }, 401);
+    }
+    await clearLoginFailures(req, rateKey);
+    const other = rows[0].id;
+    const before = await q`SELECT count(*)::int AS n FROM bakes_done WHERE baker_id = ${me.id}`;
+    await q.transaction([
+      q`INSERT INTO pantry_items (baker_id, ingredient, expires_on, quantity)
+        SELECT ${me.id}, ingredient, expires_on, quantity FROM pantry_items
+        WHERE baker_id = ${other} ON CONFLICT (baker_id, ingredient) DO NOTHING`,
+      q`INSERT INTO favorites SELECT ${me.id}, recipe_id FROM favorites
+        WHERE baker_id = ${other} ON CONFLICT DO NOTHING`,
+      q`INSERT INTO bakes_done SELECT ${me.id}, recipe_id, done_at FROM bakes_done
+        WHERE baker_id = ${other} ON CONFLICT DO NOTHING`,
+      q`INSERT INTO ratings (baker_id, recipe_id, stars, review, photo)
+        SELECT ${me.id}, recipe_id, stars, review, photo FROM ratings
+        WHERE baker_id = ${other} ON CONFLICT DO NOTHING`,
+      q`INSERT INTO imported_recipes SELECT ${me.id}, recipe_id, recipe
+        FROM imported_recipes WHERE baker_id = ${other} ON CONFLICT DO NOTHING`,
+      q`INSERT INTO bake_photos (baker_id, recipe_id, url)
+        SELECT ${me.id}, recipe_id, url FROM bake_photos src
+        WHERE src.baker_id = ${other} AND NOT EXISTS (
+          SELECT 1 FROM bake_photos dst WHERE dst.baker_id = ${me.id}
+            AND dst.recipe_id = src.recipe_id AND dst.url = src.url)`,
+    ]);
+    const after = await q`SELECT count(*)::int AS n FROM bakes_done WHERE baker_id = ${me.id}`;
+    return json({ ok: true, mergedFrom: rows[0].name,
+      bakesBefore: before[0].n, bakesAfter: after[0].n });
+  }
+
   return json({ error: "Unknown action." }, 400);
 }

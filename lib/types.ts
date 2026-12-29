@@ -44,6 +44,8 @@ export interface Profile {
   likedCookbooks?: string[];
   /** Public profile photo (small data URL or https URL); null = monogram. */
   avatarUrl?: string | null;
+  /** Short public caption under the baker's name (profile + Discover). */
+  caption?: string;
   /** True once the profile has a password (claimed); set by the server. */
   claimed?: boolean;
 }

@@ -2677,3 +2677,13 @@ input.field-missing::placeholder,textarea.field-missing::placeholder{color:#b455
 .account-avatar-edit.dragging{outline:3px dashed var(--tomato,#d93a2b);outline-offset:3px;
   transform:scale(1.06)}
 .account-avatar-edit:focus-within{outline:2px solid var(--tomato,#d93a2b);outline-offset:3px}
+
+.profile-photo-hint{font-size:.9rem;opacity:.75}
+.profile-caption-field{margin:.6rem 0}
+.baker-caption{font-style:italic;margin:.2rem 0}
+.merge-account{border:1.5px dashed var(--tomato,#d93a2b);border-radius:14px;
+  padding:14px;margin:14px 0;background:rgba(217,58,43,.05)}
+.import-personal-photos{display:grid;gap:8px;margin:.6rem 0}
+.personal-photo-list{display:flex;gap:10px;flex-wrap:wrap;list-style:none;padding:0;margin:0}
+.personal-photo-list li{display:grid;gap:4px;justify-items:center}
+.personal-photo-list img{width:84px;height:84px;object-fit:cover;border-radius:10px}

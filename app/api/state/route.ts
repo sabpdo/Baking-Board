@@ -36,6 +36,7 @@ export async function GET(req: Request) {
       const ownPantry = own ? pantry.filter((r: any) => r.baker_id === b.id) : [];
       return {
         id: b.id, name: b.name, emoji: b.emoji ?? "", avatarUrl: b.avatar_url ?? null, claimed: Boolean(b.claimed),
+        caption: String(extras.find((r: any) => r.baker_id === b.id)?.data?.caption ?? "").slice(0, 160),
         pantry: ownPantry.map((r: any) => r.ingredient),
         pantryMeta: Object.fromEntries(ownPantry
           .filter((r: any) => r.expires_on || r.quantity)
@@ -124,6 +125,7 @@ export async function POST(req: Request) {
         && !(me.id === "p1" && Number(id) === 5 && url.length === 139571))
         queries.push(q`INSERT INTO bake_photos (baker_id, recipe_id, url) VALUES (${me.id}, ${Number(id)}, ${url})`);
   const extras = {
+    caption: typeof p.caption === "string" ? p.caption.trim().slice(0, 160) : "",
     checkedIngredients: Object.fromEntries(Object.entries(p.checkedIngredients ?? {}).slice(0, 500)
       .map(([k, v]) => [k, (Array.isArray(v) ? v : []).filter((x) => typeof x === "string").slice(0, 80).map((x) => x.slice(0, 120))])),
     reelCollections: (p.reelCollections ?? []).slice(0, 60)
