@@ -118,7 +118,7 @@ export async function POST(req: Request) {
   const cleanLine = (v: string) => decodeEntities(v)
     .replace(/\s*\(?\$[\d.,]+\)?/g, "")       // Budget Bytes prices
     .replace(/\(\(/g, "(").replace(/\)\)/g, ")")  // RecipeTin double parens
-    .replace(/,\s*\(/g, " (")
+    .replace(/,\s*\(/g, " (").replace(/\(,\s*/g, "(")
     .replace(/\s+/g, " ").trim();
   const method = methodFromInstructions(ld?.recipeInstructions)
     .map((step) => decodeEntities(step).replace(/\s+/g, " ").trim())

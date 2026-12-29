@@ -18,7 +18,7 @@ const SECTION_END =
 /** Nav/affiliate junk and ordinary utensils are not special tools:
  *  "Shop", "Buy Now", "(affiliate links):", mixing bowls, whisks. */
 const JUNK_TOOL =
-  /affiliate|buy now|^(shop|appliances|subscribe|sign up|home|recipes?|about|contact)\b|\$\s?[\d.]+|:\s*$|\b(cornstarch|flour|sugar|butter|eggs?)\s*:/i;
+  /affiliate|buy now|parchment &|& mats\b|^(bakeware|cookware|kitchenware)\b|^(shop|appliances|subscribe|sign up|home|recipes?|about|contact)\b|\$\s?[\d.]+|:\s*$|\b(cornstarch|flour|sugar|butter|eggs?)\s*:/i;
 const ORDINARY_TOOL =
   /\b(mixing bowls?|glass bowls?|whisk|wooden spoon|rubber spatula|spatula|cooling rack|measuring (cups?|spoons?)|knife|cutting board|kitchen towel|oven mitts?|pot holders?)\b/i;
 const keepTool = (t: string) =>
