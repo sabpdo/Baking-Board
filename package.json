@@ -27,7 +27,7 @@
     "dev": "next dev",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test": "node --test lib/ingredients.test.ts lib/recipe-time.test.ts lib/photo-prep.test.ts lib/import-checks.test.ts lib/recipe-text.test.ts lib/step-ingredients.test.ts"
+    "test": "node --test lib/ingredients.test.ts lib/recipe-time.test.ts lib/photo-prep.test.ts lib/import-checks.test.ts lib/recipe-text.test.ts lib/step-ingredients.test.ts lib/import-sections.test.ts"
   },
   "version": "2.0.0"
 }

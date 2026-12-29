@@ -40,6 +40,8 @@ export interface Profile {
   /** Public cookbook ids this baker follows / likes (Discover). */
   followingCookbooks?: string[];
   likedCookbooks?: string[];
+  /** Public profile photo (small data URL or https URL); null = monogram. */
+  avatarUrl?: string | null;
   /** True once the profile has a password (claimed); set by the server. */
   claimed?: boolean;
 }

@@ -154,6 +154,9 @@ function mergeProfile(server: Profile, local?: Profile): Profile {
     skippedReels: [...new Set([...(local.skippedReels ?? []), ...(server.skippedReels ?? [])])],
     followingCookbooks: [...new Set([...(local.followingCookbooks ?? []), ...(server.followingCookbooks ?? [])])],
     likedCookbooks: [...new Set([...(local.likedCookbooks ?? []), ...(server.likedCookbooks ?? [])])],
+    // Server photo wins once claimed (so removing it sticks);
+    // a photo added on this device before claiming carries over.
+    avatarUrl: server.avatarUrl ?? (server.claimed ? null : local.avatarUrl ?? null),
     photos, imported };
 }
 
@@ -188,13 +191,19 @@ export default function Home() {
   const [tag, setTag] = useState(""); const [favOnly, setFavOnly] = useState(false);
   const [timeFilter, setTimeFilter] = useState(""); const [difficulty, setDifficulty] = useState("");
   const [doneOnly, setDoneOnly] = useState(false);
+  const [mineOnly, setMineOnly] = useState(false);
   const [openId, setOpenId] = useState<number | null>(null);
   const [sheet, setSheet] = useState<null | "pantry" | "pantryGuest" | "profile">(null);
-  const [view, setView] = useState<"recipes" | "today" | "import" | "watch" | "discover" | "techniques" | "extractor">("recipes");
+  // Back-button context: where a recipe was opened from, so its back
+  // button returns there (profile/pantry/search) with a matching
+  // label instead of always claiming "All recipes" and dropping the
+  // sheet the baker came from.
+  const [recipeReturn, setRecipeReturn] = useState<null | "profile" | "pantry" | "search">(null);
+  const [profileReturn, setProfileReturn] = useState<null | "pantryGuest">(null);
+  const [view, setView] = useState<"recipes" | "today" | "add" | "watch" | "discover" | "techniques">("recipes");
   const [queueStatus, setQueueStatus] = useState<Record<string, string>>({});
   const [extracted, setExtracted] = useState<Recipe[]>([]); const [extractedReady, setExtractedReady] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
-  const [addOpen, setAddOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [cookbookOpen, setCookbookOpen] = useState(false);
   const [welcomeOpen, setWelcomeOpen] = useState(false);
@@ -202,6 +211,16 @@ export default function Home() {
   const [cloud, setCloud] = useState(false); // accounts configured on the server
   const [loggedIn, setLoggedIn] = useState(false);
   const [meId, setMeId] = useState<string | null>(null);
+  // Sync baseline: JSON of my profile as last known on the server.
+  // A fresh tab must never auto-save on load — the whole-profile POST
+  // replaces everything server-side, so a tab that loaded before
+  // another tab/device saved (fresh tab showing 0 made while the
+  // other shows 20) would clobber the newer copy with its stale one.
+  // Only a real local change (mine != baseline) is saved.
+  const syncedRef = useRef<string | null>(null);
+  const dbRef = useRef<ProfileDB | null>(null);
+  const authRef = useRef({ cloud: false, loggedIn: false, meId: null as string | null });
+  const lastLocalWriteRef = useRef<string | null>(null);
 
   useEffect(() => {
     Promise.all(["/data-a.json", "/data-b.json"].map((u) => fetch(u).then((r) => r.json())))
@@ -212,7 +231,7 @@ export default function Home() {
         setDb(loaded);
         // Accounts: the session cookie decides who is logged in. Guests
         // browse freely; pantry/favorites/reviews belong to the account.
-        fetch("/api/state").then((r) => r.json()).then((s) => {
+        fetch("/api/state", { cache: "no-store" }).then((r) => r.json()).then((s) => {
           if (!s.configured) {
             // No database (local dev): fall back to named local profiles.
             try {
@@ -227,6 +246,8 @@ export default function Home() {
           }
           setCloud(true);
           const serverProfiles: Profile[] = s.profiles ?? [];
+          const serverMine = s.me ? serverProfiles.find((sp) => sp.id === s.me.id) : undefined;
+          syncedRef.current = serverMine ? JSON.stringify(serverMine) : null;
           setDb((prev) => {
             if (!prev) return prev;
             const merged = serverProfiles.map((sp) => {
@@ -251,18 +272,70 @@ export default function Home() {
     fetch("/api/extractor").then(r => r.json()).then(d => { if (live && d.configured) setExtracted(d.recipes ?? []); }).catch(() => {}).finally(() => { if (live) setExtractedReady(true); });
     fetch("/api/discover").then(r => r.json()).then(d => { if (live && d.queue) setQueueStatus(d.queue); }).catch(() => {});
     return () => { live = false; }; }, []);
-  useEffect(() => { if (db) try { localStorage.setItem(KEY, JSON.stringify(db)); } catch { alert("Storage full — delete some bake photos."); } }, [db]);
+  useEffect(() => { dbRef.current = db;
+    if (db) try { const raw = JSON.stringify(db);
+      lastLocalWriteRef.current = raw; localStorage.setItem(KEY, raw);
+    } catch { alert("Storage full — delete some bake photos."); } }, [db]);
+  useEffect(() => { authRef.current = { cloud, loggedIn, meId }; }, [cloud, loggedIn, meId]);
   // Save only my own profile, only while logged in. Guests and other
   // bakers' profiles are never written from this device.
   useEffect(() => {
     if (!db || !cloud || !loggedIn || !meId) return;
     const mine = db.profiles.find((p) => p.id === meId);
     if (!mine) return;
-    const t = setTimeout(() =>
-      fetch("/api/state", { method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ profile: mine }) }).catch(() => {}), 800);
-    return () => clearTimeout(t);
+    const raw = JSON.stringify(mine);
+    if (raw === syncedRef.current) return; // load / refetch echo, not an edit
+    const save = (keepalive = false) =>
+      fetch("/api/state", { method: "POST", keepalive,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ profile: mine }) })
+        .then((r) => { if (r.ok) syncedRef.current = raw; }).catch(() => {});
+    const t = setTimeout(() => { void save(); }, 800);
+    // Tab closing / switching away inside the debounce window must not
+    // lose the edit (the next fresh tab would then read the old copy).
+    const onHide = () => { if (document.visibilityState === "hidden") void save(true); };
+    document.addEventListener("visibilitychange", onHide);
+    return () => { clearTimeout(t); document.removeEventListener("visibilitychange", onHide); };
   }, [db, cloud, loggedIn, meId]);
+  // Cross-tab / cross-device sync: another tab's local write, or
+  // returning to this tab, pulls the newest copy in — but only while
+  // this tab has no unsaved edit of its own to protect.
+  useEffect(() => {
+    const cleanMine = () => {
+      const { cloud: c, loggedIn: l, meId: id } = authRef.current;
+      if (!c || !l || !id || !dbRef.current) return null;
+      const mine = dbRef.current.profiles.find((p) => p.id === id);
+      return mine && JSON.stringify(mine) === syncedRef.current ? id : null;
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== KEY || !e.newValue || e.newValue === lastLocalWriteRef.current) return;
+      if (!cleanMine() && authRef.current.loggedIn) return;
+      try { const next = JSON.parse(e.newValue) as ProfileDB;
+        if (next.profiles?.length) setDb(next); } catch { /* ignore */ }
+    };
+    const refetch = async () => {
+      const id = cleanMine(); if (!id) return;
+      try {
+        const s = await (await fetch("/api/state", { cache: "no-store" })).json();
+        if (!s.configured || s.me?.id !== id || !s.profiles?.length) return;
+        const serverMine = (s.profiles as Profile[]).find((sp) => sp.id === id);
+        if (!serverMine || JSON.stringify(serverMine) === syncedRef.current) return;
+        if (!cleanMine()) return; // an edit landed while fetching
+        syncedRef.current = JSON.stringify(serverMine);
+        setDb((prev) => prev && ({ ...prev, profiles: [
+          ...(s.profiles as Profile[]),
+          ...prev.profiles.filter((p) => !(s.profiles as Profile[]).some((sp) => sp.id === p.id)),
+        ] }));
+      } catch { /* offline: keep showing the local copy */ }
+    };
+    const onVisible = () => { if (document.visibilityState === "visible") void refetch(); };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", onVisible);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", onVisible);
+      document.removeEventListener("visibilitychange", onVisible); };
+  }, []);
   // Service worker: offline shell + background timer alerts.
   useEffect(() => {
     if ("serviceWorker" in navigator)
@@ -286,15 +359,24 @@ export default function Home() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setSearchOpen((v) => !v); }
-      if (e.key === "Escape") { setOpenId(null); setSheet(null); setAccountOpen(false); setAddOpen(false); setSearchOpen(false); setCookbookOpen(false); } };
+      if (e.key === "Escape") {
+        // Close only the topmost layer (render order: cookbook >
+        // welcome > search > sheet > recipe > menus), so Esc from
+        // profile-over-recipe returns to the recipe, not the grid.
+        if (cookbookOpen) setCookbookOpen(false);
+        else if (welcomeOpen) closeWelcome();
+        else if (searchOpen) setSearchOpen(false);
+        else if (sheet) closeSheet();
+        else if (openId !== null) closeRecipe();
+        else setAccountOpen(false);
+      } };
     const onDown = (e: PointerEvent) => {
       if (!(e.target as HTMLElement).closest(".account-menu")) setAccountOpen(false);
-      if (!(e.target as HTMLElement).closest(".add-menu")) setAddOpen(false);
     };
     window.addEventListener("keydown", onKey);
     document.addEventListener("pointerdown", onDown);
     return () => { window.removeEventListener("keydown", onKey); document.removeEventListener("pointerdown", onDown); };
-  }, []);
+  });
 
   const account: Profile | undefined =
     db?.profiles.find((p) => p.id === (cloud && meId ? meId : db.activeId)) ?? db?.profiles[0];
@@ -305,13 +387,15 @@ export default function Home() {
     try { localStorage.setItem(SESSION_KEY, id); } catch { /* noop */ }
     setDb((prev) => prev && ({ ...prev, activeId: id }));
     try {
-      const s = await (await fetch("/api/state")).json();
-      if (s.configured && s.profiles?.length)
+      const s = await (await fetch("/api/state", { cache: "no-store" })).json();
+      if (s.configured && s.profiles?.length) {
+        const serverMine = (s.profiles as Profile[]).find((sp) => sp.id === id);
+        syncedRef.current = serverMine ? JSON.stringify(serverMine) : null;
         setDb((prev) => prev && ({ activeId: id, profiles: [
           ...(s.profiles as Profile[]).map((sp) =>
             sp.id === id ? mergeProfile(sp, prev.profiles.find((p) => p.id === id)) : sp),
           ...prev.profiles.filter((p) => !(s.profiles as Profile[]).some((sp) => sp.id === p.id)),
-        ] }));
+        ] })); }
     } catch { /* local copy still shows */ }
   };
   const logInLocal = (id: string) => { // no-database fallback only
@@ -323,13 +407,33 @@ export default function Home() {
     if (cloud) { try { await fetch("/api/auth", { method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ action: "logout" }) }); } catch { /* cookie expires anyway */ } }
-    setLoggedIn(false); setMeId(null); setSheet(null); setFavOnly(false); setDoneOnly(false);
+    setLoggedIn(false); setMeId(null); syncedRef.current = null; setSheet(null); setFavOnly(false); setDoneOnly(false);
     try { localStorage.setItem(SESSION_KEY, "out"); } catch { /* noop */ }
     // Clear my private data from this device; the account keeps it all.
     if (cloud && meId) setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) =>
       p.id === meId ? { ...p, pantry: [], pantryMeta: {}, favs: [], done: {}, imported: [], checkedIngredients: {}, reelCollections: [], skippedReels: [], followingCookbooks: [], likedCookbooks: [] } : p) }));
   };
   const requireLogin = () => { setSheet("profile"); };
+  const viewLabel = { recipes: "All recipes", today: "Bake today", watch: "Watch",
+    discover: "Discover", techniques: "Techniques", add: "Add a recipe" }[view];
+  const openRecipe = (id: number) => { setRecipeReturn(null); setOpenId(id); };
+  const openRecipeFrom = (from: "profile" | "pantry" | "search") => (id: number) => {
+    setSheet(null); setSearchOpen(false); setRecipeReturn(from); setOpenId(id); };
+  const closeRecipe = () => {
+    setOpenId(null);
+    if (recipeReturn === "search") setSearchOpen(true);
+    else if (recipeReturn) setSheet(recipeReturn);
+    setRecipeReturn(null); };
+  const closeSheet = () => {
+    const back = sheet === "profile" ? profileReturn : null;
+    setSheet(back); setProfileReturn(null); };
+  const recipeBackLabel = recipeReturn === "profile" ? "← Back to profile"
+    : recipeReturn === "pantry" ? "← Back to pantry"
+    : recipeReturn === "search" ? "← Back to search"
+    : `← ${viewLabel}`;
+  const sheetBackLabel = openId !== null ? "← Back to recipe"
+    : profileReturn === "pantryGuest" && sheet === "profile" ? "← Back to pantry"
+    : `← ${viewLabel}`;
   const pantry = useMemo(() => new Set(me?.pantry ?? []), [me]);
   const updateMe = (fn: (p: Profile) => Profile) => {
     if (!loggedIn) { requireLogin(); return; }
@@ -354,11 +458,12 @@ export default function Home() {
       (cat === "All" || r.category === cat) && (!tag || hasFlavor(r, tag)) &&
       matchesTime(r, timeFilter) && (!difficulty || difficultyOf(r) === difficulty) &&
       (!favOnly || me.favs.includes(r.id)) && (!doneOnly || me.done[r.id]) &&
+      (!mineOnly || (me.imported ?? []).some((x) => x.id === r.id)) &&
       (!query || `${r.title} ${r.groupLabel ?? ""} ${r.creator} ${r.tags.join(" ")} ${r.summary}`.toLowerCase().includes(query)));
     const m = new Map<string, Recipe[]>();
     for (const r of list) { const k = r.groupLabel || r.title; m.set(k, [...(m.get(k) ?? []), r]); }
     return [...m.values()];
-  }, [data, me, q, cat, tag, timeFilter, difficulty, favOnly, doneOnly, allRecipes, recipesOnly, techniques, view]);
+  }, [data, me, q, cat, tag, timeFilter, difficulty, favOnly, doneOnly, mineOnly, allRecipes, recipesOnly, techniques, view]);
 
   if (!data || !db || !me) return (<>
     <BakingLoader />
@@ -380,6 +485,7 @@ export default function Home() {
       if (dimension !== "difficulty" && difficulty && difficultyOf(r) !== difficulty) continue;
       if (favOnly && !me.favs.includes(r.id)) continue;
       if (doneOnly && !me.done[r.id]) continue;
+      if (mineOnly && !(me.imported ?? []).some((x) => x.id === r.id)) continue;
       if (query && !`${r.title} ${r.groupLabel ?? ""} ${r.creator} ${r.tags.join(" ")} ${r.summary}`
         .toLowerCase().includes(query)) continue;
       keys.add(r.groupLabel || r.title);
@@ -401,7 +507,7 @@ export default function Home() {
   };
   const open = allRecipes.find((r) => r.id === openId) ?? null;
   const bakeToday = () => { setView("today"); window.scrollTo({ top: 0, behavior: "smooth" }); };
-  const clearFilters = () => { setQ(""); clearGroupedFilters(); setFavOnly(false); setDoneOnly(false); };
+  const clearFilters = () => { setQ(""); clearGroupedFilters(); setFavOnly(false); setDoneOnly(false); setMineOnly(false); };
   const shortcodeOf = (u: string | null | undefined) => u?.match(/instagram\.com\/(?:reel|p)\/([\w-]+)/)?.[1] ?? null;
   const inBook = (url: string | null | undefined) => {
     if (!url) return false;
@@ -440,6 +546,7 @@ export default function Home() {
     ...(tag ? [{ key: "tag", label: tag, clear: () => setTag("") }] : []),
     ...(favOnly ? [{ key: "fav", label: "Favorites", clear: () => setFavOnly(false) }] : []),
     ...(doneOnly ? [{ key: "done", label: "Made it", clear: () => setDoneOnly(false) }] : []),
+    ...(mineOnly ? [{ key: "mine", label: "Added by me", clear: () => setMineOnly(false) }] : []),
   ];
 
   // Tab switches land at the top of the new view: from deep in the
@@ -486,25 +593,16 @@ export default function Home() {
             <button className={view === "techniques" ? "on" : ""} aria-current={view === "techniques" ? "page" : undefined} onClick={() => goView("techniques")}>Techniques</button>
           </nav>
           <div className="nav-primary-right">
-            <div className={`add-menu${addOpen ? " open" : ""}`}>
-              <button className={`btn btn-primary nav-add${view === "extractor" || view === "import" ? " on" : ""}`}
-                aria-haspopup="menu" aria-expanded={addOpen} onClick={() => setAddOpen(!addOpen)}>
-                <Icon name="plus" /> Add
-                <svg className="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
-              </button>
-              {addOpen && (
-                <div className="add-panel" role="menu" aria-label="Add a recipe">
-                  <button role="menuitem" onClick={() => { setAddOpen(false); goView("extractor"); }}>
-                    <Icon name="play" /> Add from a reel</button>
-                  <button role="menuitem" onClick={() => { setAddOpen(false); goView("import"); }}>
-                    <Icon name="plus" /> Import a recipe</button>
-                </div>)}
-            </div>
+            <button className={`btn btn-primary nav-add${view === "add" ? " on" : ""}`}
+              aria-current={view === "add" ? "page" : undefined} onClick={() => goView("add")}>
+              <Icon name="plus" /> Add
+            </button>
             {loggedIn ? (
               <div className={`account-menu${accountOpen ? " open" : ""}`}>
                 <button className="account-trigger" aria-haspopup="menu" aria-expanded={accountOpen}
                   onClick={() => setAccountOpen(!accountOpen)}>
-                  <span className="monogram">{me.name.charAt(0)}</span>
+                  <span className="monogram">{me.avatarUrl
+                    ? <img src={me.avatarUrl} alt="" /> : me.name.charAt(0)}</span>
                   <span className="account-name">{me.name}</span>
                   <svg className="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
                 </button>
@@ -533,6 +631,7 @@ export default function Home() {
               onClick={() => setShowTags(!showTags)}><Icon name="sliders" /> Filters{groupedFilterCount ? <span className="n">{groupedFilterCount}</span> : null}</button>
             <button className={favOnly ? "on" : ""} aria-pressed={favOnly} onClick={() => loggedIn ? setFavOnly(!favOnly) : requireLogin()}><HeartIcon filled={favOnly} /> Favorites</button>
             <button className={doneOnly ? "on" : ""} aria-pressed={doneOnly} onClick={() => loggedIn ? setDoneOnly(!doneOnly) : requireLogin()}><Icon name="check" /> Made it</button>
+            <button className={mineOnly ? "on" : ""} aria-pressed={mineOnly} onClick={() => loggedIn ? setMineOnly(!mineOnly) : requireLogin()}><Icon name="bookmark" filled={mineOnly} /> Added by me{loggedIn && me.imported?.length ? <span className="n">{me.imported.length}</span> : null}</button>
           </nav>
           <nav aria-label="My kitchen" className="nav-kitchen">
             <span className="nav-group-label">My kitchen</span>
@@ -639,19 +738,18 @@ export default function Home() {
           <BakeTodayPanel query={q} onQuery={setQ} me={me} pantry={pantry} loggedIn={loggedIn} recipes={recipesOnly}
             interests={[...new Set(recipesOnly.filter((r) => me.favs.includes(r.id))
               .flatMap((r) => [r.category, ...r.tags]))].slice(0, 10)}
-            onOpen={setOpenId} addState={addState} onAdd={addToBook} />
-        ) : view === "extractor" ? (
-          <ExtractorPanel me={me} loggedIn={loggedIn} onRequireLogin={requireLogin} onOpen={setOpenId}
-            onExtracted={(recipes) => setExtracted(recipes)} />
-        ) : view === "import" ? (
+            onOpen={openRecipe} addState={addState} onAdd={addToBook} />
+        ) : view === "add" ? (<>
           <ImportPanel me={me} updateMe={updateMe} loggedIn={loggedIn}
             onRequireLogin={requireLogin}
-            onSaved={(id) => { setView("recipes"); setOpenId(id); }} />
-        ) : view === "watch" ? (
-          <WatchFeed query={q} saved={recipesOnly} onOpen={setOpenId} addState={addState} onAdd={addToBook} loggedIn={loggedIn} me={me} updateMe={updateMe} onRequireLogin={requireLogin} />
+            onSaved={(id) => { setView("recipes"); openRecipe(id); }} />
+          <ExtractorPanel me={me} loggedIn={loggedIn} onRequireLogin={requireLogin} onOpen={openRecipe}
+            onExtracted={(recipes) => setExtracted(recipes)} queueOnly />
+        </>) : view === "watch" ? (
+          <WatchFeed query={q} saved={recipesOnly} onOpen={openRecipe} addState={addState} onAdd={addToBook} loggedIn={loggedIn} me={me} updateMe={updateMe} onRequireLogin={requireLogin} />
         ) : view === "discover" ? (
           <DiscoverCookbooks query={q} db={db} me={me} recipes={allRecipes} loggedIn={loggedIn}
-            updateMe={updateMe} onRequireLogin={requireLogin} onOpen={setOpenId} />
+            updateMe={updateMe} onRequireLogin={requireLogin} onOpen={openRecipe} />
         ) : view === "techniques" ? (<>
           <div className="section-head techniques-head">
             <h2>Techniques</h2>
@@ -659,14 +757,14 @@ export default function Home() {
           <p className="count">{groups.length} technique{groups.length === 1 ? "" : "s"}</p>
           <section className="grid">
             {groups.map((g) => <RecipeCard key={g[0].id} group={g} me={me} pantry={pantry} db={db}
-              onOpen={() => setOpenId(g[0].id)} />)}
+              onOpen={() => openRecipe(g[0].id)} />)}
           </section>
           {!groups.length && <div className="empty-state"><BakingIcons variant="empty" /><p>No techniques match those filters.</p><button className="btn" onClick={clearFilters}>Clear all filters</button></div>}
         </>) : (<>
-        <p className="count">{extractedReady ? groups.length : " "} recipe{groups.length === 1 ? "" : "s"}{favOnly ? " · favorites" : ""}{doneOnly ? " · made it" : ""}</p>
+        <p className="count">{extractedReady ? groups.length : " "} recipe{groups.length === 1 ? "" : "s"}{favOnly ? " · favorites" : ""}{doneOnly ? " · made it" : ""}{mineOnly ? " · added by me" : ""}</p>
         <section className="grid">
           {groups.map((g) => <RecipeCard key={g[0].id} group={g} me={me} pantry={pantry} db={db}
-            onOpen={() => setOpenId(g[0].id)} />)}
+            onOpen={() => openRecipe(g[0].id)} />)}
         </section>
         {!groups.length && <div className="empty-state"><BakingIcons variant="empty" /><p>Nothing matches those filters.</p><button className="btn" onClick={clearFilters}>Clear all filters</button></div>}
 
@@ -698,21 +796,25 @@ export default function Home() {
 
       {open && <RecipeModal key={open.id} recipe={open} variants={allRecipes.filter((r) => r.groupLabel && r.groupLabel === open.groupLabel)}
         me={me} db={db} pantry={pantry} updateMe={updateMe} loggedIn={loggedIn} onRequireLogin={requireLogin}
-        onSwitch={setOpenId} onClose={() => setOpenId(null)} />}
+        onSwitch={setOpenId} backLabel={recipeBackLabel} onClose={closeRecipe} />}
       {sheet === "pantry" && <PantrySheet data={data} me={me} recipes={allRecipes} updateMe={updateMe}
-        onClose={() => setSheet(null)} onOpen={(id) => { setSheet(null); setOpenId(id); }} />}
-      {sheet === "pantryGuest" && <PantryGuestSheet
-        onClose={() => setSheet(null)} onLogin={() => setSheet("profile")} />}
+        backLabel={sheetBackLabel}
+        onClose={closeSheet} onOpen={openRecipeFrom("pantry")} />}
+      {sheet === "pantryGuest" && <PantryGuestSheet backLabel={sheetBackLabel}
+        onClose={closeSheet}
+        onLogin={() => { setProfileReturn("pantryGuest"); setSheet("profile"); }} />}
       {sheet === "profile" && <ProfileSheet db={db} setDb={setDb} data={data} recipes={allRecipes} loggedIn={loggedIn}
         cloud={cloud} meId={meId} onAuth={onAuth} onLogInLocal={logInLocal} onLogOut={logOut}
-        onClose={() => setSheet(null)} onOpen={(id) => { setSheet(null); setOpenId(id); }} />}
+        backLabel={sheetBackLabel}
+        onClose={closeSheet} onOpen={openRecipeFrom("profile")} />}
       {searchOpen && <GlobalSearch recipes={recipesOnly} techniques={techniques} ideas={data.ideas}
         onClose={() => setSearchOpen(false)}
-        onOpenRecipe={(id) => { setSearchOpen(false); setOpenId(id); }}
+        onOpenRecipe={openRecipeFrom("search")}
         onWatch={() => { setSearchOpen(false); goView("watch"); }} />}
       {welcomeOpen && <WelcomeScreen onClose={() => closeWelcome()}
         onLogin={() => closeWelcome(() => setSheet("profile"))} />}
-      {cookbookOpen && <CookbookSheet recipes={recipesOnly} me={me} loggedIn={loggedIn} onClose={() => setCookbookOpen(false)} />}
+      {cookbookOpen && <CookbookSheet recipes={recipesOnly} me={me} loggedIn={loggedIn}
+        backLabel={`← ${viewLabel}`} onClose={() => setCookbookOpen(false)} />}
     </>
   );
 }
@@ -991,6 +1093,16 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
     updateMe((p) => ({ ...p, favs: [...new Set([...p.favs, recipe.id])] }));
     showToast(`Saved ${recipe.groupLabel || recipe.title} to your book`);
   };
+  // IG-style avatar: gradient ring, photo if the baker added one,
+  // otherwise their initial. Public bits only, as everywhere here.
+  const bakerAvatar = (owner: Profile, size: "sm" | "lg" = "sm") => (
+    <span className={`baker-avatar baker-avatar-${size}`} aria-hidden="true">
+      <span className="baker-avatar-inner">
+        {owner.avatarUrl
+          ? <img src={owner.avatarUrl} alt="" />
+          : owner.name.trim().charAt(0).toUpperCase() || "B"}
+      </span>
+    </span>);
   const socialButtons = (owner: Profile) => {
     const following = (me.followingCookbooks ?? []).includes(owner.id);
     const liked = (me.likedCookbooks ?? []).includes(owner.id);
@@ -1012,51 +1124,67 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
     const { owner } = selected;
     const entries = discoverQ.trim()
       ? selected.entries.filter((e) => entryMatches(e, owner.name)) : selected.entries;
+    const followers = counts[owner.id]?.followers ?? 0;
+    const reviewed = entries.filter((e) => e.rating?.review?.trim());
     return (
       <section className="discover-wrap" aria-label={`${owner.name}'s cookbook`}>
         <button type="button" className="text-link discover-back" onClick={() => setOpenCookbookId(null)}>
-          ← All cookbooks</button>
-        <div className="discover-detail-head">
-          <span className="discover-monogram" aria-hidden="true">{owner.name.charAt(0)}</span>
-          <div>
-            <h2>{owner.name}&apos;s cookbook</h2>
-            <p>{entries.length} public {entries.length === 1 ? "bake" : "bakes"} · {selected.reviewCount} {selected.reviewCount === 1 ? "review" : "reviews"} · {selected.photoCount} bake {selected.photoCount === 1 ? "photo" : "photos"}</p>
-          </div>
+          ← All bakers</button>
+        <div className="baker-profile-head">
+          {bakerAvatar(owner, "lg")}
+          <dl className="baker-stats" aria-label={`${owner.name}'s stats`}>
+            <div><dd>{selected.entries.length}</dd><dt>{selected.entries.length === 1 ? "bake" : "bakes"}</dt></div>
+            <div><dd>{selected.reviewCount}</dd><dt>{selected.reviewCount === 1 ? "review" : "reviews"}</dt></div>
+            <div><dd>{selected.photoCount}</dd><dt>{selected.photoCount === 1 ? "photo" : "photos"}</dt></div>
+            <div><dd>{followers}</dd><dt>{followers === 1 ? "follower" : "followers"}</dt></div>
+          </dl>
+        </div>
+        <div className="baker-profile-id">
+          <h2>{owner.name}</h2>
+          <p>Public cookbook · ratings, reviews and bake photos they chose to share</p>
           {socialButtons(owner)}
         </div>
         {toast && <p className="watch-toast" role="status">{toast}</p>}
         {!entries.length ? (
           <div className="empty-state"><BakingIcons variant="empty" />
             <p>{owner.name} has not shared any reviews or bake photos yet.</p></div>
-        ) : (
-          <div className="discover-entry-list">
+        ) : (<>
+          <div className="baker-grid" aria-label={`${owner.name}'s bakes`}>
             {entries.map(({ recipe, rating, photos }) => (
-              <article key={recipe.id} className="discover-entry">
-                <button type="button" className="discover-entry-main" onClick={() => onOpen(recipe.id)}>
-                  <span className="discover-entry-cover">
-                    {photos[0] || recipe.imageUrl
-                      ? <SafeImage src={photos[0] ?? recipe.imageUrl!} label={recipe.title} loading="lazy" />
-                      : <span className="media-initial">{recipe.title.charAt(0)}</span>}
-                  </span>
-                  <span className="discover-entry-text">
+              <div key={recipe.id} className="baker-tile">
+                <button type="button" className="baker-tile-main" onClick={() => onOpen(recipe.id)}
+                  aria-label={`${recipe.groupLabel || recipe.title}${rating?.stars ? `, rated ${rating.stars} of 5` : ""}`}>
+                  {photos[0] || recipe.imageUrl
+                    ? <SafeImage src={photos[0] ?? recipe.imageUrl!} label={recipe.title} loading="lazy" />
+                    : <span className="media-initial">{recipe.title.charAt(0)}</span>}
+                  <span className="baker-tile-meta">
                     <strong>{recipe.groupLabel || recipe.title}</strong>
-                    <span>{[recipe.creator, cardTime(recipe.timeText).label].filter(Boolean).join(" · ")}</span>
-                    {rating?.stars ? <span className="discover-stars" aria-label={`${rating.stars} out of 5 stars`}>
-                      {"★".repeat(rating.stars)}{"☆".repeat(5 - rating.stars)}</span> : null}
-                    {rating?.review?.trim() && <span className="discover-review">“{rating.review.trim()}”</span>}
+                    {rating?.stars ? <span aria-hidden="true">{"★".repeat(rating.stars)}</span> : null}
                   </span>
                 </button>
-                {photos.length > 1 && (
-                  <div className="discover-entry-photos" aria-label={`${owner.name}'s bake photos`}>
-                    {photos.slice(1, 5).map((src, i) => (
-                      <SafeImage key={`${src}-${i}`} src={src} label={recipe.title} loading="lazy" />))}
-                  </div>)}
-                <button type="button" className="btn discover-save" onClick={() => saveRecipe(recipe)}>
-                  <Icon name={me.favs.includes(recipe.id) ? "check" : "bookmark"} filled={me.favs.includes(recipe.id)} />
-                  {me.favs.includes(recipe.id) ? "Saved" : "Save to my book"}
+                <button type="button" className="baker-tile-save" onClick={() => saveRecipe(recipe)}
+                  aria-label={me.favs.includes(recipe.id)
+                    ? `${recipe.groupLabel || recipe.title} is saved in your book`
+                    : `Save ${recipe.groupLabel || recipe.title} to my book`}>
+                  <Icon name={me.favs.includes(recipe.id) ? "check" : "bookmark"}
+                    filled={me.favs.includes(recipe.id)} />
                 </button>
-              </article>))}
-          </div>)}
+              </div>))}
+          </div>
+          {reviewed.length > 0 && (
+            <div className="baker-reviews">
+              <h3>{owner.name}&apos;s reviews</h3>
+              {reviewed.map(({ recipe, rating }) => (
+                <button key={recipe.id} type="button" className="baker-review"
+                  onClick={() => onOpen(recipe.id)}>
+                  <strong>{recipe.groupLabel || recipe.title}</strong>
+                  {rating?.stars ? <span className="discover-stars"
+                    aria-label={`${rating.stars} out of 5 stars`}>
+                    {"★".repeat(rating.stars)}{"☆".repeat(5 - rating.stars)}</span> : null}
+                  <span className="discover-review">“{rating!.review.trim()}”</span>
+                </button>))}
+            </div>)}
+        </>)}
       </section>);
   }
 
@@ -1090,7 +1218,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
           to follow bakers and see their bakes here.</p>
       ) : !followingIds.size ? (
         <p className="account-empty">You are not following anyone yet. Tap Follow on a
-          cookbook below and their public bakes will show up here.</p>
+          baker below and their public bakes will show up here.</p>
       ) : !feedItems.length ? (
         <p className="account-empty">No public bakes from the bakers you follow
           {discoverQ.trim() ? " match that search" : " yet"}.</p>
@@ -1106,7 +1234,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
                 </span>
                 <span className="discover-entry-text">
                   <span className="feed-owner">
-                    <span className="monogram">{owner.name.charAt(0)}</span> {owner.name} baked</span>
+                    {bakerAvatar(owner)} {owner.name} baked</span>
                   <strong>{recipe.groupLabel || recipe.title}</strong>
                   {rating?.stars ? <span className="discover-stars" aria-label={`${rating.stars} out of 5 stars`}>
                     {"★".repeat(rating.stars)}{"☆".repeat(5 - rating.stars)}</span> : null}
@@ -1129,8 +1257,18 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
   return (
     <section className="discover-wrap" aria-label="Discover cookbooks">
       <div className="section-head discover-head">
-        <h2>Discover cookbooks</h2>
+        <h2>Discover bakers</h2>
       </div>
+      {visibleCookbooks.length > 0 && (
+        <div className="baker-stories" aria-label="Bakers">
+          {visibleCookbooks.map(({ owner }) => (
+            <button key={owner.id} type="button" className="baker-story"
+              onClick={() => setOpenCookbookId(owner.id)}
+              aria-label={`Open ${owner.name}'s cookbook`}>
+              {bakerAvatar(owner)}
+              <span>{owner.name}</span>
+            </button>))}
+        </div>)}
       {feed}
       {toast && <p className="watch-toast" role="status">{toast}</p>}
       {discoverQ.trim() && (
@@ -1145,21 +1283,25 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
           <p>No bakes match “{discoverQ.trim()}” yet — try a shorter search.</p></div>
       ) : (
         <div className="cookbook-grid">
-          {visibleCookbooks.map(({ owner, entries, reviewCount, photoCount, cover }) => (
-            <article key={owner.id} className="cookbook-card">
-              <button type="button" className="cookbook-card-main" onClick={() => setOpenCookbookId(owner.id)}
+          {visibleCookbooks.map(({ owner, entries, reviewCount, photoCount }) => (
+            <article key={owner.id} className="cookbook-card baker-card">
+              <button type="button" className="baker-card-head" onClick={() => setOpenCookbookId(owner.id)}
                 aria-label={`Open ${owner.name}'s cookbook`}>
-                <span className="cookbook-cover">
-                  {cover
-                    ? <SafeImage src={cover} label={owner.name} loading="lazy" />
-                    : <span className="media-initial">{owner.name.charAt(0)}</span>}
+                {bakerAvatar(owner)}
+                <span className="baker-card-id">
+                  <strong>{owner.name}</strong>
+                  <span>{entries.length} {entries.length === 1 ? "bake" : "bakes"} · {reviewCount} {reviewCount === 1 ? "review" : "reviews"} · {photoCount} {photoCount === 1 ? "photo" : "photos"}</span>
                 </span>
-                <span className="cookbook-card-text">
-                  <strong>{owner.name}&apos;s cookbook</strong>
-                  <span>{entries.length} public {entries.length === 1 ? "bake" : "bakes"} · {reviewCount} {reviewCount === 1 ? "review" : "reviews"} · {photoCount} {photoCount === 1 ? "photo" : "photos"}</span>
-                  <span className="cookbook-card-open">Open cookbook →</span>
-                </span>
+                <span className="baker-card-open" aria-hidden="true">→</span>
               </button>
+              <div className="baker-card-strip" aria-hidden="true">
+                {entries.slice(0, 3).map(({ recipe, photos }) => (
+                  <span key={recipe.id} className="baker-card-thumb">
+                    {photos[0] || recipe.imageUrl
+                      ? <SafeImage src={photos[0] ?? recipe.imageUrl!} label={recipe.title} loading="lazy" />
+                      : <span className="media-initial">{recipe.title.charAt(0)}</span>}
+                  </span>))}
+              </div>
               {socialButtons(owner)}
             </article>))}
         </div>)}
@@ -1809,7 +1951,12 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
         {(r.imported || r.category.toLowerCase() === "imported")
           ? <span className="badge imported-badge">Imported</span>
           : <span className="badge">{r.category}</span>}
-        {group.length > 1 && <span className="badge versions">{group.length} versions</span>}
+        {group.length > 1 && <span className="badge versions"
+          title={`${group.length} takes on this bake, grouped into one card. Open it to switch between them.`}>
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"
+            strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M12 3 21 8l-9 5-9-5 9-5Z" /><path d="m3 13 9 5 9-5" />
+          </svg>{group.length} versions</span>}
         {me.done[r.id] && <span className="badge done-badge"><Icon name="check" /> Made it</span>}
         {me.favs.includes(r.id) && <span className="badge fav-badge" aria-label="Favorite"><HeartIcon filled /></span>}
         {r.imageUrl && r.sourceUrl && (
@@ -1858,10 +2005,11 @@ function toMetric(amount: string): string {
     .replace(new RegExp(`${NUM}\\s*oz\\b`, "gi"), (_, n) => `${Math.round(val(n) * 28)} g`);
 }
 
-function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, onRequireLogin, onSwitch, onClose }: {
+function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, onRequireLogin, onSwitch, onClose, backLabel }: {
   recipe: Recipe; variants: Recipe[]; me: Profile; db: ProfileDB; pantry: Set<string>;
   updateMe: (fn: (p: Profile) => Profile) => void; loggedIn: boolean;
   onRequireLogin: () => void; onSwitch: (id: number) => void; onClose: () => void;
+  backLabel: string;
 }) {
   const [scale, setScale] = useState(1);
   // Checked = "I have it", unchecked = on the grocery list. Starts from
@@ -2066,7 +2214,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
   return (
     <Backdrop onClose={onClose}><div className="sheet recipe-sheet">
       <div className="sheet-top no-print">
-        <button className="icon-btn" onClick={onClose}>← All recipes</button>
+        <button className="icon-btn" onClick={onClose}>{backLabel}</button>
         <div className="sheet-top-actions">
           <button className={`icon-btn${me.favs.includes(r.id) ? " faved" : ""}`}
             onClick={() => updateMe((p) => ({ ...p, favs: p.favs.includes(r.id) ? p.favs.filter((f) => f !== r.id) : [...p.favs, r.id] }))}>
@@ -3229,8 +3377,8 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
   const readyCount = photos.filter((p) => p.status === "ready" || p.status === "done").length;
   return (
     <section className="import-panel">
-      <h2>Import a recipe</h2>
-      <p className="sub">Drop a photo of a recipe card or cookbook page, paste a link, or paste the text.</p>
+      <h2>Add a recipe</h2>
+      <p className="sub">Paste a reel, TikTok or recipe link, drop a photo of a recipe card or cookbook page, or paste the text. Reel links are extracted for you and land in the queue below.</p>
       <PhotoDropZone onFiles={addFiles} disabled={busy}
         accept="image/*,.heic,.heif,application/pdf,.pdf"
         label="Add recipe photos or a PDF"
@@ -3512,10 +3660,10 @@ function PantryScan({ data, me, updateMe }: {
     </section>);
 }
 
-function PantrySheet({ data, me, recipes, updateMe, onClose, onOpen }: {
+function PantrySheet({ data, me, recipes, updateMe, onClose, onOpen, backLabel }: {
   data: BoardData; me: Profile; recipes: Recipe[];
   updateMe: (fn: (p: Profile) => Profile) => void;
-  onClose: () => void; onOpen: (id: number) => void;
+  onClose: () => void; onOpen: (id: number) => void; backLabel: string;
 }) {
   const [custom, setCustom] = useState("");
   const all = useMemo(() => {
@@ -3544,7 +3692,7 @@ function PantrySheet({ data, me, recipes, updateMe, onClose, onOpen }: {
     .sort((a, b) => a.days - b.days);
   return (
     <Backdrop onClose={onClose}><div className="sheet">
-      <button className="btn" onClick={onClose}>← Back</button>
+      <button className="btn" onClick={onClose}>{backLabel}</button>
       <h2 style={{ fontFamily: "Fraunces,serif" }}>{me.name}&apos;s pantry</h2>
       <PantryScan data={data} me={me} updateMe={updateMe} />
 
@@ -3653,12 +3801,12 @@ function InstallPrompt() {
 }
 
 /* ---------- pantry for guests: explain first, then login ---------- */
-function PantryGuestSheet({ onClose, onLogin }: { onClose: () => void; onLogin: () => void }) {
+function PantryGuestSheet({ onClose, onLogin, backLabel }: { onClose: () => void; onLogin: () => void; backLabel: string }) {
   return (
     <Backdrop onClose={onClose}><div className="sheet pantry-guest-sheet">
       <div className="sheet-top">
         <h2>Pantry</h2>
-        <button className="btn" onClick={onClose}>← Back</button>
+        <button className="btn" onClick={onClose}>{backLabel}</button>
       </div>
       <p className="pantry-guest-lead">Keep a list of the ingredients you already have at home.
         Baking Hub then shows which recipes you can make, what is missing,
@@ -3679,11 +3827,12 @@ function PantryGuestSheet({ onClose, onLogin }: { onClose: () => void; onLogin: 
 }
 
 /* ---------- accounts: claim, log in, settings ---------- */
-function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth, onLogInLocal, onLogOut, onClose, onOpen }: {
+function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth, onLogInLocal, onLogOut, onClose, onOpen, backLabel }: {
   db: ProfileDB; setDb: (db: ProfileDB) => void; data: BoardData; recipes: Recipe[];
   loggedIn: boolean; cloud: boolean; meId: string | null;
   onAuth: (id: string) => void; onLogInLocal: (id: string) => void;
   onLogOut: () => void; onClose: () => void; onOpen: (id: number) => void;
+  backLabel: string;
 }) {
   const [username, setUsername] = useState("");
   const [mode, setMode] = useState<"login" | "register" | "claim">("login");
@@ -3780,6 +3929,43 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
     p.id === me.id
       ? { ...p, followingCookbooks: (p.followingCookbooks ?? []).filter((x) => x !== id) }
       : p) });
+  const [photoStatus, setPhotoStatus] = useState("");
+  const setAvatar = (avatarUrl: string | null) => {
+    setDb({ ...db, profiles: db.profiles.map((p) =>
+      p.id === me.id ? { ...p, avatarUrl } : p) });
+    setPhotoStatus(avatarUrl ? "Profile photo updated." : "Profile photo removed.");
+  };
+  // Center-crop square, shrink to 512px, store as a small JPEG data
+  // URL on the profile (same storage pattern as bake photos).
+  const setProfilePhoto = async (file: File) => {
+    try {
+      let bmp: ImageBitmap | HTMLImageElement;
+      try { bmp = await createImageBitmap(file); }
+      catch {
+        const url = URL.createObjectURL(file);
+        try {
+          bmp = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => resolve(img);
+            img.onerror = reject;
+            img.src = url;
+          });
+        } finally { URL.revokeObjectURL(url); }
+      }
+      const w = bmp instanceof HTMLImageElement ? bmp.naturalWidth : bmp.width;
+      const h = bmp instanceof HTMLImageElement ? bmp.naturalHeight : bmp.height;
+      if (!w || !h) throw new Error("empty image");
+      const side = Math.min(w, h);
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 512;
+      canvas.getContext("2d")!.drawImage(bmp,
+        (w - side) / 2, (h - side) / 2, side, side, 0, 0, 512, 512);
+      if (bmp instanceof ImageBitmap) bmp.close();
+      setAvatar(canvas.toDataURL("image/jpeg", 0.85));
+    } catch {
+      setPhotoStatus("That photo couldn't be read here — try a JPG or PNG screenshot of it.");
+    }
+  };
   const rated = Object.values(me.ratings).filter((r) => r.stars > 0);
   const avgRating = rated.length ? (rated.reduce((a, r) => a + r.stars, 0) / rated.length).toFixed(1) : "—";
   // Made recipes can come from anywhere in the book — seed recipes,
@@ -3787,7 +3973,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
   // data.recipes (the seed set) made this list show empty while the
   // "recipes made" count above it was non-zero. Rows whose recipe is
   // truly gone stay visible as such instead of silently vanishing.
-  const [bakeSort, setBakeSort] = useState<"recent" | "rating" | "favorites">("recent");
+  const [bakeSort, setBakeSort] = useState<"recent" | "rating">("recent");
   const [favOnly, setFavOnly] = useState(false);
   const allBakes = Object.entries(me.done)
     .map(([id, date]) => ({ id: Number(id), date: String(date).slice(0, 10),
@@ -3799,9 +3985,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
     .filter((b) => !favOnly || b.favorite)
     .sort((a, b) => bakeSort === "rating"
       ? b.stars - a.stars || b.date.localeCompare(a.date)
-      : bakeSort === "favorites"
-        ? Number(b.favorite) - Number(a.favorite) || b.stars - a.stars || b.date.localeCompare(a.date)
-        : b.date.localeCompare(a.date));
+      : b.date.localeCompare(a.date));
   const favorites = me.favs
     .map((id) => recipes.find((x) => x.id === id) ?? data.recipes.find((x) => x.id === id))
     .filter((r): r is Recipe => Boolean(r));
@@ -3841,7 +4025,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
   return (
     <Backdrop onClose={onClose}><div className="sheet account-sheet">
       <div className="account-top">
-        <button className="btn" onClick={onClose}>← Back</button>
+        <button className="btn" onClick={onClose}>{backLabel}</button>
         <span className="account-top-actions">
           {loggedIn && <button className="btn" onClick={onLogOut}>Log out</button>}
         </span>
@@ -3849,7 +4033,9 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
 
       <header className="account-header">
         <span className="account-avatar" aria-hidden="true">
-          {(loggedIn ? me.name : "B").trim().charAt(0).toUpperCase() || "B"}</span>
+          {loggedIn && me.avatarUrl
+            ? <img src={me.avatarUrl} alt="" />
+            : (loggedIn ? me.name : "B").trim().charAt(0).toUpperCase() || "B"}</span>
         <div className="account-id">
           <p className="eyebrow">{loggedIn ? "Baking Hub account" : "Log in to Baking Hub"}</p>
           <h2>{loggedIn ? me.name : mode === "register" ? "Create your account" : "Welcome back"}</h2>
@@ -3862,6 +4048,21 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
           </p>
         </div>
       </header>
+
+      {loggedIn && (
+        <div className="profile-photo-actions">
+          <label className="btn profile-photo-btn">
+            <Icon name="camera" /> {me.avatarUrl ? "Change profile photo" : "Add profile photo"}
+            <input type="file" accept="image/*" className="visually-hidden"
+              aria-label={me.avatarUrl ? "Change profile photo" : "Add profile photo"}
+              onChange={(e) => { const f = e.target.files?.[0]; e.target.value = "";
+                if (f) void setProfilePhoto(f); }} />
+          </label>
+          {me.avatarUrl && (
+            <button type="button" className="btn" onClick={() => setAvatar(null)}>
+              Remove photo</button>)}
+          {photoStatus && <p className="import-status" role="status">{photoStatus}</p>}
+        </div>)}
 
       {loggedIn && (
         <dl className="account-stats" aria-label={`${me.name}'s baking stats`}>
@@ -3935,7 +4136,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
           {allBakes.length > 0 && (
             <div className="bake-controls">
               <div className="segmented" role="group" aria-label="Sort your bakes">
-                {([["recent", "Recent"], ["rating", "Highest rated"], ["favorites", "Favorites first"]] as const)
+                {([["recent", "Recent"], ["rating", "Highest rated"]] as const)
                   .map(([value, label]) => (
                     <button key={value} type="button" aria-pressed={bakeSort === value}
                       className={bakeSort === value ? "on" : ""}
@@ -4288,8 +4489,9 @@ function GlobalSearch({ recipes, techniques, ideas, onClose, onOpenRecipe, onWat
 }
 
 /* ---------- print cookbook: pick recipes, cream editorial PDF ---------- */
-function CookbookSheet({ recipes, me, loggedIn, onClose }: {
+function CookbookSheet({ recipes, me, loggedIn, onClose, backLabel }: {
   recipes: Recipe[]; me: Profile; loggedIn: boolean; onClose: () => void;
+  backLabel: string;
 }) {
   const [title, setTitle] = useState(`${me.name === "Guest" ? "My" : `${me.name}'s`} Baking Book`);
   const [filter, setFilter] = useState("");
@@ -4334,7 +4536,7 @@ function CookbookSheet({ recipes, me, loggedIn, onClose }: {
   };
   return (
     <Backdrop onClose={onClose}><div className="sheet cookbook-sheet">
-      <button className="btn" onClick={onClose}>← Back</button>
+      <button className="btn" onClick={onClose}>{backLabel}</button>
       <h2>Make a cookbook</h2>
       <div className="cookbook-controls">
         <label className="field-label">Book title
@@ -4389,9 +4591,12 @@ type QueueItem = {
   resultRecipe: Recipe | null; error: string | null; createdAt: string;
 };
 
-function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted }: {
+function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted, queueOnly }: {
   me: Profile; loggedIn: boolean; onRequireLogin: () => void;
   onOpen: (id: number) => void; onExtracted: (recipes: Recipe[]) => void;
+  /** On the one Add page the import form above handles links
+   *  (reels included); this panel is just the extraction queue. */
+  queueOnly?: boolean;
 }) {
   const [url, setUrl] = useState(""); const [text, setText] = useState("");
   const [photoUrl, setPhotoUrl] = useState(""); const [notes, setNotes] = useState("");
@@ -4430,10 +4635,10 @@ function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted }: {
   return (
     <section className="extractor-panel">
       <div className="section-head techniques-head">
-        <h2>Add from a reel</h2>
+        <h2>{queueOnly ? "Reel queue" : "Add from a reel"}</h2>
       </div>
 
-      <div className="extractor-form">
+      {!queueOnly && (<div className="extractor-form">
         <label>Reel or recipe link
           <input type="url" value={url} onChange={(e) => setUrl(e.target.value)}
             placeholder="https://www.instagram.com/reel/…" autoComplete="off" /></label>
@@ -4455,7 +4660,7 @@ function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted }: {
         {configured === false && <p className="import-status" role="status">
           Saving is unavailable right now — try again in a little while.</p>}
         {status && <p className="import-status" role="status">{busy && <BakingTraceInline label={status} />}{status}</p>}
-      </div>
+      </div>)}
 
       <div className="account-section-head extractor-queue-head">
         <h3>Queue</h3><span>{items.length ? `${items.length} submitted` : "Nothing queued yet"}</span>

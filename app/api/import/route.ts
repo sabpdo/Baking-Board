@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { methodFromInstructions, sectionNames, segmentIngredients } from "@/lib/import-sections";
 export const dynamic = "force-dynamic";
 
 /** Import a recipe from a URL: server-fetch the page, prefer JSON-LD
@@ -117,8 +118,12 @@ export async function POST(req: Request) {
   const lines = strip(html);
   const title = ld?.name ?? meta(html, "og:title") ?? html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1]?.trim() ?? "Imported recipe";
   const image = scrapeImage(html, ld, u);
-  const ingredients = asText(ld?.recipeIngredient);
-  const method = asText(ld?.recipeInstructions);
+  // Method: segment HowToSections (name prefixes its first step,
+  // steps kept). Ingredients are flat in JSON-LD, so their
+  // subsections are recovered from the page's own headings.
+  const method = methodFromInstructions(ld?.recipeInstructions);
+  const ingredients = segmentIngredients(
+    lines, asText(ld?.recipeIngredient), sectionNames(ld?.recipeInstructions));
   return NextResponse.json({
     ok: true, structured: Boolean(ld),
     recipe: {

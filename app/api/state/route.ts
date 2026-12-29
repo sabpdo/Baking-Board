@@ -22,7 +22,7 @@ export async function GET(req: Request) {
     const me = await sessionBaker(req);
     const q = sql();
     const [bakers, pantry, favs, done, ratings, photos, imported, extras] = await Promise.all([
-      q`SELECT id, name, emoji, (password_hash IS NOT NULL) AS claimed FROM bakers ORDER BY created_at`,
+      q`SELECT id, name, emoji, avatar_url, (password_hash IS NOT NULL) AS claimed FROM bakers ORDER BY created_at`,
       q`SELECT baker_id, ingredient, expires_on::text AS expires_on, quantity FROM pantry_items`,
       q`SELECT baker_id, recipe_id FROM favorites`,
       q`SELECT baker_id, recipe_id, done_at::text AS done_at FROM bakes_done`,
@@ -35,7 +35,7 @@ export async function GET(req: Request) {
       const own = me?.id === b.id;
       const ownPantry = own ? pantry.filter((r: any) => r.baker_id === b.id) : [];
       return {
-        id: b.id, name: b.name, emoji: b.emoji ?? "", claimed: Boolean(b.claimed),
+        id: b.id, name: b.name, emoji: b.emoji ?? "", avatarUrl: b.avatar_url ?? null, claimed: Boolean(b.claimed),
         pantry: ownPantry.map((r: any) => r.ingredient),
         pantryMeta: Object.fromEntries(ownPantry
           .filter((r: any) => r.expires_on || r.quantity)
@@ -54,7 +54,8 @@ export async function GET(req: Request) {
             likedCookbooks: Array.isArray(x.likedCookbooks) ? x.likedCookbooks : [] }; })() : {}),
       };
     });
-    return NextResponse.json({ configured: true, me, profiles });
+    return NextResponse.json({ configured: true, me, profiles },
+      { headers: { "Cache-Control": "no-store" } });
   } catch (e) { return NextResponse.json({ configured: true, error: String(e), me: null, profiles: [] }, { status: 500 }); }
 }
 
@@ -72,8 +73,18 @@ export async function POST(req: Request) {
 
   await ensureSchema();
   const q = sql();
+  // Profile photo: small image data URL or https URL; anything else
+  // (including explicit null/empty from Remove) clears it. A profile
+  // that predates the field leaves the stored photo untouched.
+  const avatar = p.avatarUrl === undefined ? undefined
+    : typeof p.avatarUrl === "string" && p.avatarUrl.length < 600_000 &&
+        (/^data:image\/(jpeg|png|webp);base64,/.test(p.avatarUrl) ||
+         /^https:\/\/[^\s]{1,500}$/.test(p.avatarUrl))
+      ? p.avatarUrl : null;
   const queries: any[] = [
-    q`UPDATE bakers SET emoji = ${p.emoji ?? ""} WHERE id = ${me.id}`,
+    avatar === undefined
+      ? q`UPDATE bakers SET emoji = ${p.emoji ?? ""} WHERE id = ${me.id}`
+      : q`UPDATE bakers SET emoji = ${p.emoji ?? ""}, avatar_url = ${avatar} WHERE id = ${me.id}`,
     q`DELETE FROM pantry_items WHERE baker_id = ${me.id}`,
     q`DELETE FROM favorites WHERE baker_id = ${me.id}`,
     q`DELETE FROM bakes_done WHERE baker_id = ${me.id}`,

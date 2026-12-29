@@ -2532,3 +2532,83 @@ input.field-missing::placeholder,textarea.field-missing::placeholder{color:#b455
 .bake-controls .segmented button,.bake-controls .btn{min-height:44px}
 .kind-fav{background:var(--berry,#a63d57);color:#fff}
 .import-rate{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:14px 0}
+
+/* --- Dec 29 batch: versions badge, profile photo, IG baker profiles --- */
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;
+  clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap}
+/* Versions: quiet cream pill with a stacked-cards mark, not a red alert.
+   It means grouped takes on one bake; open the card to switch. */
+.card .badge.versions{background:rgba(250,246,238,.94);color:var(--card-ink,#241a12);
+  border:1.5px solid var(--card-ink,#241a12);transform:none;text-transform:none;
+  letter-spacing:.01em;font-size:.78rem;font-weight:700;
+  display:inline-flex;align-items:center;gap:5px;padding:4px 10px}
+.card .badge.versions svg{width:14px;height:14px;flex:0 0 auto}
+.account-avatar{overflow:hidden}
+.account-avatar img,.monogram img{width:100%;height:100%;object-fit:cover;display:block;border-radius:50%}
+.profile-photo-actions{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:14px 0 4px}
+.profile-photo-btn{cursor:pointer;display:inline-flex;align-items:center;gap:7px}
+.profile-photo-actions .import-status{flex-basis:100%;margin:0}
+/* Baker avatar with story ring */
+.baker-avatar{display:inline-grid;place-items:center;border-radius:50%;flex:0 0 auto;
+  background:linear-gradient(45deg,var(--butter-yellow,#f5c518),var(--tomato,#d93a2b));
+  padding:2.5px;width:56px;height:56px}
+.baker-avatar-lg{width:88px;height:88px;padding:3.5px}
+.baker-avatar-inner{width:100%;height:100%;border-radius:50%;overflow:hidden;
+  background:var(--cream,#faf6ee);color:var(--ink);display:grid;place-items:center;
+  font-family:var(--font-serif),Georgia,serif;font-weight:700;font-size:1.3rem;
+  border:2px solid var(--cream,#faf6ee)}
+.baker-avatar-lg .baker-avatar-inner{font-size:2.1rem}
+.baker-avatar-inner img{width:100%;height:100%;object-fit:cover;display:block}
+/* Stories row */
+.baker-stories{display:flex;gap:16px;overflow-x:auto;padding:6px 2px 14px;
+  scrollbar-width:none}
+.baker-stories::-webkit-scrollbar{display:none}
+.baker-story{border:0;background:none;font:inherit;cursor:pointer;display:grid;
+  justify-items:center;gap:6px;padding:2px;color:var(--ink);min-width:64px}
+.baker-story span:last-child{font-size:.82rem;font-weight:600;max-width:76px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.baker-story:hover .baker-avatar{transform:scale(1.05)}
+.baker-story .baker-avatar{transition:transform .15s ease}
+/* Profile cards */
+.baker-card{padding:16px 16px 6px}
+.baker-card-head{display:flex;align-items:center;gap:12px;border:0;background:none;
+  font:inherit;color:inherit;text-align:left;padding:0;cursor:pointer;width:100%}
+.baker-card-id{display:grid;gap:2px;min-width:0;color:var(--muted);font-size:.88rem}
+.baker-card-id strong{font-size:1.12rem;color:var(--ink)}
+.baker-card-open{margin-left:auto;font-weight:800;color:var(--tomato,#d93a2b)}
+.baker-card-strip{display:grid;grid-template-columns:repeat(3,1fr);gap:3px;margin:14px 0 12px}
+.baker-card-thumb{aspect-ratio:1;overflow:hidden;background:var(--butter-soft);
+  display:grid;place-items:center;border-radius:4px}
+.baker-card-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.baker-card .cookbook-social{padding:0 0 12px}
+/* Baker profile page */
+.baker-profile-head{display:flex;align-items:center;gap:22px;flex-wrap:wrap;margin-bottom:14px}
+.baker-stats{display:flex;gap:26px;margin:0;flex-wrap:wrap}
+.baker-stats div{display:grid;justify-items:center;gap:1px}
+.baker-stats dd{margin:0;font-size:1.25rem;font-weight:800;color:var(--ink)}
+.baker-stats dt{font-size:.84rem;color:var(--muted)}
+.baker-profile-id h2{margin:0;font-size:1.5rem}
+.baker-profile-id p{margin:4px 0 12px;color:var(--muted)}
+.baker-profile-id .cookbook-social{padding:0 0 18px}
+.baker-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:3px}
+.baker-tile{position:relative;aspect-ratio:1;background:var(--butter-soft);overflow:hidden}
+.baker-tile-main{position:absolute;inset:0;border:0;background:none;padding:0;cursor:pointer;
+  display:grid;place-items:center;font:inherit;width:100%}
+.baker-tile-main img{width:100%;height:100%;object-fit:cover;display:block}
+.baker-tile-meta{position:absolute;inset:auto 0 0;display:grid;gap:1px;text-align:left;
+  padding:22px 10px 8px;color:#fff8ec;font-size:.84rem;line-height:1.3;
+  background:linear-gradient(transparent,rgba(23,21,18,.78))}
+.baker-tile-meta strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.baker-tile-save{position:absolute;top:8px;right:8px;width:40px;height:40px;min-height:40px;
+  border-radius:50%;border:1.5px solid var(--card-ink,#241a12);cursor:pointer;
+  background:rgba(250,246,238,.94);color:var(--card-ink,#241a12);display:grid;place-items:center}
+.baker-tile-save .ui-icon{width:17px;height:17px}
+.baker-reviews{margin-top:26px;display:grid;gap:10px}
+.baker-reviews h3{margin:0 0 2px}
+.baker-review{display:grid;gap:3px;text-align:left;border:1px solid var(--line);
+  background:var(--paper);border-radius:6px;padding:14px 16px;font:inherit;cursor:pointer;color:inherit}
+@media(max-width:640px){
+  .baker-profile-head{gap:16px}
+  .baker-stats{gap:18px}
+  .baker-tile-meta{font-size:.76rem;padding:16px 7px 6px}
+}

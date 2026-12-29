@@ -65,6 +65,7 @@ CREATE INDEX IF NOT EXISTS discover_reels_discovered_idx
   ON discover_reels (discovered_at DESC);
 ALTER TABLE bakers ADD COLUMN IF NOT EXISTS password_hash TEXT;
 ALTER TABLE bakers ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
+ALTER TABLE bakers ADD COLUMN IF NOT EXISTS avatar_url TEXT;
 ALTER TABLE pantry_items ADD COLUMN IF NOT EXISTS expires_on DATE;
 ALTER TABLE pantry_items ADD COLUMN IF NOT EXISTS quantity TEXT DEFAULT '';
 ALTER TABLE ratings ADD COLUMN IF NOT EXISTS photo TEXT;
