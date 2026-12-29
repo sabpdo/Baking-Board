@@ -2,7 +2,7 @@
    Timer alerts arrive two ways: local messages from the page while it
    is open/background, and Web Push from the server when the app is
    fully closed (installed PWA + permission; see app/pushClient.ts). */
-const CACHE = "baking-hub-v2";
+const CACHE = "baking-hub-v3";
 const SHELL = ["/", "/manifest.webmanifest", "/icon.svg",
   "/pwa-icon/192", "/pwa-icon/512", "/data-a.json", "/data-b.json"];
 
@@ -42,7 +42,23 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Static assets + recipe data: cache first, refresh in background.
+  // Recipe data: network first so new content lands on this load,
+  // cached copy only when offline.
+  if (url.pathname === "/data-a.json" || url.pathname === "/data-b.json") {
+    event.respondWith(
+      fetch(request)
+        .then((res) => {
+          if (res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE).then((cache) => cache.put(request, copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match(request).then((hit) => hit || Response.error())));
+    return;
+  }
+
+  // Static assets: cache first, refresh in background.
   event.respondWith(
     caches.match(request).then((hit) => {
       const refresh = fetch(request)

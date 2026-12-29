@@ -161,6 +161,38 @@ function mergeProfile(server: Profile, local?: Profile): Profile {
     photos, imported };
 }
 
+/** Rescue a split identity: the same baker can exist twice — a
+ *  local/default profile ("Sabrina", p1) holding the real history
+ *  and a claimed account ("sabrinado") that is empty on the server.
+ *  Same-id merging never joins them, so the logged-in account showed
+ *  0 bakes while 22 sat under the other profile, and the load-time
+ *  merge then discarded the local copy. When a local profile's name
+ *  matches the logged-in baker's (one is a prefix of the other) and
+ *  it holds data, union-merge it into mine and drop the duplicate.
+ *  A differently-named baker on a shared device is never touched. */
+const nameKey = (n: string) => n.toLowerCase().replace(/[^a-z0-9]/g, "");
+const sameBakerName = (a: string, b: string) => {
+  const x = nameKey(a), y = nameKey(b);
+  return x.length >= 4 && y.length >= 4 && (x.startsWith(y) || y.startsWith(x));
+};
+const profileHasData = (p: Profile) =>
+  Object.keys(p.done ?? {}).length > 0 || (p.favs ?? []).length > 0 ||
+  (p.imported ?? []).length > 0 || Object.keys(p.ratings ?? {}).length > 0 ||
+  Object.keys(p.photos ?? {}).length > 0 || (p.pantry ?? []).length > 0;
+function rescueSplitIdentity(profiles: Profile[], mineId: string,
+    localProfiles: Profile[]): Profile[] {
+  const mine = profiles.find((p) => p.id === mineId);
+  if (!mine) return profiles;
+  const siblings = localProfiles.filter((p) =>
+    p.id !== mineId && sameBakerName(p.name, mine.name) && profileHasData(p));
+  if (!siblings.length) return profiles;
+  let merged = mine;
+  for (const sib of siblings) merged = mergeProfile(merged, sib);
+  const drop = new Set(siblings.map((p) => p.id));
+  return profiles.filter((p) => !drop.has(p.id))
+    .map((p) => p.id === mineId ? merged : p);
+}
+
 /** Pantry use-it-up: recipes using the most of what is on hand,
  *  weighted toward ingredients expiring within a week. */
 function useItUp(recipes: Recipe[], me: Profile, limit = 6) {
@@ -263,8 +295,9 @@ export default function Home() {
             });
             const localOnly = prev.profiles.filter(
               (p) => !serverProfiles.some((sp) => sp.id === p.id));
+            const all = [...merged, ...localOnly];
             return { activeId: s.me?.id ?? prev.activeId,
-              profiles: [...merged, ...localOnly] };
+              profiles: s.me ? rescueSplitIdentity(all, s.me.id, prev.profiles) : all };
           });
           setMeId(s.me?.id ?? null);
           setLoggedIn(Boolean(s.me));
@@ -346,10 +379,15 @@ export default function Home() {
         }
         if (l && !cleanMine()) return; // an edit landed while fetching
         if (serverMine) syncedRef.current = JSON.stringify(serverMine);
-        setDb((prev) => prev && ({ ...prev, profiles: [
-          ...(s.profiles as Profile[]),
-          ...prev.profiles.filter((p) => !(s.profiles as Profile[]).some((sp) => sp.id === p.id)),
-        ] }));
+        setDb((prev) => {
+          if (!prev) return prev;
+          const all = [
+            ...(s.profiles as Profile[]),
+            ...prev.profiles.filter((p) => !(s.profiles as Profile[]).some((sp) => sp.id === p.id)),
+          ];
+          return { ...prev, profiles: id
+            ? rescueSplitIdentity(all, id, prev.profiles) : all };
+        });
       } catch { /* offline: keep showing the local copy */ }
     };
     // Navigation and a 45s visible-tab timer refresh everything,
@@ -376,8 +414,22 @@ export default function Home() {
   }, []);
   // Service worker: offline shell + background timer alerts.
   useEffect(() => {
-    if ("serviceWorker" in navigator)
-      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    if ("serviceWorker" in navigator) {
+      // Auto-refresh to new deploys: check for a new worker whenever
+      // the tab regains focus, and reload once when it takes over
+      // (not on first install, when there is nothing to replace).
+      const hadController = Boolean(navigator.serviceWorker.controller);
+      let reloading = false;
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (hadController && !reloading) { reloading = true; window.location.reload(); }
+      });
+      navigator.serviceWorker.register("/sw.js").then((reg) => {
+        const check = () => { if (document.visibilityState === "visible") reg.update().catch(() => {}); };
+        window.addEventListener("focus", check);
+        document.addEventListener("visibilitychange", check);
+        setInterval(check, 60 * 60 * 1000);
+      }).catch(() => {});
+    }
   }, []);
   // First visit only. A directly linked recipe never gets the welcome
   // screen over it, and that visit does not count as seeing it.
@@ -429,11 +481,15 @@ export default function Home() {
       if (s.configured && s.profiles?.length) {
         const serverMine = (s.profiles as Profile[]).find((sp) => sp.id === id);
         syncedRef.current = serverMine ? JSON.stringify(serverMine) : null;
-        setDb((prev) => prev && ({ activeId: id, profiles: [
-          ...(s.profiles as Profile[]).map((sp) =>
-            sp.id === id ? mergeProfile(sp, prev.profiles.find((p) => p.id === id)) : sp),
-          ...prev.profiles.filter((p) => !(s.profiles as Profile[]).some((sp) => sp.id === p.id)),
-        ] })); }
+        setDb((prev) => {
+          if (!prev) return prev;
+          const all = [
+            ...(s.profiles as Profile[]).map((sp) =>
+              sp.id === id ? mergeProfile(sp, prev.profiles.find((p) => p.id === id)) : sp),
+            ...prev.profiles.filter((p) => !(s.profiles as Profile[]).some((sp) => sp.id === p.id)),
+          ];
+          return { activeId: id, profiles: rescueSplitIdentity(all, id, prev.profiles) };
+        }); }
     } catch { /* local copy still shows */ }
   };
   const logInLocal = (id: string) => { // no-database fallback only
