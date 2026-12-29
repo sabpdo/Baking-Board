@@ -974,7 +974,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
                   </span>
                   <span className="discover-entry-text">
                     <strong>{recipe.groupLabel || recipe.title}</strong>
-                    <span>{recipe.creator} · {cardTime(recipe.timeText).label}</span>
+                    <span>{[recipe.creator, cardTime(recipe.timeText).label].filter(Boolean).join(" · ")}</span>
                     {rating?.stars ? <span className="discover-stars" aria-label={`${rating.stars} out of 5 stars`}>
                       {"★".repeat(rating.stars)}{"☆".repeat(5 - rating.stars)}</span> : null}
                     {rating?.review?.trim() && <span className="discover-review">“{rating.review.trim()}”</span>}
@@ -1569,7 +1569,7 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
               </div>
               <div className="body">
                 <h3>{r.title}</h3>
-                <p className="meta">{r.creator} · {cardTime(r.timeText).label}
+                <p className="meta">{[r.creator, cardTime(r.timeText).label].filter(Boolean).join(" · ")}
                   {r.rating ? ` · Score ${r.rating.toFixed(1)}/5${r.ratingCount ? ` (${r.ratingCount.toLocaleString()} reviews)` : ""}${r.likes ? ` · ${r.likes.toLocaleString()} likes` : ""}` : ""}</p>
                 {cardSummary(r.title, r.summary) && <p className="summary">{cardSummary(r.title, r.summary)}</p>}
                 {cardTags(r.title, r.tags).length > 0 &&
@@ -1671,7 +1671,7 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
           : r.embedUrl
           ? <iframe src={r.embedUrl} title={r.title} loading="lazy" scrolling="no" tabIndex={-1} />
           : <span className="media-initial">{r.title.charAt(0)}</span>}
-        <span className="badge">{isInspiration(r) ? "Inspiration" : r.category}</span>
+        <span className="badge">{r.category}</span>
         {group.length > 1 && <span className="badge versions">{group.length} versions</span>}
         {me.done[r.id] && <span className="badge done-badge"><Icon name="check" /> Made it</span>}
         {me.favs.includes(r.id) && <span className="badge fav-badge" aria-label="Favorite"><HeartIcon filled /></span>}
@@ -1894,7 +1894,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
         </div>
       </div>
 
-      <p className="eyebrow">{isInspiration(r) ? "Inspiration" : r.category}{variants.length > 1 ? ` · ${variants.length} versions` : ""}</p>
+      <p className="eyebrow">{r.category}{variants.length > 1 ? ` · ${variants.length} versions` : ""}</p>
       <h2 className="recipe-title">{r.title}</h2>
       <p className="meta byline">by {r.creator}
         {rating && <span className="stars"> · <Stars value={Math.round(rating.avg)} /> {rating.avg.toFixed(1)} ({rating.n})</span>}
@@ -1910,8 +1910,8 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
       </div>
 
       <dl className="stat-strip">
-        <div><dt>Total time</dt><dd>{(() => { const t = cardTime(r.timeText);
-          return t.kind === "total" ? t.label.replace(/ total$/, "") : "Not listed"; })()}</dd></div>
+        {cardTime(r.timeText).kind === "total" && (
+          <div><dt>Total time</dt><dd>{cardTime(r.timeText).label.replace(/ total$/, "")}</dd></div>)}
         <div><dt>Yield</dt><dd>{r.yieldText ?? "—"}</dd></div>
         <div><dt>Pantry</dt><dd>{miss.length ? `${miss.length} to get` : "All set"}</dd></div>
         <div><dt>Steps</dt><dd>{r.method.length}</dd></div>
@@ -1946,7 +1946,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
             </span>
             </>}
           </h3>
-          {isInspiration(r) && <p className="ing-progress">Inspiration only — most quantities are not listed for this one.</p>}
+          {isInspiration(r) && <p className="ing-progress">Most quantities are not listed for this one.</p>}
           <p className="ing-progress no-print">{checked.size} of {detail.length} have it
             {" · "}{miss.length} on your grocery list
             <button onClick={() => saveChecked(new Set(detail.map((d) => cleanIngredient(d.name)).filter(Boolean)))}>I have everything</button>
@@ -3321,7 +3321,7 @@ function GlobalSearch({ recipes, techniques, ideas, onClose, onOpenRecipe, onWat
     .filter((r) => match(r.title, r.creator, r.category, r.tags.join(" "), r.summary, r.ingredients.join(" ")))
     .slice(0, query ? 8 : 5)
     .map((r) => ({ key: `r${r.id}`, title: r.groupLabel || r.title,
-      sub: [r.creator, cardTime(r.timeText).label, difficultyOf(r)].join(" · "),
+      sub: [r.creator, cardTime(r.timeText).label, difficultyOf(r)].filter(Boolean).join(" · "),
       img: r.imageUrl ?? null, act: () => onOpenRecipe(r.id) }));
   const techniqueHits: SearchHit[] = techniques
     .filter((r) => match(r.title, r.creator, r.tags.join(" "), r.summary))
@@ -3477,7 +3477,7 @@ function CookbookSheet({ recipes, me, onClose }: {
               </span>
               <span className="cookbook-item-text">
                 <span>{r.groupLabel || r.title}</span>
-                <span className="meta">{r.creator} · {cardTime(r.timeText).label} · {difficultyOf(r)}</span>
+                <span className="meta">{[r.creator, cardTime(r.timeText).label, difficultyOf(r)].filter(Boolean).join(" · ")}</span>
               </span>
             </label>
           </li>))}

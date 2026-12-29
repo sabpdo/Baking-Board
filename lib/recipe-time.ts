@@ -155,12 +155,12 @@ function explicitTotal(raw: string): TimePart | null {
  * - Bake-only (or chill-only, proof-only, …) keeps its stage label.
  * - Several stated stages without prep are summed only as those stages,
  *   e.g. "40 min chill + bake", never as a total.
- * - No stated duration is flagged as "Time not listed"; nothing is guessed
+ * - No stated duration is left blank; nothing is guessed
  *   from the method steps.
  */
 function cardTimeFull(raw: string | null | undefined): CardTime {
   const text = String(raw ?? "").replace(/\s+/g, " ").trim();
-  if (!text) return { label: "Time not listed", kind: "missing", missingTotal: true, totalMinutes: null };
+  if (!text) return { label: "", kind: "missing", missingTotal: true, totalMinutes: null };
 
   const total = explicitTotal(text);
   if (total) {
@@ -195,7 +195,7 @@ function cardTimeFull(raw: string | null | undefined): CardTime {
     if (hasOvernight) {
       return { label: "Overnight chill", kind: "partial", missingTotal: true, totalMinutes: null };
     }
-    return { label: "Time not listed", kind: "missing", missingTotal: true, totalMinutes: null };
+    return { label: "", kind: "missing", missingTotal: true, totalMinutes: null };
   }
 
   // One unlabelled duration comes from a source total/ready time
@@ -212,7 +212,7 @@ function cardTimeFull(raw: string | null | undefined): CardTime {
   }
 
   if (required.length === 1 && required[0].label && !hasOvernight) {
-    const suffix = timeNotStated ? " · total not listed" : "";
+    const suffix = "";
     return { label: `${partLabel(required[0])}${suffix}`, kind: "partial", missingTotal: true, totalMinutes: null };
   }
 
@@ -251,7 +251,7 @@ function cardTimeFull(raw: string | null | undefined): CardTime {
         pieces[pieces.length - 1] += " or overnight";
       } else pieces.push(overnightLabel);
     }
-    const suffix = timeNotStated ? " · total not listed" : "";
+    const suffix = "";
     return { label: `${pieces.join(" + ")}${suffix}`, kind: "partial", missingTotal: true, totalMinutes: null };
   }
 
