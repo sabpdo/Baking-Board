@@ -270,16 +270,61 @@ function cardTimeFull(raw: string | null | undefined): CardTime {
   };
 }
 
+function parseDurationText(text: string): number | null {
+  const match = text.match(/^(?:(\d+) hr)? ?(?:(\d+) min)?$/);
+  if (!match || (!match[1] && !match[2])) return null;
+  return Number(match[1] ?? 0) * 60 + Number(match[2] ?? 0);
+}
+
+/**
+ * A summed multi-stage range reads badly on a card
+ * ("1 hr 5–17 min listed"), so show one rounded figure instead
+ * ("About 1 hr 15 min"). The full timing stays inside the recipe.
+ */
+function simplifyListedLabel(label: string): string {
+  if (!label.endsWith(" listed")) return label;
+  const body = label.slice(0, -" listed".length);
+  // A qualifier already says how to read the figure; just drop "listed".
+  if (/^(At least|Up to) /.test(body)) return body;
+  const plain = body.replace(/^About /, "");
+
+  let low: number | null = null;
+  let high: number | null = null;
+  const sameHour = plain.match(/^(\d+) hr (\d+)–(\d+) min$/);
+  const minuteRange = plain.match(/^(\d+)–(\d+) min$/);
+  const hourRange = plain.match(/^(\d+)–(\d+) hr$/);
+  if (sameHour) {
+    low = Number(sameHour[1]) * 60 + Number(sameHour[2]);
+    high = Number(sameHour[1]) * 60 + Number(sameHour[3]);
+  } else if (minuteRange) {
+    low = Number(minuteRange[1]);
+    high = Number(minuteRange[2]);
+  } else if (hourRange) {
+    low = Number(hourRange[1]) * 60;
+    high = Number(hourRange[2]) * 60;
+  } else if (plain.includes("–")) {
+    const [loText, hiText] = plain.split("–");
+    low = parseDurationText(loText);
+    high = parseDurationText(hiText);
+  }
+  if (low === null || high === null) return `About ${plain}`;
+  const mid = (low + high) / 2;
+  const step = mid >= 45 ? 15 : 5;
+  return `About ${formatMinutes(Math.round(mid / step) * step)}`;
+}
+
 /**
  * Card label, kept short enough for a card. A long multi-stage label
  * ("At least 45 min chill + overnight rest (min 2 hr) + 9–12 min
  * bake") becomes "Overnight" on the card; the full timing is shown
- * inside the recipe. Other long labels keep the first stage.
+ * inside the recipe. Other long labels keep the first stage with a
+ * trailing "+", e.g. "Up to 1 hr + more" becomes "1 hr+".
  */
 export function cardTime(raw: string | null | undefined): CardTime {
-  const t = cardTimeFull(raw);
+  const full = cardTimeFull(raw);
+  const t = { ...full, label: simplifyListedLabel(full.label) };
   if (t.label.length <= 30) return t;
   if (/overnight/i.test(t.label)) return { ...t, label: "Overnight" };
-  const first = t.label.split(" + ")[0];
-  return { ...t, label: first.length <= 22 ? `${first} + more` : "See recipe" };
+  const first = t.label.split(" + ")[0].replace(/^Up to /, "");
+  return { ...t, label: first.length <= 22 ? `${first}+` : "See recipe" };
 }

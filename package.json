@@ -26,7 +26,7 @@
     "dev": "next dev",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test": "node --test lib/ingredients.test.ts"
+    "test": "node --test lib/ingredients.test.ts lib/recipe-time.test.ts"
   },
   "version": "2.0.0"
 }
