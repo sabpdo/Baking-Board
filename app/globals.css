@@ -2693,9 +2693,21 @@ input.field-missing::placeholder,textarea.field-missing::placeholder{color:#b455
 .badge-stack{position:absolute;top:12px;right:12px;z-index:3;display:flex;
   flex-direction:column;align-items:flex-end;gap:6px;pointer-events:none}
 .card .badge-stack .badge{position:static;top:auto;right:auto;left:auto;margin:0}
-/* Component boxes (cake / soak / frosting) */
-.component-box{border:1.5px solid var(--line,#e3d5c0);border-radius:14px;
-  padding:10px 14px 6px;margin:0 0 12px;background:rgba(255,252,245,.55)}
-.component-box h4{margin:2px 0 8px;font-size:.95rem;letter-spacing:.01em}
+/* Component boxes (cake / soak / frosting): each part of a
+   segmented recipe gets a clearly bounded box, on the recipe page
+   and in the import preview. */
+.component-box{border:1.5px solid rgba(91,58,38,.45);border-radius:14px;
+  padding:12px 16px 8px;margin:0 0 14px;background:rgba(255,253,248,.72)}
+.component-box h4,.component-box h5{margin:2px 0 10px;font-size:.92rem;
+  font-weight:700;letter-spacing:.04em;text-transform:uppercase;
+  color:var(--caramel-dark)}
 .component-box .ingredients{margin:0}
 .component-box.method-box{padding-bottom:2px}
+.component-preview{margin:6px 0 16px}
+.component-preview>h4{margin:0 0 10px;font-size:1.05rem}
+.component-preview-cols{display:grid;grid-template-columns:1fr 1fr;gap:14px;
+  align-items:start}
+.component-preview .component-box ul{margin:0;padding-left:18px}
+.component-preview .component-box ol{margin:0;padding-left:22px}
+.component-preview .component-box li{margin:0 0 6px}
+@media (max-width:720px){.component-preview-cols{grid-template-columns:1fr}}

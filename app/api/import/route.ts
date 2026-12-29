@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { methodFromInstructions, sectionNames, segmentIngredients } from "@/lib/import-sections";
+import { decodeEntities, labelledDuration, methodFromInstructions,
+  methodSectionNames, sectionNames, segmentIngredients } from "@/lib/import-sections";
 import { extractTools } from "@/lib/recipe-tools";
 export const dynamic = "force-dynamic";
 
@@ -10,9 +11,6 @@ const BLOCKED = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.
 const strip = (h: string) => h.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ")
   .replace(/<[^>]+>/g, "\n").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
   .replace(/&nbsp;/g, " ").split("\n").map((l) => l.trim()).filter(Boolean);
-const decodeEntities = (v: string) => v
-  .replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
-  .replace(/&lt;/g, "<").replace(/&gt;/g, ">");
 const meta = (h: string, prop: string) => {
   const raw = h.match(new RegExp(`<meta[^>]+(?:property|name)=["']${prop}["'][^>]+content=["']([^"']+)["']`, "i"))?.[1]
     ?? h.match(new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${prop}["']`, "i"))?.[1] ?? null;
@@ -52,36 +50,25 @@ function scrapeImage(html: string, ld: any, base: URL): string | null {
   } catch { return null; }
 }
 
-function findRecipe(node: any): any | null {
-  if (!node || typeof node !== "object") return null;
-  if (Array.isArray(node)) { for (const n of node) { const r = findRecipe(n); if (r) return r; } return null; }
+function findRecipe(node: any, depth = 0): any | null {
+  if (!node || typeof node !== "object" || depth > 8) return null;
+  if (Array.isArray(node)) {
+    for (const n of node) { const r = findRecipe(n, depth + 1); if (r) return r; }
+    return null;
+  }
   const t = node["@type"];
-  if (t === "Recipe" || (Array.isArray(t) && t.includes("Recipe"))) return node;
-  return findRecipe(node["@graph"]);
+  if (t === "Recipe" || (Array.isArray(t) && t.includes("Recipe"))
+      || (node.recipeIngredient && node.recipeInstructions))
+    return node;
+  // Recipe nodes hide under @graph, mainEntity, itemListElement…
+  for (const v of Object.values(node)) {
+    const r = findRecipe(v, depth + 1);
+    if (r) return r;
+  }
+  return null;
 }
 const asText = (v: any): string[] => !v ? [] : Array.isArray(v) ? v.flatMap(asText)
   : typeof v === "string" ? [v] : asText(v.text ?? v.name ?? v.itemListElement ?? []);
-
-/** schema.org duration -> labelled card time. Total stays total;
- *  cook-only is bake time, prep-only is prep time. Never guessed. */
-function labelledDuration(value: unknown, label: "total" | "bake" | "prep"): string | null {
-  const raw = String(value ?? "").trim();
-  if (!raw) return null;
-  const iso = raw.match(/^P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?)?$/i);
-  if (iso && (iso[1] || iso[2] || iso[3])) {
-    const mins = Math.round(
-      parseFloat(iso[1] ?? "0") * 24 * 60
-      + parseFloat(iso[2] ?? "0") * 60
-      + parseFloat(iso[3] ?? "0"),
-    );
-    if (!mins) return null;
-    const hours = Math.floor(mins / 60);
-    const rest = mins % 60;
-    const duration = hours ? (rest ? `${hours} hr ${rest} min` : `${hours} hr`) : `${rest} min`;
-    return `${duration} ${label}`;
-  }
-  return /\b(total|bake|baking|cook|prep)\b/i.test(raw) ? raw : `${raw} ${label}`;
-}
 
 export async function POST(req: Request) {
   const { url } = await req.json().catch(() => ({}));
@@ -105,6 +92,12 @@ export async function POST(req: Request) {
       error: `Site returned ${r.status} — it blocked the import.`,
       blocked: [401, 403, 429].includes(r.status), upstreamStatus: r.status,
     }, { status: 502 });
+    const type = r.headers.get("content-type") ?? "";
+    if (type && !/text\/|application\/(json|ld\+json|xhtml)/i.test(type))
+      return NextResponse.json({
+        error: "That link didn't lead to a recipe page.",
+        blocked: true, upstreamStatus: r.status,
+      }, { status: 502 });
     html = (await r.text()).slice(0, 2_000_000);
   } catch {
     return NextResponse.json({
@@ -122,14 +115,28 @@ export async function POST(req: Request) {
   // Method: segment HowToSections (name prefixes its first step,
   // steps kept). Ingredients are flat in JSON-LD, so their
   // subsections are recovered from the page's own headings.
-  const method = methodFromInstructions(ld?.recipeInstructions);
+  const cleanLine = (v: string) => decodeEntities(v)
+    .replace(/\s*\(?\$[\d.,]+\)?/g, "")       // Budget Bytes prices
+    .replace(/\(\(/g, "(").replace(/\)\)/g, ")")  // RecipeTin double parens
+    .replace(/,\s*\(/g, " (")
+    .replace(/\s+/g, " ").trim();
+  const method = methodFromInstructions(ld?.recipeInstructions)
+    .map((step) => decodeEntities(step).replace(/\s+/g, " ").trim())
+    .filter(Boolean);
   const ingredients = segmentIngredients(
-    lines, asText(ld?.recipeIngredient), sectionNames(ld?.recipeInstructions));
+    lines, asText(ld?.recipeIngredient).map(cleanLine).filter(Boolean),
+    [...sectionNames(ld?.recipeInstructions), ...methodSectionNames(method)]);
+  // Nothing readable: queue/paste fallback instead of an empty draft.
+  if (!ingredients.length && !method.length)
+    return NextResponse.json({
+      error: "Couldn't read a recipe on that page.",
+      blocked: true, upstreamStatus: null,
+    }, { status: 502 });
   return NextResponse.json({
     ok: true, structured: Boolean(ld),
     recipe: {
-      title: String(title).trim(), creator: u.hostname.replace(/^www\./, ""),
-      summary: (() => { const t = String(ld?.description ?? meta(html, "og:description") ?? "").replace(/\s+/g, " ").trim();
+      title: decodeEntities(String(title)).trim(), creator: u.hostname.replace(/^www\./, ""),
+      summary: (() => { const t = decodeEntities(String(ld?.description ?? meta(html, "og:description") ?? "")).replace(/\s+/g, " ").trim();
         const m = t.match(/^.*?[.!?](?=\s|$)/);
         return (m && m[0].length >= 20 ? m[0] : t.slice(0, 140))
           .replace(/\b(pillowy|fragrant|silky|decadent|luscious|heavenly|dreamy|irresistible|delicious|amazing|ultimate|perfect)\s+/gi, "")
@@ -140,7 +147,7 @@ export async function POST(req: Request) {
       timeText: labelledDuration(ld?.totalTime, "total")
         ?? labelledDuration(ld?.cookTime, "bake")
         ?? labelledDuration(ld?.prepTime, "prep"),
-      yieldText: asText(ld?.recipeYield)[0] ?? null, sourceUrl: u.toString(),
+      yieldText: asText(ld?.recipeYield).map(decodeEntities)[0] ?? null, sourceUrl: u.toString(),
       // raw text helps the client prefill paste-edit when no structured recipe exists
       rawText: ld ? "" : lines.slice(0, 120).join("\n").slice(0, 6000),
     },

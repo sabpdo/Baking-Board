@@ -58,7 +58,13 @@ const isHeading = (line: string, known: Set<string>) => {
   if (t.length < 3 || t.length > 56) return null;
   if (/[.!?]$/.test(t)) return null;
   if (known.has(norm(t))) return t;
+  // Bare component name on the page ("Cake", "Frosting") for a known
+  // "For the cake" method section.
+  if (known.has(norm(`for the ${t}`)))
+    return `For the ${t.split(/\s+/).length === 1 ? t.toLowerCase() : t}`;
   if (/^for (the|a|an)\b/i.test(t) && t.split(/\s+/).length <= 7) return t;
+  if (/^(to serve|for serving|to assemble|assembling\b.*)$/i.test(t)
+      && t.split(/\s+/).length <= 7) return t;
   return null;
 };
 
@@ -110,4 +116,92 @@ export function segmentIngredients(
     const label = h.charAt(0).toLowerCase() + h.slice(1);
     return `${ing} (${label.startsWith("for ") ? label : `for the ${label.replace(/^the\s+/i, "")}`})`;
   });
+}
+
+/** A method step's component heading, when extraction prefixed one:
+ *  "For the Earl Grey Cake: preheat…" -> { label: "For the Earl Grey
+ *  Cake", text: "preheat…" }; "Assembling the Cake: cut…" and
+ *  "Make the frosting: beat…" likewise. Plain steps return null. */
+export function methodHeading(step: string):
+  { label: string; text: string } | null {
+  const m = step.match(
+    /^(For the [^:]{2,60}|Assembling(?: the)? [^:]{2,50}|Assembly|To (?:make|prepare) the [^:]{2,60}|To (?:assemble|finish)(?: the)? [^:]{2,50}|(?:Make|Prepare) the [^:]{2,60}|Finish(?:ing)?(?: the)? [^:]{2,50}):\s+/i);
+  if (!m) return null;
+  const label = m[1].trim();
+  // "Make the frosting" / "To make the cake" read as a component box
+  // titled like the ingredient boxes; assembly/finishing keep the
+  // source's own heading.
+  const shown = /^(?:to )?(?:make|prepare) the /i.test(label)
+    ? `For the ${label.replace(/^(?:to )?(?:make|prepare) the /i, "")}`
+    : label;
+  const rest = step.slice(m[0].length);
+  return { label: shown,
+    text: rest.charAt(0).toUpperCase() + rest.slice(1) };
+}
+
+/** Group method steps into component boxes. A headed step starts a
+ *  new box; unheaded steps continue the current one. Row indexes are
+ *  global so step numbering runs 1..N across boxes. */
+export function groupMethodSteps(steps: string[]):
+  { label: string | null; rows: { text: string; raw: string; i: number }[] }[] {
+  const groups: { label: string | null;
+    rows: { text: string; raw: string; i: number }[] }[] = [];
+  steps.forEach((raw, i) => {
+    const head = methodHeading(raw);
+    const last = groups[groups.length - 1];
+    const label = head ? head.label : last?.label ?? null;
+    const row = { text: head ? head.text : raw, raw, i };
+    if (last && last.label === label) last.rows.push(row);
+    else groups.push({ label, rows: [row] });
+  });
+  return groups;
+}
+
+/** Component labels named by flat method steps ("To make the cake:"
+ *  -> "For the cake"), for matching ingredient subsections. */
+export function methodSectionNames(method: string[]): string[] {
+  return [...new Set(method
+    .map((step) => methodHeading(step)?.label)
+    .filter(Boolean) as string[])];
+}
+
+/** Decode HTML entities left in JSON-LD strings ("don&#39;t",
+ *  "butter &amp; sugar", "it&#8217;s"). */
+export function decodeEntities(v: string): string {
+  const named: Record<string, string> = {
+    amp: "&", quot: '"', apos: "'", lt: "<", gt: ">", nbsp: " ",
+    rsquo: "\u2019", lsquo: "\u2018", rdquo: "\u201d", ldquo: "\u201c",
+    hellip: "\u2026", mdash: "\u2014", ndash: "\u2013", deg: "\u00b0",
+    frac12: "\u00bd", frac14: "\u00bc", frac34: "\u00be", times: "\u00d7",
+  };
+  return v
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
+    .replace(/&([a-z]+);/gi, (m, name) => named[name.toLowerCase()] ?? m);
+}
+
+/** schema.org duration -> labelled card time. Handles full ISO
+ *  durations ("P0Y0M0DT2H10M0.000S" from Food Network). Total stays
+ *  total; cook-only is bake, prep-only is prep. Never guessed. */
+export function labelledDuration(
+  value: unknown, label: "total" | "bake" | "prep"): string | null {
+  const raw = String(value ?? "").trim();
+  if (!raw) return null;
+  const iso = raw.match(
+    /^P(?:(\d+(?:\.\d+)?)Y)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)W)?(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$/i);
+  if (iso && iso.slice(1).some(Boolean)) {
+    const mins = Math.round(
+      parseFloat(iso[4] ?? "0") * 24 * 60
+      + parseFloat(iso[5] ?? "0") * 60
+      + parseFloat(iso[6] ?? "0")
+      + parseFloat(iso[7] ?? "0") / 60);
+    if (!mins) return null;
+    const hours = Math.floor(mins / 60);
+    const rest = mins % 60;
+    const duration = hours
+      ? (rest ? `${hours} hr ${rest} min` : `${hours} hr`)
+      : `${rest} min`;
+    return `${duration} ${label}`;
+  }
+  return /\b(total|bake|baking|cook|prep)\b/i.test(raw) ? raw : `${raw} ${label}`;
 }

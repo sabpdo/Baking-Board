@@ -15,6 +15,15 @@ const EQUIPMENT_HEADING =
 const SECTION_END =
   /^(ingredients?|instructions?|method|directions?|notes?|tips?|storage|nutrition|for the\b.*|assembling\b.*)\s*:?$/i;
 
+/** Nav/affiliate junk and ordinary utensils are not special tools:
+ *  "Shop", "Buy Now", "(affiliate links):", mixing bowls, whisks. */
+const JUNK_TOOL =
+  /affiliate|buy now|^(shop|appliances|subscribe|sign up|home|recipes?|about|contact)\b|\$\s?[\d.]+|:\s*$|\b(cornstarch|flour|sugar|butter|eggs?)\s*:/i;
+const ORDINARY_TOOL =
+  /\b(mixing bowls?|glass bowls?|whisk|wooden spoon|rubber spatula|spatula|cooling rack|measuring (cups?|spoons?)|knife|cutting board|kitchen towel|oven mitts?|pot holders?)\b/i;
+const keepTool = (t: string) =>
+  t.length >= 3 && !JUNK_TOOL.test(t) && !ORDINARY_TOOL.test(t);
+
 /** Items under an Equipment-style heading in visible page lines. */
 export function toolsFromLines(lines: string[]): string[] {
   const out: string[] = [];
@@ -27,7 +36,7 @@ export function toolsFromLines(lines: string[]): string[] {
     if (SECTION_END.test(line) || line.length > 90 || /[.!?]$/.test(line)) break;
     // One tool per line; a comma list on one line splits too.
     for (const part of line.split(/,(?![^()]*\))|;/))
-      if (clean(part).length >= 3) out.push(clean(part));
+      if (keepTool(clean(part))) out.push(clean(part));
     if (out.length >= 12) break;
   }
   return dedupe(out).slice(0, 12);
@@ -60,7 +69,7 @@ export function toolsFromMethod(method: string[]): string[] {
 export function toolsFromStructured(v: unknown): string[] {
   if (!v) return [];
   if (Array.isArray(v)) return dedupe(v.flatMap(toolsFromStructured));
-  if (typeof v === "string") return clean(v) ? [clean(v)] : [];
+  if (typeof v === "string") return keepTool(clean(v)) ? [clean(v)] : [];
   if (typeof v === "object") {
     const o = v as Record<string, unknown>;
     return toolsFromStructured(o.name ?? o.text ?? o.itemListElement);

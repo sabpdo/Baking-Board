@@ -31,3 +31,16 @@ test("structured tool field is read", () => {
     structured: [{ "@type": "HowToTool", name: "Bundt pan" }, "Kitchen scale"],
   }), ["Bundt pan", "Kitchen scale"]);
 });
+
+test("nav and affiliate junk is not a special tool", () => {
+  const tools = extractTools({
+    lines: ["Equipment", "Shop", "Appliances", "Parchment & Mats",
+      "(affiliate links):", "Glass Mixing Bowls", "Whisk",
+      "Baking Sheets", "Silicone Baking Mats", "Cornstarch:",
+      "Buy Now \u2192", "Ingredients", "2 cups flour"],
+    structured: ["Spatula", "Bundt pan"],
+  });
+  assert.ok(!tools.some((t) => /shop|appliances|affiliate|bowl|whisk|buy|cornstarch|spatula/i.test(t)));
+  assert.ok(tools.includes("Baking Sheets"));
+  assert.ok(tools.includes("Bundt pan"));
+});

@@ -74,3 +74,84 @@ test("no confident match leaves ingredients untouched", () => {
   assert.deepEqual(segmentIngredients(["Some blog post"], ingredients), ingredients);
   assert.deepEqual(segmentIngredients([], ingredients), ingredients);
 });
+
+import { groupMethodSteps } from "./import-sections.ts";
+
+test("method boxes: assembling is its own box, numbering global", () => {
+  const steps = [
+    "For the Earl Grey Cake: preheat the oven.",
+    "Whisk the flour.",
+    "For the Earl Grey Milk Soak: steep the tea.",
+    "Mix in the condensed milk.",
+    "For the Lavender Cream Cheese Frosting: whip the butter.",
+    "Beat in the sugar.",
+    "Assembling the Cake: poke holes in the cooled cake.",
+    "Pour the soak over, then frost.",
+  ];
+  const groups = groupMethodSteps(steps);
+  assert.deepEqual(groups.map((g) => g.label), [
+    "For the Earl Grey Cake", "For the Earl Grey Milk Soak",
+    "For the Lavender Cream Cheese Frosting", "Assembling the Cake",
+  ]);
+  assert.deepEqual(groups.map((g) => g.rows.length), [2, 2, 2, 2]);
+  assert.deepEqual(groups.flatMap((g) => g.rows.map((r) => r.i)),
+    [0, 1, 2, 3, 4, 5, 6, 7]);
+  // Heading text is not repeated inside the step.
+  assert.equal(groups[3].rows[0].text, "Poke holes in the cooled cake.");
+  assert.equal(groups[0].rows[0].text, "Preheat the oven.");
+});
+
+test("method boxes: plain steps stay one unlabelled group", () => {
+  const groups = groupMethodSteps(["Mix.", "Bake: 25 minutes.", "Cool."]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].label, null);
+  assert.equal(groups[0].rows.length, 3);
+});
+
+import { decodeEntities, labelledDuration, methodSectionNames } from "./import-sections.ts";
+
+test("To make the cake headings segment like For the cake", () => {
+  const groups = groupMethodSteps([
+    "To make the cake: Preheat the oven.",
+    "Whisk the flour.",
+    "To make the frosting: Beat the butter.",
+    "To assemble the cake: Stack the layers.",
+    "To make the chili oil: Heat the oil.",
+  ]);
+  assert.deepEqual(groups.map((g) => g.label), [
+    "For the cake", "For the frosting",
+    "To assemble the cake", "For the chili oil",
+  ]);
+  assert.deepEqual(methodSectionNames([
+    "To make the cake: Preheat.", "Whisk.", "To make the frosting: Beat.",
+  ]), ["For the cake", "For the frosting"]);
+});
+
+test("bare page headings match known method sections", () => {
+  const out = segmentIngredients(
+    ["Cake", "2 cups flour", "Frosting", "1 cup butter",
+     "2 cups powdered sugar", "3 eggs"],
+    ["2 cups flour", "3 eggs", "1 cup butter", "2 cups powdered sugar"],
+    ["For the cake", "For the frosting"]);
+  // Page order differs from JSON-LD order here, so no guessing:
+  // either fully segmented in order or untouched.
+  assert.ok(out.every((l) => !l.includes("(for the")) ||
+    out[0].includes("(for the cake)"));
+  const inOrder = segmentIngredients(
+    ["Cake", "2 cups flour", "3 eggs", "Frosting", "1 cup butter",
+     "2 cups powdered sugar"],
+    ["2 cups flour", "3 eggs", "1 cup butter", "2 cups powdered sugar"],
+    ["For the cake", "For the frosting"]);
+  assert.equal(inOrder[0], "2 cups flour (for the cake)");
+  assert.equal(inOrder[3], "2 cups powdered sugar (for the frosting)");
+});
+
+test("entities and ISO durations decode", () => {
+  assert.equal(decodeEntities("don&#39;t &amp; it&#8217;s &#x2014; ok"),
+    "don't & it\u2019s \u2014 ok");
+  assert.equal(labelledDuration("P0Y0M0DT2H10M0.000S", "total"),
+    "2 hr 10 min total");
+  assert.equal(labelledDuration("PT38M", "bake"), "38 min bake");
+  assert.equal(labelledDuration("P1DT2H", "total"), "26 hr total");
+  assert.equal(labelledDuration(null, "total"), null);
+});

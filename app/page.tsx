@@ -20,6 +20,7 @@ import { PdfImportError, isPdfFile, readPdf } from "./pdf-client";
 import { missingImportFields, type MissingField } from "@/lib/import-checks";
 import { componentOfIngredientLine, parsePastedRecipe as parsePasted } from "@/lib/recipe-text";
 import { groupVersions, sameItem, versionKey } from "@/lib/versions";
+import { groupMethodSteps } from "@/lib/import-sections";
 
 /** Missing-field highlights for import review / recipe editing.
  *  Derived from the current draft, so filling a field clears it.
@@ -52,6 +53,56 @@ function detailFromLines(ings: string[]) {
 /** Component of a detail row: explicit field, else its parenthetical. */
 const detailComponent = (d: { name: string; component?: string | null }) =>
   d.component ?? componentOfIngredientLine(d.name);
+
+/** Component boxes for the import preview: when extraction segmented
+ *  a recipe (cake / soak / frosting), show each part in its own box
+ *  for ingredients and method, updating live as the draft is edited.
+ *  The textareas below stay the editable source of truth. */
+function ComponentPreview({ ingredients, method }:
+  { ingredients: string; method: string }) {
+  const ingLines = ingredients.split("\n").map((l) => l.trim()).filter(Boolean);
+  const ingGroups: { comp: string | null; rows: string[] }[] = [];
+  for (const line of ingLines) {
+    const comp = componentOfIngredientLine(line);
+    const clean = comp
+      ? line.replace(/\s*\((?:for\s+)?(?:the\s+)?[^)]+\)\s*$/i, "").trim()
+      : line;
+    const last = ingGroups[ingGroups.length - 1];
+    if (last && last.comp === comp) last.rows.push(clean);
+    else ingGroups.push({ comp, rows: [clean] });
+  }
+  const methodGroups = groupMethodSteps(
+    method.split("\n").map((l) => l.trim()).filter(Boolean));
+  const hasIng = ingGroups.some((g) => g.comp);
+  const hasMethod = methodGroups.some((g) => g.label);
+  if (!hasIng && !hasMethod) return null;
+  return (
+    <div className="component-preview" aria-label="Recipe components">
+      <h4>Components</h4>
+      <div className="component-preview-cols">
+        {hasIng && (
+          <div>
+            {ingGroups.map((g, gi) => (
+              <section key={gi} className="component-box"
+                aria-label={g.comp ? `For the ${g.comp}` : "Main ingredients"}>
+                <h5>{g.comp ? `For the ${g.comp}` : "Main"}</h5>
+                <ul>{g.rows.map((row, i) => <li key={i}>{row}</li>)}</ul>
+              </section>))}
+          </div>)}
+        {hasMethod && (
+          <div>
+            {methodGroups.map((g, gi) => (
+              <section key={gi} className="component-box method-box"
+                aria-label={g.label ?? "Method"}>
+                {g.label && <h5>{g.label}</h5>}
+                <ol start={g.rows[0].i + 1}>
+                  {g.rows.map((row) => <li key={row.i}>{row.text}</li>)}
+                </ol>
+              </section>))}
+          </div>)}
+      </div>
+    </div>);
+}
 
 const KEY = "bakingProfilesV1";
 const SESSION_KEY = "bakingHubSession"; // profile id, or "out" when logged out
@@ -2479,20 +2530,9 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
           {(() => {
             // Method steps segmented by component ("For the Earl Grey
             // Cake: preheat…") render in matching component boxes.
-            const compOf = (step: string) => {
-              const m = step.match(/^For the ([^:]{2,60}):\s*/i);
-              return m ? { comp: m[1].trim(), text: step.slice(m[0].length) }
-                : { comp: null as string | null, text: step };
-            };
-            const groups: { comp: string | null; rows: { text: string; raw: string; i: number }[] }[] = [];
-            r.method.forEach((raw, i) => {
-              const { comp, text } = compOf(raw);
-              const last = groups[groups.length - 1];
-              // Untagged steps continue the current component.
-              const effective = comp ?? last?.comp ?? null;
-              if (last && last.comp === effective) last.rows.push({ text, raw, i });
-              else groups.push({ comp: effective, rows: [{ text, raw, i }] });
-            });
+            // Headed steps ("For the Earl Grey Cake:", "Assembling
+            // the Cake:") start a box; unheaded steps continue it.
+            const groups = groupMethodSteps(r.method);
             const stepLi = ({ text, raw, i }: { text: string; raw: string; i: number }) => (
               <li key={i} tabIndex={0} role="button" aria-pressed={activeStep === i}
                 className={activeStep === i ? "active" : ""}
@@ -2500,15 +2540,16 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                 onKeyDown={(e) => { if (e.key === "Enter") setActiveStep(activeStep === i ? null : i); }}>
                 <StepText text={scaleMethodText(text, scale)} onTimer={(sec, _label, low, high) =>
                   startModalTimer(sec, timerLabelForStep(raw, i), low, high)} /></li>);
-            if (!groups.some((g) => g.comp))
+            if (!groups.some((g) => g.label))
               return <ol className={`method${activeStep !== null ? " focusing" : ""}`}>
                 {groups.flatMap((g) => g.rows.map(stepLi))}</ol>;
             return groups.map((g, gi) => (
               <section key={gi} className="component-box method-box"
-                aria-label={g.comp ? `For the ${g.comp}` : "Method"}>
-                {g.comp && <h4>For the {g.comp}</h4>}
+                aria-label={g.label ?? "Method"}>
+                {g.label && <h4>{g.label}</h4>}
                 <ol className={`method${activeStep !== null ? " focusing" : ""}`}
-                  start={g.rows[0].i + 1}>
+                  start={g.rows[0].i + 1}
+                  style={{ counterReset: `step ${g.rows[0].i}` }}>
                   {g.rows.map(stepLi)}
                 </ol>
               </section>));
@@ -3666,6 +3707,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
               value={draft.yieldText ?? ""} placeholder="Missing — e.g. Makes 12"
               onChange={(e) => setDraft({ ...draft, yieldText: e.target.value || null })} /></label>
           </div>
+          <ComponentPreview ingredients={draft.ingredients} method={draft.method} />
           <label>Ingredients (one per line)<textarea rows={8} className={missingClass(missing, "ingredients")}
             value={draft.ingredients}
             onChange={(e) => setDraft({ ...draft, ingredients: e.target.value })} /></label>
