@@ -4628,11 +4628,16 @@ function CookbookSheet({ recipes, me, loggedIn, onClose, backLabel }: {
 }) {
   const [title, setTitle] = useState(`${me.name === "Guest" ? "My" : `${me.name}'s`} Baking Book`);
   const [filter, setFilter] = useState("");
-  const [picked, setPicked] = useState<Set<number>>(() =>
-    new Set(recipes.filter((r) => me.favs.includes(r.id)).map((r) => r.id)));
-  const shown = recipes.filter((r) => !filter.trim() ||
+  // Quick chips filter the list; they never auto-select recipes.
+  // Clicking the active chip again undoes the filter.
+  const [quick, setQuick] = useState<"" | "favs" | "made">("");
+  const [picked, setPicked] = useState<Set<number>>(new Set());
+  const shown = recipes.filter((r) =>
+    (quick !== "favs" || me.favs.includes(r.id)) &&
+    (quick !== "made" || !!me.done[r.id]) &&
+    (!filter.trim() ||
     `${r.title} ${r.creator} ${r.category} ${r.tags.join(" ")}`.toLowerCase()
-      .includes(filter.trim().toLowerCase()));
+      .includes(filter.trim().toLowerCase())));
   const toggle = (id: number) => setPicked((prev) => {
     const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const chosen = recipes.filter((r) => picked.has(r.id));
@@ -4680,15 +4685,17 @@ function CookbookSheet({ recipes, me, loggedIn, onClose, backLabel }: {
       </div>
       <div className="cookbook-quick">
         {loggedIn && <>
-        <button type="button" className="chip-btn" onClick={() =>
-          setPicked(new Set(recipes.filter((r) => me.favs.includes(r.id)).map((r) => r.id)))}>
+        <button type="button" aria-pressed={quick === "favs"}
+          className={`chip-btn${quick === "favs" ? " on" : ""}`}
+          onClick={() => setQuick(quick === "favs" ? "" : "favs")}>
           My favorites ({me.favs.length})</button>
-        <button type="button" className="chip-btn" onClick={() =>
-          setPicked(new Set(recipes.filter((r) => me.done[r.id]).map((r) => r.id)))}>
-          Ones I have made</button>
+        <button type="button" aria-pressed={quick === "made"}
+          className={`chip-btn${quick === "made" ? " on" : ""}`}
+          onClick={() => setQuick(quick === "made" ? "" : "made")}>
+          Ones I have made ({recipes.filter((r) => me.done[r.id]).length})</button>
         </>}
         <button type="button" className="chip-btn" onClick={() =>
-          setPicked(new Set(shown.map((r) => r.id)))}>Everything shown</button>
+          setPicked(new Set(shown.map((r) => r.id)))}>Select shown</button>
         <button type="button" className="chip-btn" onClick={() => setPicked(new Set())}>Clear</button>
       </div>
       <ul className="cookbook-list">
