@@ -69,9 +69,26 @@ on push to main.
   No key = local recipe mode (next/repeat/amounts/ingredients/timers from
   recipe data) — clearly labeled in UI, never fake AI.
 - **Import tab:** URL (JSON-LD/OpenGraph via `/api/import`), paste caption/text,
-  photo scan (`/api/import-photo`, needs OpenAI key), manual entry. Preview +
-  edit, saved per-baker (`imported_recipes` JSONB in Neon when connected),
-  "Imported" badge, full baking mode/read-aloud/assistant support.
+  photo scan, manual entry. Preview + edit, saved per-baker
+  (`imported_recipes` JSONB in Neon when connected), one "Imported" badge,
+  full baking mode/read-aloud/assistant support.
+- **Photo import (Dec 29, 2026):** drag-and-drop / paste / tap-to-pick up to
+  6 pages in reading order, with previews, reorder, rotate, and remove.
+  Photos are decoded with EXIF orientation applied and re-rendered before
+  reading (color, long edge ≤2048px, for the vision model via
+  `/api/import-photo` when `OPENAI_API_KEY` is set; grayscale +
+  contrast-stretched + upscaled for on-device tesseract.js OCR otherwise —
+  so photo import works with no key). Amounts/times/temperatures are
+  transcribed only as shown; unreadable bits are flagged as warnings,
+  never invented, and time/yield stay blank when the photo shows none.
+  Pantry scan uses the same drop zone and OCR preprocessing.
+- **Profile + social (Dec 29, 2026):** profile lists made recipes (seed,
+  imported, and extractor recipes alike), a gallery of your bake photos
+  tied to recipe/date/rating, and bakers you follow with unfollow.
+  Discover leads with a feed of public bakes (ratings/reviews/photos
+  only) from followed bakers; follow/unfollow and like live on cookbook
+  cards, cookbook pages, and feed items. Private data (pantry, favorites,
+  done dates, imported recipes) is never shown for other bakers.
 - **Read-aloud focus:** Listen button on recipe (pause/resume/speed), baking
   mode auto-read + speed, step list with current highlighted/others dimmed,
   wake lock, multiple named auto-timers parsed from step text, grocery list

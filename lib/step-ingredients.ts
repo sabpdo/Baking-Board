@@ -1,4 +1,4 @@
-import { cleanIngredient, displayIngredient } from "./ingredients";
+import { cleanIngredient, displayIngredient } from "./ingredients.ts";
 
 export interface StepIngredient {
   amount: string | null;
@@ -8,7 +8,7 @@ export interface StepIngredient {
   plain?: boolean;
 }
 
-type Detail = { amount: string | null; name: string };
+type Detail = { amount: string | null; name: string; component?: string | null };
 
 const STOP = new Set(["unsalted", "salted", "large", "medium", "small", "fresh", "dried",
   "ground", "finely", "roughly", "room", "temperature", "optional", "melted", "softened",
@@ -54,13 +54,17 @@ function parseIngredient(detail: Detail, index: number): Parsed {
   const raw = detail.name;
   const paren = raw.match(/\(([^)]+)\)/);
   let component: string | null = null;
-  if (paren) {
-    const words = normWords(paren[1]).filter((w) => !STOP.has(w));
-    // "(mochi)" / "(for the frosting)" name a component; "(optional)"
-    // and "(room temperature)" do not.
-    if (words.length && words.length <= 3 &&
-      !/optional|room|temperature|prepared|divided/.test(paren[1].toLowerCase()))
-      component = words[words.length - 1];
+  // Explicit component (from extraction headings) wins; otherwise a
+  // parenthetical qualifier: "(mochi)" / "(for the Earl Grey milk)"
+  // name a component — the full phrase, not just its last word, so
+  // "Earl Grey milk" is not confused with the milk ingredient.
+  // "(optional)" and "(room temperature)" do not.
+  const named = detail.component?.trim() ||
+    (paren && !/optional|room|temperature|prepared|divided/.test(paren[1].toLowerCase())
+      ? paren[1].replace(/^for\s+(the\s+)?/i, "").trim() : "");
+  if (named) {
+    const words = normWords(named).filter((w) => !STOP.has(w));
+    if (words.length && words.length <= 4) component = words.join(" ");
   }
   const purpose = PURPOSES.find((p) =>
     new RegExp(`\\bfor ${p}\\b|\\b${p}\\b[^,]*$`, "i").test(raw)) ?? null;
@@ -89,7 +93,15 @@ function parseIngredient(detail: Detail, index: number): Parsed {
  *  step that is plainly making the mochi/filling/dough. */
 function stepComponent(text: string, components: Set<string>): string | null {
   const words = normWords(text);
-  for (const c of components) if (words.includes(c)) return c;
+  const joined = " " + words.join(" ") + " ";
+  // Full component phrase first ("earl grey milk"), then a step that
+  // plainly names the component ("make the frosting", "for the cake").
+  for (const c of components) if (joined.includes(" " + c + " ")) return c;
+  for (const c of components) {
+    const last = c.split(" ").pop()!;
+    if (new RegExp(`\\b(make|prepare|for|assemble) (the )?${last}\\b`).test(joined))
+      return c;
+  }
   return null;
 }
 

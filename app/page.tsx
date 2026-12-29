@@ -1,5 +1,6 @@
 "use client";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { BoardData, Profile, ProfileDB, Recipe } from "@/lib/types";
 import BakingIcons from "./BakingIcons";
 import { useTimers } from "./TimerSystem";
@@ -11,6 +12,45 @@ import { downloadPdf } from "@/lib/pdf";
 import { cleanIngredient, displayIngredient, missingIngredients, scaleAmount, scaleMethodText, scaleYield } from "@/lib/ingredients";
 import { cardTime, durationAdjective } from "@/lib/recipe-time";
 import { ingredientsForSteps } from "@/lib/step-ingredients";
+import { MAX_PHOTOS, REQUEST_BUDGET_CHARS, VISION_STEPS, cleanOcrText,
+  formatBytes, isHeic, labeledTimeYield, lowResolutionNote,
+  photoFileProblem } from "@/lib/photo-prep";
+import { decodePhoto, renderForOcr, renderForVision } from "./photo-client";
+import { PdfImportError, isPdfFile, readPdf } from "./pdf-client";
+import { missingImportFields, type MissingField } from "@/lib/import-checks";
+import { componentOfIngredientLine, parsePastedRecipe as parsePasted } from "@/lib/recipe-text";
+
+/** Missing-field highlights for import review / recipe editing.
+ *  Derived from the current draft, so filling a field clears it.
+ *  Values are never invented — blanks stay blank until Sabrina
+ *  fills them from the source. */
+function MissingFieldsNote({ missing }: { missing: MissingField[] }) {
+  if (!missing.length) return null;
+  return (
+    <div className="missing-fields" role="status">
+      <strong>Still missing — fill only what the source shows:</strong>
+      <ul>{missing.map((m, i) => <li key={`${m.field}-${i}`}>{m.message}</li>)}</ul>
+    </div>);
+}
+const missingClass = (missing: MissingField[], field: MissingField["field"]) =>
+  missing.some((m) => m.field === field) ? "field-missing" : undefined;
+
+/** Ingredient lines -> detail, preserving the component named by a
+ *  "(for the frosting)" qualifier so grouping and step matching can
+ *  tell cake sugar from frosting sugar. */
+function detailFromLines(ings: string[]) {
+  return ings.map((line) => {
+    const component = componentOfIngredientLine(line);
+    const clean = component
+      ? line.replace(/\s*\((?:for\s+)?(?:the\s+)?[^)]+\)\s*$/i, "").trim() : line;
+    const m = clean.match(/^([\d½⅓⅔¼¾⅛][\d\s/½⅓⅔¼¾⅛.]*\s*(?:cups?|tbsp|tsp|tablespoons?|teaspoons?|g|kg|ml|oz|lb|pinch|cloves?|cans?|sticks?)?)\s+(.+)$/i);
+    return m ? { amount: m[1].trim(), name: m[2].trim(), component }
+      : { amount: null, name: clean, component };
+  });
+}
+/** Component of a detail row: explicit field, else its parenthetical. */
+const detailComponent = (d: { name: string; component?: string | null }) =>
+  d.component ?? componentOfIngredientLine(d.name);
 
 const KEY = "bakingProfilesV1";
 const SESSION_KEY = "bakingHubSession"; // profile id, or "out" when logged out
@@ -663,7 +703,7 @@ export default function Home() {
         onClose={() => setSheet(null)} onOpen={(id) => { setSheet(null); setOpenId(id); }} />}
       {sheet === "pantryGuest" && <PantryGuestSheet
         onClose={() => setSheet(null)} onLogin={() => setSheet("profile")} />}
-      {sheet === "profile" && <ProfileSheet db={db} setDb={setDb} data={data} loggedIn={loggedIn}
+      {sheet === "profile" && <ProfileSheet db={db} setDb={setDb} data={data} recipes={allRecipes} loggedIn={loggedIn}
         cloud={cloud} meId={meId} onAuth={onAuth} onLogInLocal={logInLocal} onLogOut={logOut}
         onClose={() => setSheet(null)} onOpen={(id) => { setSheet(null); setOpenId(id); }} />}
       {searchOpen && <GlobalSearch recipes={recipesOnly} techniques={techniques} ideas={data.ideas}
@@ -785,6 +825,9 @@ const ICON_PATHS: Record<string, React.ReactNode> = {
   trash: <><path d="M4.5 6.5h15M9.5 6V4h5v2M6.5 6.5l1 13h9l1-13" /><path d="M10 10.5v6M14 10.5v6" /></>,
   pencil: <><path d="M4.5 19.5 5.6 15 16.8 3.8a1.8 1.8 0 0 1 2.5 0l.9.9a1.8 1.8 0 0 1 0 2.5L9 18.4Z" /><path d="m14.5 6 3.5 3.5" /></>,
   camera: <><rect x="3.5" y="7" width="17" height="13" rx="2.5" /><circle cx="12" cy="13.5" r="3.6" /><path d="M8.5 7 10 4.5h4L15.5 7" /></>,
+  image: <><rect x="3.5" y="5" width="17" height="14" rx="2.5" /><circle cx="9" cy="10" r="1.8" /><path d="m5 17.5 4.5-4.5 3 3L16 12.5l3 3" /></>,
+  upload: <><path d="M12 16V5m0 0L7.5 9.5M12 5l4.5 4.5" /><path d="M4.5 19.5h15" /></>,
+  rotate: <><path d="M20 12a8 8 0 1 1-2.3-5.6" /><path d="M20.2 3.5v4h-4" /></>,
   search: <><circle cx="11" cy="11" r="6.5" /><path d="m20 20-3.8-3.8" /></>,
   mic: <><rect x="9" y="3.5" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" /></>,
 };
@@ -820,6 +863,7 @@ function cardTags(title: string, tags: string[]): string[] {
   const titleWords = labelWords(title);
   const seen = new Set<string>();
   return tags.filter((t) => {
+    if (t.toLowerCase() === "imported") return false; // badge already says it
     const words = [...labelWords(t)].filter((w) => w !== "recipe");
     const key = words.join(" ");
     if (!words.length || seen.has(key) || words.every((w) => titleWords.has(w))) return false;
@@ -1016,11 +1060,78 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
       </section>);
   }
 
+  // Feed: public bakes (ratings, reviews, bake photos) from bakers
+  // you follow. Nothing private is read here — the state API only
+  // sends those public bits for other bakers, and entries are matched
+  // to the shared recipe collection, so another baker's imported
+  // recipes never surface. Ratings/photos carry no timestamps in the
+  // data model, so the feed leads with photo bakes, then top rated,
+  // rather than pretending to be chronological.
+  const followingIds = new Set(me.followingCookbooks ?? []);
+  const feedItems = cookbooks
+    .filter((c) => followingIds.has(c.owner.id))
+    .flatMap((c) => c.entries.map((e) => ({ owner: c.owner, ...e })))
+    .filter((e) => !discoverQ.trim() || entryMatches(e, e.owner.name))
+    .sort((a, b) =>
+      Number(Boolean(b.photos.length)) - Number(Boolean(a.photos.length)) ||
+      (b.rating?.stars ?? 0) - (a.rating?.stars ?? 0) ||
+      a.owner.name.localeCompare(b.owner.name));
+  const feed = (
+    <section className="follow-feed" aria-label="Bakes from bakers you follow">
+      <div className="account-section-head">
+        <h3>From bakers you follow</h3>
+        <span>{loggedIn && followingIds.size
+          ? `Following ${followingIds.size} ${followingIds.size === 1 ? "baker" : "bakers"}`
+          : "Public bakes only"}</span>
+      </div>
+      {!loggedIn ? (
+        <p className="account-empty">Browsing cookbooks is open to everyone.{" "}
+          <button type="button" className="text-link" onClick={onRequireLogin}>Log in</button>{" "}
+          to follow bakers and see their bakes here.</p>
+      ) : !followingIds.size ? (
+        <p className="account-empty">You are not following anyone yet. Tap Follow on a
+          cookbook below and their public bakes will show up here.</p>
+      ) : !feedItems.length ? (
+        <p className="account-empty">No public bakes from the bakers you follow
+          {discoverQ.trim() ? " match that search" : " yet"}.</p>
+      ) : (
+        <div className="discover-entry-list">
+          {feedItems.map(({ owner, recipe, rating, photos }) => (
+            <article key={`${owner.id}-${recipe.id}`} className="discover-entry feed-entry">
+              <button type="button" className="discover-entry-main" onClick={() => onOpen(recipe.id)}>
+                <span className="discover-entry-cover">
+                  {photos[0] || recipe.imageUrl
+                    ? <SafeImage src={photos[0] ?? recipe.imageUrl!} label={recipe.title} loading="lazy" />
+                    : <span className="media-initial">{recipe.title.charAt(0)}</span>}
+                </span>
+                <span className="discover-entry-text">
+                  <span className="feed-owner">
+                    <span className="monogram">{owner.name.charAt(0)}</span> {owner.name} baked</span>
+                  <strong>{recipe.groupLabel || recipe.title}</strong>
+                  {rating?.stars ? <span className="discover-stars" aria-label={`${rating.stars} out of 5 stars`}>
+                    {"★".repeat(rating.stars)}{"☆".repeat(5 - rating.stars)}</span> : null}
+                  {rating?.review?.trim() && <span className="discover-review">“{rating.review.trim()}”</span>}
+                  {photos.length > 1 && <span>{photos.length} bake photos</span>}
+                </span>
+              </button>
+              <span className="feed-actions">
+                <button type="button" className="btn discover-save" onClick={() => saveRecipe(recipe)}>
+                  <Icon name={me.favs.includes(recipe.id) ? "check" : "bookmark"} filled={me.favs.includes(recipe.id)} />
+                  {me.favs.includes(recipe.id) ? "Saved" : "Save to my book"}</button>
+                <button type="button" className="btn" onClick={() => setOpenCookbookId(owner.id)}>
+                  {owner.name}&apos;s cookbook</button>
+                {socialButtons(owner)}
+              </span>
+            </article>))}
+        </div>)}
+    </section>);
+
   return (
     <section className="discover-wrap" aria-label="Discover cookbooks">
       <div className="section-head discover-head">
         <h2>Discover cookbooks</h2>
       </div>
+      {feed}
       {toast && <p className="watch-toast" role="status">{toast}</p>}
       {discoverQ.trim() && (
         <p className="watch-note" role="status">
@@ -1693,11 +1804,14 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
           : r.embedUrl
           ? <iframe src={r.embedUrl} title={r.title} loading="lazy" scrolling="no" tabIndex={-1} />
           : <span className="media-initial">{r.title.charAt(0)}</span>}
-        <span className="badge">{r.category}</span>
+        {/* One badge only: imported recipes carry category "imported",
+            which used to stack a second identical badge under it. */}
+        {(r.imported || r.category.toLowerCase() === "imported")
+          ? <span className="badge imported-badge">Imported</span>
+          : <span className="badge">{r.category}</span>}
         {group.length > 1 && <span className="badge versions">{group.length} versions</span>}
         {me.done[r.id] && <span className="badge done-badge"><Icon name="check" /> Made it</span>}
         {me.favs.includes(r.id) && <span className="badge fav-badge" aria-label="Favorite"><HeartIcon filled /></span>}
-        {r.imported && <span className="badge imported-badge">Imported</span>}
         {r.imageUrl && r.sourceUrl && (
           <span className="image-credit">Photo: {(() => { try { return new URL(r.sourceUrl).hostname.replace(/^www\./, ""); } catch { return r.creator; } })()}</span>)}
         <span className="media-fade" aria-hidden="true" />
@@ -1754,20 +1868,29 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
   // what you saved last time, or from your pantry the first time.
   const detail0 = r.ingredientsDetail?.length ? r.ingredientsDetail
     : r.ingredients.map((name) => ({ amount: null, name }));
+  // One tick per ingredient row (component + name + position), so
+  // sugar for the cake and sugar for the frosting tick separately.
+  // Legacy saved ticks were bare names; they match every row of that
+  // name once, then re-save in the new key form.
+  const ingKey = (d: { name: string; component?: string | null }, i: number) =>
+    `${i}:${detailComponent(d) ?? ""}:${cleanIngredient(d.name)}`;
   const [checked, setChecked] = useState<Set<string>>(() => {
     // Guests always start with nothing checked. Saved ticks belong to
     // the logged-in baker only (the API never sends another baker's).
     if (!loggedIn) return new Set<string>();
     const saved = me.checkedIngredients?.[r.id];
-    if (saved) return new Set(saved);
+    if (saved) return new Set(detail0
+      .map((d, i) => ingKey(d, i))
+      .filter((k, i) => saved.includes(k) || saved.includes(cleanIngredient(detail0[i].name))));
     // First open: pre-check only what is actually in my pantry, matched
     // against the detail names shown. (Matching against r.ingredients
     // was wrong for imported recipes, whose ingredient strings carry
     // amounts — "125 gr flour" never matched "flour", so everything
     // fell through as checked: Salted Egg Yolk Cookies opened 11/12.)
     const pantryClean = [...pantry].map(cleanIngredient).filter(Boolean);
-    return new Set(detail0.map((d) => cleanIngredient(d.name))
-      .filter((n) => n && pantryClean.some((pc) => n.includes(pc) || pc.includes(n))));
+    return new Set(detail0.map((d, i) => ({ k: ingKey(d, i), n: cleanIngredient(d.name) }))
+      .filter(({ n }) => n && pantryClean.some((pc) => n.includes(pc) || pc.includes(n)))
+      .map(({ k }) => k));
   });
   const { openTimer } = useTimers();
   useKeepAwake(true); // recipe open: phone stays awake while baking
@@ -1775,6 +1898,42 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
     openTimer({ sec, label, lowSec, highSec });
   const [baking, setBaking] = useState(false);
   const [reviewEdit, setReviewEdit] = useState(false);
+  // Editing is only for my own imported recipes. Another baker's
+  // imported recipes are never sent to this device, and the state API
+  // only saves the session baker's own profile, so this cannot be
+  // used to change anyone else's recipe.
+  const ownImported = loggedIn && (me.imported ?? []).some((x) => x.id === r.id);
+  const [recipeEdit, setRecipeEdit] = useState(false);
+  const [editDraft, setEditDraft] = useState<null | {
+    title: string; summary: string; ingredients: string; method: string;
+    timeText: string; yieldText: string; imageUrl: string | null }>(null);
+  const openRecipeEditor = () => {
+    setEditDraft({ title: r.title, summary: r.summary ?? "",
+      ingredients: r.ingredients.join("\n"), method: r.method.join("\n"),
+      timeText: r.timeText ?? "", yieldText: r.yieldText ?? "",
+      imageUrl: r.imageUrl ?? null });
+    setRecipeEdit(true);
+  };
+  const editDirty = Boolean(editDraft) && JSON.stringify(editDraft) !== JSON.stringify({
+    title: r.title, summary: r.summary ?? "", ingredients: r.ingredients.join("\n"),
+    method: r.method.join("\n"), timeText: r.timeText ?? "",
+    yieldText: r.yieldText ?? "", imageUrl: r.imageUrl ?? null });
+  const [confirmEditDiscard, setConfirmEditDiscard] = useState(false);
+  const resetRecipeEdit = () => { openRecipeEditor(); setConfirmEditDiscard(false); };
+  const saveRecipeEdit = () => {
+    if (!editDraft || !ownImported || !editDraft.title.trim()) return;
+    const ings = editDraft.ingredients.split("\n").map((l) => l.trim()).filter(Boolean);
+    updateMe((p) => ({ ...p, imported: (p.imported ?? []).map((x) => x.id !== r.id ? x : {
+      ...x, title: editDraft.title.trim(), summary: editDraft.summary.trim(),
+      ingredients: ings,
+      ingredientsDetail: detailFromLines(ings),
+      method: editDraft.method.split("\n").map((l) => l.trim()).filter(Boolean),
+      timeText: editDraft.timeText.trim() || null,
+      yieldText: editDraft.yieldText.trim() || null,
+      imageUrl: editDraft.imageUrl,
+    }) }));
+    setRecipeEdit(false);
+  };
   const [draftStars, setDraftStars] = useState(0);
   const [draftReview, setDraftReview] = useState("");
   const [draftPhotoUrl, setDraftPhotoUrl] = useState("");
@@ -1796,8 +1955,9 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
   const [activeStep, setActiveStep] = useState<number | null>(null);
   const detail = detail0;
   // Grocery list = everything not checked off, in recipe order.
-  const miss = [...new Set(detail.map((d) => cleanIngredient(d.name))
-    .filter((n) => n && !checked.has(n)))];
+  const miss = [...new Set(detail
+    .filter((d, i) => !checked.has(ingKey(d, i)))
+    .map((d) => cleanIngredient(d.name)).filter(Boolean))];
   const saveChecked = (next: Set<string>) => {
     setChecked(next);
     if (loggedIn) updateMe((p) => ({ ...p,
@@ -1911,6 +2071,9 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
           <button className={`icon-btn${me.favs.includes(r.id) ? " faved" : ""}`}
             onClick={() => updateMe((p) => ({ ...p, favs: p.favs.includes(r.id) ? p.favs.filter((f) => f !== r.id) : [...p.favs, r.id] }))}>
             {me.favs.includes(r.id) ? <><HeartIcon filled /> Saved</> : <><HeartIcon /> Save</>}</button>
+          {ownImported && (
+            <button type="button" className="icon-btn" onClick={openRecipeEditor}>
+              <Icon name="pencil" /> Edit recipe</button>)}
           <button type="button" className="icon-btn recipe-more-btn" aria-expanded={moreOpen}
             onClick={() => setMoreOpen(!moreOpen)}>More</button>
           <span className={`recipe-more${moreOpen ? " open" : ""}`}>
@@ -1934,7 +2097,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
         </div>
       </div>
 
-      <p className="eyebrow">{r.category}{variants.length > 1 ? ` · ${variants.length} versions` : ""}</p>
+      <p className="eyebrow">{r.category.toLowerCase() === "imported" ? "Imported" : r.category}{variants.length > 1 ? ` · ${variants.length} versions` : ""}</p>
       <h2 className="recipe-title">{r.title}</h2>
       <p className="meta byline">by {r.creator}
         {rating && <span className="stars"> · <Stars value={Math.round(rating.avg)} /> {rating.avg.toFixed(1)} ({rating.n})</span>}
@@ -1989,20 +2152,28 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
           {isInspiration(r) && <p className="ing-progress">Most quantities are not listed for this one.</p>}
           <p className="ing-progress no-print">{checked.size} of {detail.length} have it
             {" · "}{miss.length} on your grocery list
-            <button onClick={() => saveChecked(new Set(detail.map((d) => cleanIngredient(d.name)).filter(Boolean)))}>I have everything</button>
+            <button onClick={() => saveChecked(new Set(detail.map((d, i) => ingKey(d, i))))}>I have everything</button>
             <button onClick={() => saveChecked(new Set())}>reset</button></p>
           <ul className="ingredients">
             {detail.map((ing, i) => { const d = displayIngredient(ing.name);
-              const amt = ing.amount ? scaleAmount(ing.amount, scale) : null; return (
-              <li key={i} className={checked.has(cleanIngredient(ing.name)) ? "done" : ""}>
+              const amt = ing.amount ? scaleAmount(ing.amount, scale) : null;
+              const comp = detailComponent(ing);
+              const prevComp = i > 0 ? detailComponent(detail[i - 1]) : null;
+              const hasComponents = detail.some((x) => detailComponent(x));
+              const key = ingKey(ing, i);
+              return (<Fragment key={i}>
+              {hasComponents && comp !== prevComp && (
+                <li key={`h-${i}`} className="ingredient-group" aria-hidden="true">
+                  {comp ? `For the ${comp}` : "Main"}</li>)}
+              <li key={i} className={checked.has(key) ? "done" : ""}>
                 <label>
-                  <input type="checkbox" checked={checked.has(cleanIngredient(ing.name))}
-                    aria-label={`I have ${displayIngredient(ing.name).name}`}
-                    onChange={() => toggleIngredient(cleanIngredient(ing.name))} />
+                  <input type="checkbox" checked={checked.has(key)}
+                    aria-label={`I have ${displayIngredient(ing.name).name}${comp ? ` for the ${comp}` : ""}`}
+                    onChange={() => toggleIngredient(key)} />
                   <span>{amt && <span className="amt">{metric ? toMetric(amt) : amt} </span>}
                     {d.name}{d.note && <span className="note">, {d.note}</span>}</span>
                 </label>
-              </li>); })}
+              </li></Fragment>); })}
           </ul>
           <div className={`need-box${miss.length ? "" : " ok"}`}>
             {miss.length
@@ -2121,21 +2292,33 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
         </div>)}
         {!hasAnyPhoto &&
           <p className="empty-note">No bake photos yet — yours could be first.</p>}
-        <label className="btn upload-label">
+        <label className="btn upload-label"
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => { e.preventDefault(); const f = e.dataTransfer.files?.[0];
+            if (f) { if (loggedIn) addPhoto(f); else onRequireLogin(); } }}>
           <Icon name="camera" /> Add your bake photo
           <input type="file" accept="image/*" className="sr-only-file" aria-label="Add your bake photo"
             onChange={(e) => e.target.files?.[0] && (loggedIn ? addPhoto(e.target.files[0]) : onRequireLogin())} />
         </label>
       </section>
 
-      {reviewEdit && (
-        <div className="dialog-backdrop" onClick={(e) => { if (e.target === e.currentTarget) setReviewEdit(false); }}>
+      {reviewEdit && createPortal(
+        <div className="dialog-backdrop review-backdrop" onClick={(e) => { if (e.target === e.currentTarget) setReviewEdit(false); }}>
           <div className="dialog review-dialog" role="dialog" aria-modal="true"
             aria-label={ownReview ? "Edit your review" : "Write a review"}
             onKeyDown={(e) => { if (e.key === "Escape") setReviewEdit(false); }}>
-            <h3>{ownReview ? "Edit your review" : "Write a review"}</h3>
+            <span className="sheet-handle" aria-hidden="true" />
+            <div className="review-dialog-head">
+              <h3>{ownReview ? "Edit your review" : "Write a review"}</h3>
+              <button type="button" className="photo-btn review-close" autoFocus
+                aria-label="Close review editor" onClick={() => setReviewEdit(false)}>
+                <Icon name="x" /></button>
+            </div>
             {draftPhoto ? (
-              <div className="draft-photo">
+              <div className="draft-photo"
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => { e.preventDefault(); const f = e.dataTransfer.files?.[0];
+                  if (f) fileToPhoto(f, setDraftPhoto); }}>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img src={draftPhoto} alt="Your bake" />
                 <div className="draft-photo-actions">
@@ -2148,8 +2331,11 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                 </div>
               </div>) : (
               <>
-                <label className="btn upload-label draft-photo-add">
-                  <Icon name="camera" /> Add your bake photo
+                <label className="btn upload-label draft-photo-add"
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => { e.preventDefault(); const f = e.dataTransfer.files?.[0];
+                    if (f) fileToPhoto(f, setDraftPhoto); }}>
+                  <Icon name="camera" /> Add your bake photo — or drop one here
                   <input type="file" accept="image/*" className="sr-only-file" aria-label="Add your bake photo"
                     onChange={(e) => e.target.files?.[0] && fileToPhoto(e.target.files[0], setDraftPhoto)} />
                 </label>
@@ -2167,7 +2353,86 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                 onClick={saveReview}><Icon name="check" /> Save review</button>
             </div>
           </div>
-        </div>)}
+        </div>, document.body)}
+      {recipeEdit && editDraft && ownImported && createPortal(
+        <div className="dialog-backdrop review-backdrop"
+          onClick={(e) => { if (e.target === e.currentTarget) setRecipeEdit(false); }}>
+          <div className="dialog review-dialog recipe-edit-dialog" role="dialog" aria-modal="true"
+            aria-label="Edit your imported recipe"
+            onKeyDown={(e) => { if (e.key === "Escape") setRecipeEdit(false); }}>
+            <span className="sheet-handle" aria-hidden="true" />
+            <div className="review-dialog-head">
+              <h3>Edit recipe</h3>
+              <button type="button" className="photo-btn review-close" autoFocus
+                aria-label="Close recipe editor" onClick={() => setRecipeEdit(false)}>
+                <Icon name="x" /></button>
+            </div>
+            <p className="auth-note">Your imported recipe — changes save to your book only.</p>
+            <MissingFieldsNote missing={missingImportFields(editDraft)} />
+            <label className="field-label">Title
+              <input className={missingClass(missingImportFields(editDraft), "title")} value={editDraft.title}
+                onChange={(e) => setEditDraft({ ...editDraft, title: e.target.value })} /></label>
+            <label className="field-label">Summary
+              <textarea rows={2} className={missingClass(missingImportFields(editDraft), "summary")} value={editDraft.summary}
+                onChange={(e) => setEditDraft({ ...editDraft, summary: e.target.value })} /></label>
+            <div className="edit-row">
+              <label className="field-label">Time (as shown)
+                <input className={missingClass(missingImportFields(editDraft), "time")} value={editDraft.timeText} placeholder="e.g. Bake: 25 min"
+                  onChange={(e) => setEditDraft({ ...editDraft, timeText: e.target.value })} /></label>
+              <label className="field-label">Yield
+                <input className={missingClass(missingImportFields(editDraft), "yield")} value={editDraft.yieldText} placeholder="e.g. Makes 12"
+                  onChange={(e) => setEditDraft({ ...editDraft, yieldText: e.target.value })} /></label>
+            </div>
+            <label className="field-label">Ingredients (one per line)
+              <textarea rows={7} className={missingClass(missingImportFields(editDraft), "ingredients")} value={editDraft.ingredients}
+                onChange={(e) => setEditDraft({ ...editDraft, ingredients: e.target.value })} /></label>
+            <label className="field-label">Method (one step per line)
+              <textarea rows={7} className={missingClass(missingImportFields(editDraft), "method")} value={editDraft.method}
+                onChange={(e) => setEditDraft({ ...editDraft, method: e.target.value })} /></label>
+            {editDraft.imageUrl ? (
+              <div className="draft-photo">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src={editDraft.imageUrl} alt="Recipe" />
+                <div className="draft-photo-actions">
+                  <label className="mini-btn upload-label">
+                    <Icon name="camera" /> Replace photo
+                    <input type="file" accept="image/*" className="sr-only-file" aria-label="Replace recipe photo"
+                      onChange={(e) => e.target.files?.[0] &&
+                        fileToPhoto(e.target.files[0], (u) => setEditDraft((d) => d && { ...d, imageUrl: u }))} />
+                  </label>
+                  <button type="button" className="mini-btn"
+                    onClick={() => setEditDraft({ ...editDraft, imageUrl: null })}>Remove photo</button>
+                </div>
+              </div>) : (
+              <label className="btn upload-label draft-photo-add"
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => { e.preventDefault(); const f = e.dataTransfer.files?.[0];
+                  if (f) fileToPhoto(f, (u) => setEditDraft((d) => d && { ...d, imageUrl: u })); }}>
+                <Icon name="camera" /> Add a photo — or drop one here
+                <input type="file" accept="image/*" className="sr-only-file" aria-label="Add recipe photo"
+                  onChange={(e) => e.target.files?.[0] &&
+                    fileToPhoto(e.target.files[0], (u) => setEditDraft((d) => d && { ...d, imageUrl: u }))} />
+              </label>)}
+            {confirmEditDiscard ? (
+              <div className="dialog-actions" role="alert">
+                <span className="discard-confirm">Discard your unsaved changes?
+                  The saved recipe stays as it was.</span>
+                <button type="button" className="btn btn-danger"
+                  onClick={() => { setConfirmEditDiscard(false); setRecipeEdit(false); }}>Discard</button>
+                <button type="button" className="btn"
+                  onClick={() => setConfirmEditDiscard(false)}>Keep editing</button>
+              </div>) : (
+              <div className="dialog-actions">
+                <button type="button" className="btn" disabled={!editDirty}
+                  onClick={resetRecipeEdit}><Icon name="refresh" /> Reset</button>
+                <button type="button" className="btn"
+                  onClick={() => editDirty ? setConfirmEditDiscard(true) : setRecipeEdit(false)}>
+                  Cancel</button>
+                <button type="button" className="btn btn-primary" disabled={!editDraft.title.trim()}
+                  onClick={saveRecipeEdit}><Icon name="check" /> Save recipe</button>
+              </div>)}
+          </div>
+        </div>, document.body)}
       {confirm?.kind === "review" && (
         <ConfirmDialog title="Delete your review?"
           body={ownReviewPhoto
@@ -2557,31 +2822,67 @@ function Assistant({ recipe: r, step, go, setTimerMins }: {
 }
 
 /* ---------- import recipes from anywhere ---------- */
-function parsePasted(text: string): { title: string; ingredients: string[]; method: string[] } {
-  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
-  const title = lines[0]?.slice(0, 90) ?? "Imported recipe";
-  const ingAt = lines.findIndex((l) => /^ingredients?:?$/i.test(l));
-  const stepAt = lines.findIndex((l) => /^(instructions?|method|directions?|steps?):?$/i.test(l));
-  const looksIng = (l: string) => /^([\d½⅓⅔¼¾⅛]|[-•*])/.test(l) && l.length < 90;
-  let ingredients: string[] = [], method: string[] = [];
-  if (ingAt >= 0 || stepAt >= 0) {
-    ingredients = lines.slice(ingAt + 1, stepAt > ingAt ? stepAt : undefined).filter((l) => !/^(ingredients?|instructions?|method):?$/i.test(l));
-    method = stepAt >= 0 ? lines.slice(stepAt + 1) : [];
-  } else {
-    ingredients = lines.slice(1).filter(looksIng);
-    method = lines.slice(1).filter((l) => !looksIng(l) && l.length > 40);
-  }
-  return { title, ingredients: ingredients.map((l) => l.replace(/^[-•*]\s*/, "")),
-    method: method.map((l) => l.replace(/^\d+[.)]\s*/, "")) };
-}
 
 const IMPORT_DRAFT_KEY = "bakingHubImportDraftV1";
+
+/* ---------- photo drop zone + previews (import + pantry scan) ---------- */
+type PhotoItem = {
+  id: string; file: File; previewUrl: string | null;
+  width: number | null; height: number | null; rotation: number;
+  status: "checking" | "ready" | "reading" | "done" | "error";
+  error: string | null; note: string | null;
+};
+let photoSeq = 0;
+
+/** Drag-and-drop / paste / tap-to-pick photo area. The whole zone is
+ *  one 44px+ target; on touch it behaves as a plain picker button. */
+function PhotoDropZone({ onFiles, disabled, multiple = true, label, hint, accept }: {
+  onFiles: (files: File[]) => void; disabled?: boolean; multiple?: boolean;
+  label: string; hint: string; accept?: string;
+}) {
+  const [dragging, setDragging] = useState(false);
+  const depth = useRef(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+  return (
+    <div className={`photo-drop${dragging ? " dragging" : ""}${disabled ? " disabled" : ""}`}
+      role="button" tabIndex={disabled ? -1 : 0} aria-disabled={disabled || undefined}
+      aria-label={label}
+      onClick={() => { if (!disabled) inputRef.current?.click(); }}
+      onKeyDown={(e) => {
+        if (disabled) return;
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); inputRef.current?.click(); }
+      }}
+      onDragEnter={(e) => { e.preventDefault(); depth.current++; setDragging(true); }}
+      onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; }}
+      onDragLeave={() => { depth.current = Math.max(0, depth.current - 1); if (!depth.current) setDragging(false); }}
+      onDrop={(e) => {
+        e.preventDefault(); depth.current = 0; setDragging(false);
+        if (disabled) return;
+        const files = [...e.dataTransfer.files];
+        if (files.length) onFiles(multiple ? files : files.slice(0, 1));
+      }}>
+      <Icon name="image" />
+      <span className="photo-drop-label">{dragging ? "Drop to add" : label}</span>
+      <span className="photo-drop-hint">{hint}</span>
+      <input ref={inputRef} type="file" accept={accept ?? "image/*,.heic,.heif"} multiple={multiple}
+        className="sr-only-file" aria-label={label} disabled={disabled}
+        onClick={(e) => e.stopPropagation()}
+        onChange={(e) => {
+          const files = [...(e.target.files ?? [])];
+          e.target.value = "";
+          if (files.length) onFiles(files);
+        }} />
+    </div>);
+}
+
 function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
   me: Profile; updateMe: (fn: (p: Profile) => Profile) => void; onSaved: (id: number) => void;
   loggedIn: boolean; onRequireLogin: () => void;
 }) {
   const [url, setUrl] = useState(""); const [paste, setPaste] = useState("");
   const [status, setStatus] = useState(""); const [busy, setBusy] = useState(false);
+  const [photos, setPhotos] = useState<PhotoItem[]>([]);
+  const [dragId, setDragId] = useState<string | null>(null);
   const [draft, setDraft] = useState<null | { title: string; creator: string; summary: string;
     ingredients: string; method: string; imageUrl: string | null; sourceUrl: string | null;
     timeText: string | null; yieldText: string | null }>(null);
@@ -2611,6 +2912,213 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
       else localStorage.removeItem(IMPORT_DRAFT_KEY);
     } catch { /* storage full/blocked: draft still lives in state */ }
   }, [url, paste, draft]);
+  // Revoke preview URLs when the panel unmounts.
+  const photosRef = useRef<PhotoItem[]>([]);
+  photosRef.current = photos;
+  useEffect(() => () => {
+    for (const p of photosRef.current) if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+  }, []);
+
+  const addPdf = async (file: File) => {
+    setBusy(true); setStatus(`Reading ${file.name}…`);
+    try {
+      const result = await readPdf(file);
+      if (result.kind === "text") {
+        const p = parsePasted(result.text);
+        const { timeText, yieldText } = labeledTimeYield(result.text);
+        setDraft({ title: p.title, creator: "PDF import", summary: "",
+          ingredients: p.ingredients.join("\n"), method: p.method.join("\n"),
+          imageUrl: null, sourceUrl: null, timeText, yieldText });
+        setStatus(`Read ${result.pageCount} page${result.pageCount === 1 ? "" : "s"} from the PDF — ` +
+          "check it over below. Anything the PDF didn't show is highlighted, not guessed.");
+      } else {
+        setStatus("That PDF is scanned images, so its pages were added as photos below — " +
+          "check the order, then read the recipe from them.");
+        addFiles(result.pages);
+      }
+    } catch (e) {
+      setStatus(e instanceof PdfImportError ? e.message
+        : "That PDF couldn't be read here. Screenshot the recipe pages and add those photos instead.");
+    }
+    setBusy(false);
+  };
+  const addFiles = (files: File[]) => {
+    const pdfs = files.filter(isPdfFile);
+    if (pdfs.length) {
+      void addPdf(pdfs[0]);
+      files = files.filter((f) => !isPdfFile(f));
+      if (!files.length) return;
+    }
+    const room = MAX_PHOTOS - photosRef.current.length;
+    if (room <= 0) {
+      setStatus(`Up to ${MAX_PHOTOS} photos per recipe — remove one to add another.`);
+      return;
+    }
+    const accepted = files.slice(0, room);
+    if (files.length > room)
+      setStatus(`Only the first ${room} photo${room === 1 ? "" : "s"} were added — up to ${MAX_PHOTOS} per recipe.`);
+    const items: PhotoItem[] = accepted.map((file) => ({
+      id: `ph${++photoSeq}`, file, previewUrl: null, width: null, height: null,
+      rotation: 0, status: "checking", error: photoFileProblem(file), note: null,
+    }));
+    setPhotos((prev) => [...prev, ...items]);
+    // Decode each photo (EXIF orientation applied) to verify it can be
+    // read here and to warn about low resolution before extraction.
+    for (const item of items) {
+      if (item.error) {
+        setPhotos((prev) => prev.map((p) => p.id === item.id ? { ...p, status: "error" } : p));
+        continue;
+      }
+      decodePhoto(item.file).then((decoded) => {
+        const { width, height } = decoded; decoded.close();
+        setPhotos((prev) => prev.map((p) => p.id === item.id ? {
+          ...p, status: "ready", width, height,
+          previewUrl: URL.createObjectURL(item.file),
+          note: lowResolutionNote(width, height),
+        } : p));
+      }).catch(() => {
+        setPhotos((prev) => prev.map((p) => p.id === item.id ? {
+          ...p, status: "error",
+          error: isHeic(item.file)
+            ? "This browser can't open HEIC photos. Screenshot it, or export it as JPG, then add that."
+            : "That photo couldn't be opened here. A JPG, PNG, or screenshot works.",
+        } : p));
+      });
+    }
+  };
+  // Paste a screenshot/photo anywhere in Import; text paste is untouched
+  // because this only fires when the clipboard carries image files.
+  const addFilesRef = useRef(addFiles);
+  addFilesRef.current = addFiles;
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const files = [...(e.clipboardData?.files ?? [])]
+        .filter((f) => f.type.startsWith("image/") || isPdfFile(f));
+      if (files.length) { e.preventDefault(); addFilesRef.current(files); }
+    };
+    // A missed drop must not navigate away from the draft.
+    const swallow = (e: DragEvent) => e.preventDefault();
+    document.addEventListener("paste", onPaste);
+    window.addEventListener("dragover", swallow);
+    window.addEventListener("drop", swallow);
+    return () => {
+      document.removeEventListener("paste", onPaste);
+      window.removeEventListener("dragover", swallow);
+      window.removeEventListener("drop", swallow);
+    };
+  }, []);
+
+  const removePhoto = (id: string) => setPhotos((prev) => {
+    const gone = prev.find((p) => p.id === id);
+    if (gone?.previewUrl) URL.revokeObjectURL(gone.previewUrl);
+    return prev.filter((p) => p.id !== id);
+  });
+  const movePhoto = (id: string, dir: -1 | 1) => setPhotos((prev) => {
+    const i = prev.findIndex((p) => p.id === id);
+    const j = i + dir;
+    if (i < 0 || j < 0 || j >= prev.length) return prev;
+    const next = [...prev]; [next[i], next[j]] = [next[j], next[i]];
+    return next;
+  });
+  const rotatePhoto = (id: string) => setPhotos((prev) => prev.map((p) =>
+    p.id === id ? { ...p, rotation: (p.rotation + 90) % 360, status: p.status === "done" ? "ready" : p.status } : p));
+  const setPhotoStatus = (ids: string[], status: PhotoItem["status"]) =>
+    setPhotos((prev) => prev.map((p) => ids.includes(p.id) ? { ...p, status } : p));
+
+  /** On-device OCR fallback (also the only path when no vision key is
+   *  configured): preprocessed grayscale render per page, text joined
+   *  in page order, parsed like pasted text. Nothing is invented —
+   *  misreads stay visible in the draft next to the photo previews. */
+  const readOnDevice = async (ready: PhotoItem[]): Promise<boolean> => {
+    try {
+      const { createWorker } = await import("tesseract.js");
+      let pageNo = 0;
+      const worker = await createWorker("eng", undefined, {
+        logger: (m: { status: string; progress: number }) => {
+          if (m.status === "recognizing text")
+            setStatus(`Reading photo ${pageNo} of ${ready.length} on this device… ${Math.round(m.progress * 100)}%`);
+        },
+      });
+      const texts: string[] = [];
+      try {
+        await worker.setParameters({ preserve_interword_spaces: "1" });
+        for (const [i, item] of ready.entries()) {
+          pageNo = i + 1;
+          setPhotoStatus([item.id], "reading");
+          setStatus(`Reading photo ${pageNo} of ${ready.length} on this device…`);
+          const { blob } = await renderForOcr(item.file, item.rotation);
+          const { data } = await worker.recognize(blob);
+          texts.push(cleanOcrText(data.text ?? ""));
+          setPhotoStatus([item.id], "done");
+        }
+      } finally { await worker.terminate().catch(() => {}); }
+      const text = texts.filter(Boolean).join("\n");
+      if (text.replace(/\s/g, "").length < 40) {
+        setPhotoStatus(ready.map((p) => p.id), "ready");
+        setStatus("Couldn't read enough text in those photos. Try a straighter, brighter shot " +
+          "with the whole recipe in frame, rotate a sideways page, or paste the recipe text below. " +
+          "Your photos are kept above.");
+        return false;
+      }
+      const p = parsePasted(text);
+      const { timeText, yieldText } = labeledTimeYield(text);
+      setDraft({ title: p.title, creator: "Photo import", summary: "",
+        ingredients: p.ingredients.join("\n"), method: p.method.join("\n"),
+        imageUrl: null, sourceUrl: null, timeText, yieldText });
+      setStatus("Read on this device — check every amount against your photos above, then save. " +
+        "Anything the photo didn't show was left blank, not guessed.");
+      return true;
+    } catch {
+      setPhotoStatus(ready.map((p) => p.id), "ready");
+      setStatus("Reading the photo did not work here. Your photos are kept above — " +
+        "paste the recipe text below instead.");
+      return false;
+    }
+  };
+
+  const readPhotos = async () => {
+    const ready = photos.filter((p) => p.status === "ready" || p.status === "done");
+    if (!ready.length) return;
+    setBusy(true);
+    setPhotoStatus(ready.map((p) => p.id), "reading");
+    try {
+      // Render at full quality first; step down only if several pages
+      // together would exceed the request budget.
+      let imageDataUrls: string[] = [];
+      for (const step of VISION_STEPS) {
+        setStatus(`Preparing ${ready.length} photo${ready.length === 1 ? "" : "s"}…`);
+        imageDataUrls = [];
+        for (const item of ready)
+          imageDataUrls.push((await renderForVision(item.file, item.rotation, step.maxEdge, step.quality)).dataUrl);
+        if (imageDataUrls.reduce((n, u) => n + u.length, 0) <= REQUEST_BUDGET_CHARS) break;
+      }
+      setStatus(ready.length > 1 ? `Reading ${ready.length} pages…` : "Reading photo…");
+      const res = await fetch("/api/import-photo", { method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ imageDataUrls }) });
+      const d = await res.json().catch(() => ({}));
+      if (d.configured && d.recipe) {
+        setDraft({ title: d.recipe.title ?? "", creator: "Photo import", summary: d.recipe.summary ?? "",
+          ingredients: (d.recipe.ingredients ?? []).join("\n"), method: (d.recipe.method ?? []).join("\n"),
+          imageUrl: null, sourceUrl: null, timeText: d.recipe.timeText ?? null, yieldText: d.recipe.yieldText ?? null });
+        setPhotoStatus(ready.map((p) => p.id), "done");
+        const warnings: string[] = d.recipe.warnings ?? [];
+        setStatus("Read from photo — check it against your photos above, then save." +
+          (warnings.length ? ` Couldn't read: ${warnings.join(" ")}` : ""));
+      } else if (d.configured === false) {
+        await readOnDevice(ready);
+      } else {
+        // Vision failed on these photos; on-device OCR may still work.
+        setStatus(`${d.error ?? "Photo reading failed."} Trying on this device…`);
+        await readOnDevice(ready);
+      }
+    } catch {
+      setStatus("Couldn't reach the photo reader — trying on this device…");
+      await readOnDevice(ready);
+    }
+    setBusy(false);
+  };
+
   const fromUrl = async () => {
     setBusy(true); setStatus("Fetching…");
     try {
@@ -2650,10 +3158,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
       id, title: draft.title || "Imported recipe", creator: draft.creator || "Imported",
       category: "imported", summary: draft.summary, tags: ["imported"],
       ingredients: ings,
-      ingredientsDetail: ings.map((line) => {
-        const m = line.match(/^([\d½⅓⅔¼¾⅛][\d\s/½⅓⅔¼¾⅛.]*\s*(?:cups?|tbsp|tsp|tablespoons?|teaspoons?|g|kg|ml|oz|lb|pinch|cloves?|cans?|sticks?)?)\s+(.+)$/i);
-        return m ? { amount: m[1].trim(), name: m[2].trim() } : { amount: null, name: line };
-      }),
+      ingredientsDetail: detailFromLines(ings),
       method: draft.method.split("\n").map((l) => l.trim()).filter(Boolean),
       notes: null, yieldText: draft.yieldText, timeText: draft.timeText,
       sourceUrl: draft.sourceUrl, embedUrl: null, featured: false,
@@ -2664,10 +3169,96 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
     try { localStorage.removeItem(IMPORT_DRAFT_KEY); } catch { /* noop */ }
     onSaved(id);
   };
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const discardDraft = () => {
+    // Clears only the unsaved import draft (and its on-device copy).
+    // Saved recipes in the book are never touched.
+    setDraft(null); setUrl(""); setPaste(""); setConfirmDiscard(false);
+    for (const p of photos) if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
+    setPhotos([]);
+    try { localStorage.removeItem(IMPORT_DRAFT_KEY); } catch { /* noop */ }
+    setStatus("Draft discarded. Nothing was saved, and your saved recipes are untouched.");
+  };
+  const readyCount = photos.filter((p) => p.status === "ready" || p.status === "done").length;
   return (
     <section className="import-panel">
       <h2>Import a recipe</h2>
-      <p className="sub">Paste a link, or the recipe text if the site blocks fetching.</p>
+      <p className="sub">Drop a photo of a recipe card or cookbook page, paste a link, or paste the text.</p>
+      <PhotoDropZone onFiles={addFiles} disabled={busy}
+        accept="image/*,.heic,.heif,application/pdf,.pdf"
+        label="Add recipe photos or a PDF"
+        hint={`Drag photos or a PDF here, paste a screenshot, or tap to choose — up to ${MAX_PHOTOS} photo pages, in reading order`} />
+      {photos.length > 0 && (
+        <>
+          <ul className="photo-list" aria-label="Recipe photos to read">
+            {photos.map((p, i) => (
+              <li key={p.id} className={`photo-item${dragId === p.id ? " dragging" : ""}`}
+                draggable={photos.length > 1 && !busy}
+                onDragStart={() => setDragId(p.id)}
+                onDragEnd={() => setDragId(null)}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (!dragId || dragId === p.id) return;
+                  setPhotos((prev) => {
+                    const from = prev.findIndex((x) => x.id === dragId);
+                    const to = prev.findIndex((x) => x.id === p.id);
+                    if (from < 0 || to < 0 || from === to) return prev;
+                    const next = [...prev];
+                    const [moved] = next.splice(from, 1);
+                    next.splice(to, 0, moved);
+                    return next;
+                  });
+                }}>
+                <span className="photo-thumb">
+                  {p.previewUrl
+                    /* eslint-disable-next-line @next/next/no-img-element */
+                    ? <img src={p.previewUrl} alt={`Recipe photo ${i + 1}: ${p.file.name}`}
+                        style={p.rotation ? { transform: `rotate(${p.rotation}deg) scale(${p.rotation % 180 ? 0.78 : 1})` } : undefined} />
+                    : <Icon name="image" />}
+                  <span className="photo-page">{i + 1}</span>
+                </span>
+                <span className="photo-meta">
+                  <span className="photo-name">{p.file.name || `Photo ${i + 1}`}</span>
+                  <span className="photo-detail">
+                    {p.status === "checking" && "Checking photo…"}
+                    {p.status === "error" && p.error}
+                    {(p.status === "ready" || p.status === "reading" || p.status === "done") && <>
+                      {p.width && p.height ? `${p.width}×${p.height} · ` : ""}{formatBytes(p.file.size)}
+                      {p.rotation ? ` · rotated ${p.rotation}°` : ""}
+                      {p.status === "reading" ? " · reading…" : p.status === "done" ? " · read" : ""}
+                    </>}
+                  </span>
+                  {p.note && p.status !== "error" &&
+                    <span className="photo-note">{p.note}</span>}
+                </span>
+                <span className="photo-actions">
+                  <button type="button" className="photo-btn" disabled={busy || i === 0}
+                    aria-label={`Move photo ${i + 1} earlier`} onClick={() => movePhoto(p.id, -1)}>
+                    <Icon name="chevronUp" /></button>
+                  <button type="button" className="photo-btn" disabled={busy || i === photos.length - 1}
+                    aria-label={`Move photo ${i + 1} later`} onClick={() => movePhoto(p.id, 1)}>
+                    <Icon name="chevronDown" /></button>
+                  <button type="button" className="photo-btn" disabled={busy || p.status === "error"}
+                    aria-label={`Rotate photo ${i + 1}`} onClick={() => rotatePhoto(p.id)}>
+                    <Icon name="rotate" /></button>
+                  <button type="button" className="photo-btn" disabled={busy}
+                    aria-label={`Remove photo ${i + 1}`} onClick={() => removePhoto(p.id)}>
+                    <Icon name="x" /></button>
+                </span>
+              </li>))}
+          </ul>
+          <div className="import-row">
+            <button className="btn btn-primary" onClick={readPhotos} disabled={busy || !readyCount}>
+              {busy ? <><BakingTraceInline label="Reading photos" /> Reading</>
+                : <><Icon name="camera" /> Read recipe from {readyCount === 1 ? "photo" : `${readyCount} photos`}</>}
+            </button>
+            <button className="btn" disabled={busy}
+              onClick={() => { for (const p of photos) if (p.previewUrl) URL.revokeObjectURL(p.previewUrl); setPhotos([]); }}>
+              Clear photos</button>
+          </div>
+          <p className="photo-tip">Sideways page? Rotate it upright first. Amounts, times, and
+            temperatures are transcribed only as shown — anything unreadable is flagged, never guessed.</p>
+        </>)}
       <div className="import-row">
         <input type="url" value={url} onChange={(e) => setUrl(e.target.value)}
           placeholder="Paste a recipe / reel / Substack link…" aria-label="Recipe link" />
@@ -2678,46 +3269,53 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
         aria-label="Paste recipe text" />
       <div className="import-row">
         <button className="btn" onClick={fromPaste} disabled={!paste.trim()}>Parse pasted text</button>
-        <label className="btn upload-label">Import from photo
-          <input type="file" accept="image/*" hidden onChange={async (e) => {
-            const f = e.target.files?.[0]; if (!f) return;
-            setBusy(true); setStatus("Reading photo…");
-            const dataUrl = await new Promise<string>((res) => { const rd = new FileReader();
-              rd.onload = () => res(String(rd.result)); rd.readAsDataURL(f); });
-            try {
-              const res = await fetch("/api/import-photo", { method: "POST",
-                headers: { "content-type": "application/json" }, body: JSON.stringify({ imageDataUrl: dataUrl }) });
-              const d = await res.json();
-              if (d.configured && d.recipe) {
-                setDraft({ title: d.recipe.title ?? "", creator: "Photo import", summary: d.recipe.summary ?? "",
-                  ingredients: (d.recipe.ingredients ?? []).join("\n"), method: (d.recipe.method ?? []).join("\n"),
-                  imageUrl: null, sourceUrl: null, timeText: d.recipe.timeText ?? null, yieldText: d.recipe.yieldText ?? null });
-                setStatus("Read from photo — check it over, then save.");
-              } else setStatus(d.hint ?? d.error ?? "Photo import unavailable — paste the text instead.");
-            } catch { setStatus("Photo import failed — paste the text instead."); }
-            setBusy(false);
-          }} /></label>
         <button className="btn" onClick={() => setDraft({ title: "", creator: "Imported by " + me.name, summary: "",
           ingredients: "", method: "", imageUrl: null, sourceUrl: null, timeText: null, yieldText: null })}>Write one manually</button>
       </div>
       {status && <p className="import-status" role="status">{busy && <BakingTraceInline label={status} />}{status}</p>}
-      {draft && (
+      {draft && (() => {
+        const missing = missingImportFields(draft);
+        return (
         <div className="import-draft">
           <h3>Preview — edit anything</h3>
+          <MissingFieldsNote missing={missing} />
           {draft.imageUrl &&
             <SafeImage src={draft.imageUrl} className="import-img" label={draft.title} />}
-          <label>Title<input value={draft.title} onChange={(e) => setDraft({ ...draft, title: e.target.value })} /></label>
+          <label>Title<input className={missingClass(missing, "title")} value={draft.title}
+            placeholder="Missing — add the title" onChange={(e) => setDraft({ ...draft, title: e.target.value })} /></label>
           <label>Creator / source<input value={draft.creator} onChange={(e) => setDraft({ ...draft, creator: e.target.value })} /></label>
-          <label>Summary<textarea rows={2} value={draft.summary} onChange={(e) => setDraft({ ...draft, summary: e.target.value })} /></label>
-          <label>Ingredients (one per line)<textarea rows={8} value={draft.ingredients}
+          <label>Summary<textarea rows={2} className={missingClass(missing, "summary")} value={draft.summary}
+            placeholder="Missing — one plain sentence" onChange={(e) => setDraft({ ...draft, summary: e.target.value })} /></label>
+          <div className="edit-row">
+            <label>Time (as shown)<input className={missingClass(missing, "time")}
+              value={draft.timeText ?? ""} placeholder="Missing — e.g. Bake: 25 min"
+              onChange={(e) => setDraft({ ...draft, timeText: e.target.value || null })} /></label>
+            <label>Yield<input className={missingClass(missing, "yield")}
+              value={draft.yieldText ?? ""} placeholder="Missing — e.g. Makes 12"
+              onChange={(e) => setDraft({ ...draft, yieldText: e.target.value || null })} /></label>
+          </div>
+          <label>Ingredients (one per line)<textarea rows={8} className={missingClass(missing, "ingredients")}
+            value={draft.ingredients}
             onChange={(e) => setDraft({ ...draft, ingredients: e.target.value })} /></label>
-          <label>Method (one step per line)<textarea rows={8} value={draft.method}
+          <label>Method (one step per line)<textarea rows={8} className={missingClass(missing, "method")}
+            value={draft.method}
             onChange={(e) => setDraft({ ...draft, method: e.target.value })} /></label>
           {!loggedIn && <p className="import-status" role="status">You are browsing as a guest.
             Log in to save — this draft is kept on this device until you do.</p>}
-          <button className="btn btn-primary btn-bake" onClick={save} disabled={!draft.title.trim()}>
-            {loggedIn ? "Save to Baking Hub" : "Log in to save"}</button>
-        </div>)}
+          <div className="import-row">
+            <button className="btn btn-primary btn-bake" onClick={save} disabled={!draft.title.trim()}>
+              {loggedIn ? "Save to Baking Hub" : "Log in to save"}</button>
+            {!confirmDiscard
+              ? <button className="btn" onClick={() => setConfirmDiscard(true)}>
+                  <Icon name="trash" /> Discard draft</button>
+              : <>
+                  <span className="discard-confirm" role="alert">
+                    Discard this unsaved draft? Saved recipes are not deleted.</span>
+                  <button className="btn btn-danger" onClick={discardDraft}>Discard</button>
+                  <button className="btn" onClick={() => setConfirmDiscard(false)}>Keep editing</button>
+                </>}
+          </div>
+        </div>); })()}
       {(me.imported?.length ?? 0) > 0 && (
         <p className="import-status">{me.imported!.length} imported recipe{me.imported!.length === 1 ? "" : "s"} in your book.</p>)}
     </section>
@@ -2773,7 +3371,10 @@ function PantryScan({ data, me, updateMe }: {
     setStatus("Reading your photo on this device… the first scan takes a little longer.");
     try {
       const { default: Tesseract } = await import("tesseract.js");
-      const result = await Tesseract.recognize(file, "eng", {
+      // Grayscale + contrast-stretched + upscaled render reads far
+      // better than the raw photo; fall back to the file itself.
+      const prepared = await renderForOcr(file, 0).then((r) => r.blob).catch(() => file);
+      const result = await Tesseract.recognize(prepared, "eng", {
         logger: (m: { status: string; progress: number }) => {
           if (m.status === "recognizing text") setProgress(Math.round(m.progress * 100));
         },
@@ -2802,13 +3403,11 @@ function PantryScan({ data, me, updateMe }: {
   return (
     <section className="pantry-scan" aria-label="Scan a receipt or photo">
       <h3 className="pantry-subhead">Scan a receipt or pantry photo</h3>
+      <PhotoDropZone multiple={false} disabled={busy}
+        label={busy ? "Reading your photo" : "Add a receipt or pantry photo"}
+        hint="Drag a photo here, or tap to choose or take one"
+        onFiles={(files) => { if (files[0]) scan(files[0]); }} />
       <div className="pantry-scan-actions">
-        <label className="btn upload-label">
-          <Icon name="camera" /> {busy ? "Reading…" : "Choose a photo"}
-          <input type="file" accept="image/*" capture="environment" className="sr-only-file"
-            aria-label="Choose a receipt or pantry photo" disabled={busy}
-            onChange={(e) => { const f = e.target.files?.[0]; if (f) scan(f); e.target.value = ""; }} />
-        </label>
         {busy && <span className="scan-progress" role="status">
           <span className="step-progress"><i style={{ width: `${progress}%` }} /></span>
           Reading… {progress}%</span>}
@@ -3027,8 +3626,8 @@ function PantryGuestSheet({ onClose, onLogin }: { onClose: () => void; onLogin: 
 }
 
 /* ---------- accounts: claim, log in, settings ---------- */
-function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInLocal, onLogOut, onClose, onOpen }: {
-  db: ProfileDB; setDb: (db: ProfileDB) => void; data: BoardData;
+function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth, onLogInLocal, onLogOut, onClose, onOpen }: {
+  db: ProfileDB; setDb: (db: ProfileDB) => void; data: BoardData; recipes: Recipe[];
   loggedIn: boolean; cloud: boolean; meId: string | null;
   onAuth: (id: string) => void; onLogInLocal: (id: string) => void;
   onLogOut: () => void; onClose: () => void; onOpen: (id: number) => void;
@@ -3096,13 +3695,89 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
   };
 
   const doneCount = Object.keys(me.done).length;
-  const photoCount = Object.values(me.photos).flat().length;
+  // Every photo of what I baked: gallery photos plus the photo
+  // attached to each review, deduped, tied to its recipe, made date,
+  // and rating. Own profile only — this is never shown for others
+  // beyond the public bits already on recipe pages / Discover.
+  const bakePhotos = (() => {
+    const seen = new Set<string>();
+    const out: { src: string; recipeId: number; title: string;
+      date: string | null; stars: number; review: string }[] = [];
+    const push = (srcUrl: string | null | undefined, id: number) => {
+      if (!srcUrl || seen.has(srcUrl)) return;
+      seen.add(srcUrl);
+      const recipe = recipes.find((x) => x.id === id)
+        ?? data.recipes.find((x) => x.id === id);
+      out.push({ src: srcUrl, recipeId: id,
+        title: recipe?.groupLabel || recipe?.title || "A recipe no longer in the book",
+        date: me.done[id] ? String(me.done[id]).slice(0, 10) : null,
+        stars: me.ratings[id]?.stars ?? 0,
+        review: me.ratings[id]?.review?.trim() ?? "" });
+    };
+    for (const [id, urls] of Object.entries(me.photos))
+      for (const u of urls ?? []) push(u, Number(id));
+    for (const [id, r] of Object.entries(me.ratings)) push(r.photo, Number(id));
+    return out.sort((a, b) => (b.date ?? "").localeCompare(a.date ?? ""));
+  })();
+  const photoCount = bakePhotos.length;
+  const following = (me.followingCookbooks ?? [])
+    .map((id) => db.profiles.find((p) => p.id === id))
+    .filter((p): p is Profile => Boolean(p) && p!.id !== me.id);
+  const unfollow = (id: string) => setDb({ ...db, profiles: db.profiles.map((p) =>
+    p.id === me.id
+      ? { ...p, followingCookbooks: (p.followingCookbooks ?? []).filter((x) => x !== id) }
+      : p) });
   const rated = Object.values(me.ratings).filter((r) => r.stars > 0);
   const avgRating = rated.length ? (rated.reduce((a, r) => a + r.stars, 0) / rated.length).toFixed(1) : "—";
-  const bakes = Object.entries(me.done)
-    .map(([id, date]) => ({ date, recipe: data.recipes.find((x) => x.id === Number(id)) }))
-    .filter((b) => b.recipe)
-    .sort((a, b) => b.date.localeCompare(a.date));
+  // Made recipes can come from anywhere in the book — seed recipes,
+  // imported ones, and extractor-queue recipes. Looking only in
+  // data.recipes (the seed set) made this list show empty while the
+  // "recipes made" count above it was non-zero. Rows whose recipe is
+  // truly gone stay visible as such instead of silently vanishing.
+  const [bakeSort, setBakeSort] = useState<"recent" | "rating" | "favorites">("recent");
+  const [favOnly, setFavOnly] = useState(false);
+  const allBakes = Object.entries(me.done)
+    .map(([id, date]) => ({ id: Number(id), date: String(date).slice(0, 10),
+      recipe: recipes.find((x) => x.id === Number(id))
+        ?? data.recipes.find((x) => x.id === Number(id)) ?? null,
+      stars: me.ratings[Number(id)]?.stars ?? 0,
+      favorite: me.favs.includes(Number(id)) }));
+  const bakes = allBakes
+    .filter((b) => !favOnly || b.favorite)
+    .sort((a, b) => bakeSort === "rating"
+      ? b.stars - a.stars || b.date.localeCompare(a.date)
+      : bakeSort === "favorites"
+        ? Number(b.favorite) - Number(a.favorite) || b.stars - a.stars || b.date.localeCompare(a.date)
+        : b.date.localeCompare(a.date));
+  const favorites = me.favs
+    .map((id) => recipes.find((x) => x.id === id) ?? data.recipes.find((x) => x.id === id))
+    .filter((r): r is Recipe => Boolean(r));
+  // Recommended: not yet made, scored by overlap with favorites and
+  // 4–5 star bakes (same category/flavor tags). Reason is shown, and
+  // nothing is recommended from other bakers' private data.
+  const recommended = (() => {
+    const loved = recipes.filter((r) =>
+      me.favs.includes(r.id) || (me.ratings[r.id]?.stars ?? 0) >= 4);
+    if (!loved.length) return [];
+    const cats = new Map<string, number>(), tags = new Map<string, number>();
+    for (const r of loved) {
+      cats.set(r.category, (cats.get(r.category) ?? 0) + 1);
+      for (const t of r.tags ?? []) tags.set(t.toLowerCase(), (tags.get(t.toLowerCase()) ?? 0) + 1);
+    }
+    return recipes
+      .filter((r) => !me.done[r.id] && !me.favs.includes(r.id) && !isTechnique(r))
+      .map((r) => {
+        const sharedTags = (r.tags ?? []).filter((t) => tags.has(t.toLowerCase()));
+        const score = (cats.get(r.category) ?? 0) * 2 + sharedTags.length;
+        const because = sharedTags[0]
+          ? `More ${sharedTags[0]} — a flavor you rate highly`
+          : `More ${r.category} — a category you rate highly`;
+        return { recipe: r, score, because };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score || a.recipe.title.localeCompare(b.recipe.title))
+      .slice(0, 4);
+  })();
   const stats: [string | number, string][] = [
     [doneCount, doneCount === 1 ? "recipe made" : "recipes made"],
     [me.favs.length, "favorites"],
@@ -3202,24 +3877,144 @@ function ProfileSheet({ db, setDb, data, loggedIn, cloud, meId, onAuth, onLogInL
         <section className="account-section" aria-labelledby="account-bakes">
           <div className="account-section-head">
             <h3 id="account-bakes">{me.name}&apos;s bakes</h3>
-            <span>{bakes.length ? "Most recent first" : "Nothing here yet"}</span>
+            <span>{allBakes.length ? `${allBakes.length} made` : "Nothing here yet"}</span>
           </div>
+          {allBakes.length > 0 && (
+            <div className="bake-controls">
+              <div className="segmented" role="group" aria-label="Sort your bakes">
+                {([["recent", "Recent"], ["rating", "Highest rated"], ["favorites", "Favorites first"]] as const)
+                  .map(([value, label]) => (
+                    <button key={value} type="button" aria-pressed={bakeSort === value}
+                      className={bakeSort === value ? "on" : ""}
+                      onClick={() => setBakeSort(value)}>{label}</button>))}
+              </div>
+              <button type="button" className={`btn${favOnly ? " on" : ""}`} aria-pressed={favOnly}
+                onClick={() => setFavOnly(!favOnly)}>
+                <HeartIcon filled={favOnly} /> Favorites only</button>
+            </div>)}
           {bakes.length ? (
             <ul className="account-bakes">
-              {bakes.map(({ date, recipe }) => (
-                <li key={recipe!.id}>
-                  <button type="button" onClick={() => onOpen(recipe!.id)}>
-                    <span className="account-bake-title">{recipe!.title}</span>
-                    <span className="account-bake-meta">
-                      {me.ratings[recipe!.id]?.stars ? `${me.ratings[recipe!.id].stars} / 5 · ` : ""}{date}
+              {bakes.map(({ id, date, recipe, stars, favorite }) => (
+                <li key={id}>
+                  {recipe ? (
+                    <button type="button" onClick={() => onOpen(recipe.id)}>
+                      <span className="account-bake-title">{recipe.title}</span>
+                      <span className="account-bake-meta">
+                        {recipe.imported && <span className="kind-chip kind-imported">Imported</span>}
+                        <span className="kind-chip kind-made">Made</span>
+                        {favorite && <span className="kind-chip kind-fav">Favorite</span>}
+                        {stars ? <span className="discover-stars" aria-label={`${stars} out of 5 stars`}>
+                          {"★".repeat(stars)}{"☆".repeat(5 - stars)}</span> : null}
+                        {stars ? ` ${stars} / 5 · ` : ""}{date}
+                      </span>
+                    </button>
+                  ) : (
+                    <span className="account-bake-gone">
+                      <span className="account-bake-title">A recipe no longer in the book</span>
+                      <span className="account-bake-meta">{date}</span>
                     </span>
-                  </button>
+                  )}
                 </li>
               ))}
             </ul>
           ) : (
-            <p className="account-empty">Nothing checked off yet. Open a recipe, bake it, and tap
-              “I&apos;ve made this” — it will show up here with the date.</p>
+            <p className="account-empty">{favOnly && allBakes.length
+              ? "None of your made recipes are favorites yet — tap Save on a recipe to favorite it."
+              : <>Nothing checked off yet. Open a recipe, bake it, and tap
+                “I&apos;ve made this” — it will show up here with the date.</>}</p>
+          )}
+        </section>)}
+
+      {loggedIn && favorites.length > 0 && (
+        <section className="account-section" aria-labelledby="account-favorites">
+          <div className="account-section-head">
+            <h3 id="account-favorites">Favorites</h3>
+            <span>{favorites.length} saved</span>
+          </div>
+          <ul className="account-bakes">
+            {favorites.map((recipe) => (
+              <li key={recipe.id}>
+                <button type="button" onClick={() => onOpen(recipe.id)}>
+                  <span className="account-bake-title">{recipe.groupLabel || recipe.title}</span>
+                  <span className="account-bake-meta">
+                    {recipe.imported && <span className="kind-chip kind-imported">Imported</span>}
+                    {me.done[recipe.id]
+                      ? <span className="kind-chip kind-made">Made</span> : "Not made yet"}
+                    {me.ratings[recipe.id]?.stars ? ` ${me.ratings[recipe.id].stars} / 5` : ""}
+                  </span>
+                </button>
+              </li>))}
+          </ul>
+        </section>)}
+
+      {loggedIn && recommended.length > 0 && (
+        <section className="account-section" aria-labelledby="account-recommended">
+          <div className="account-section-head">
+            <h3 id="account-recommended">Recommended for you</h3>
+            <span>From your favorites and top ratings</span>
+          </div>
+          <ul className="account-bakes">
+            {recommended.map(({ recipe, because }) => (
+              <li key={recipe.id}>
+                <button type="button" onClick={() => onOpen(recipe.id)}>
+                  <span className="account-bake-title">{recipe.groupLabel || recipe.title}</span>
+                  <span className="account-bake-meta">{because}</span>
+                </button>
+              </li>))}
+          </ul>
+        </section>)}
+
+      {loggedIn && (
+        <section className="account-section" aria-labelledby="account-bake-photos">
+          <div className="account-section-head">
+            <h3 id="account-bake-photos">Photos of your bakes</h3>
+            <span>{bakePhotos.length
+              ? `${bakePhotos.length} ${bakePhotos.length === 1 ? "photo" : "photos"}`
+              : "Nothing here yet"}</span>
+          </div>
+          {bakePhotos.length ? (
+            <div className="bake-photo-grid">
+              {bakePhotos.map((ph) => (
+                <button key={ph.src.slice(0, 80) + ph.recipeId} type="button"
+                  className="bake-photo-card" onClick={() => onOpen(ph.recipeId)}
+                  aria-label={`Open ${ph.title}`}>
+                  <SafeImage src={ph.src} label={ph.title} loading="lazy" />
+                  <span className="bake-photo-caption">
+                    <strong>{ph.title}</strong>
+                    <span>{[ph.stars ? `${ph.stars} / 5` : "", ph.date ?? ""]
+                      .filter(Boolean).join(" · ")}</span>
+                    {ph.review && <span className="bake-photo-review">“{ph.review}”</span>}
+                  </span>
+                </button>))}
+            </div>
+          ) : (
+            <p className="account-empty">No bake photos yet. Add one from a recipe page
+              or with your review, and it will show up here.</p>
+          )}
+        </section>)}
+
+      {loggedIn && (
+        <section className="account-section" aria-labelledby="account-following">
+          <div className="account-section-head">
+            <h3 id="account-following">Bakers you follow</h3>
+            <span>{following.length
+              ? `${following.length} following`
+              : "Following no one yet"}</span>
+          </div>
+          {following.length ? (
+            <ul className="following-list">
+              {following.map((p) => (
+                <li key={p.id}>
+                  <span className="following-name">
+                    <span className="monogram">{p.name.charAt(0)}</span> {p.name}</span>
+                  <button type="button" className="btn" aria-pressed="true"
+                    aria-label={`Unfollow ${p.name}`} onClick={() => unfollow(p.id)}>
+                    Following</button>
+                </li>))}
+            </ul>
+          ) : (
+            <p className="account-empty">Follow a baker from Discover and their public
+              bakes will appear in your feed there.</p>
           )}
         </section>)}
 

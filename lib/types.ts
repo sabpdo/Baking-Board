@@ -1,4 +1,9 @@
-export interface IngredientDetail { amount: string | null; name: string }
+export interface IngredientDetail {
+  amount: string | null; name: string;
+  /** Recipe component this belongs to ("cake", "frosting", "Earl Grey
+   *  milk"), when the source groups ingredients by component. */
+  component?: string | null;
+}
 export interface Recipe {
   id: number; title: string; creator: string; category: string;
   summary: string; tags: string[]; ingredients: string[];

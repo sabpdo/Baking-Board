@@ -2392,3 +2392,142 @@ html,body{overflow-x:clip} /* hidden here broke position:sticky */
   .logged-out-note{font-size:.88rem;margin:2px 0 10px}
 }
 h2,h3{word-spacing:.14em} /* 900-weight -.03em tracking ate word spaces */
+
+/* ===== photo drop zone + previews (Dec 29) ===== */
+.photo-drop{display:grid;justify-items:center;gap:4px;text-align:center;
+  border:1.5px dashed var(--caramel);border-radius:6px;background:var(--paper);
+  padding:26px 18px;margin:16px 0 4px;cursor:pointer;min-height:44px;
+  transition:background .15s,border-color .15s}
+.photo-drop .ui-icon{width:30px;height:30px;color:var(--caramel)}
+.photo-drop:hover,.photo-drop:focus-visible{background:var(--butter-soft)}
+.photo-drop:focus-visible{outline:3px solid var(--focus,var(--caramel));outline-offset:2px}
+.photo-drop.dragging{background:var(--butter-soft);border-color:var(--rust,var(--caramel));
+  border-style:solid}
+.photo-drop.disabled{opacity:.55;cursor:not-allowed}
+.photo-drop-label{font-weight:700;font-size:1.02rem;color:var(--ink)}
+.photo-drop-hint{color:var(--muted);font-size:.88rem;line-height:1.45;max-width:46ch}
+.pantry-scan .photo-drop{margin:12px 0}
+.photo-list{list-style:none;margin:14px 0 0;padding:0;display:grid;gap:8px}
+.photo-item{display:flex;gap:12px;align-items:center;border:1px solid var(--line);
+  border-radius:6px;background:var(--paper);padding:8px 10px;min-width:0}
+.photo-item.dragging{opacity:.55}
+.photo-thumb{position:relative;flex:0 0 auto;width:64px;height:64px;border-radius:4px;
+  overflow:hidden;background:var(--butter-soft);display:grid;place-items:center;
+  color:var(--caramel)}
+.photo-thumb img{width:100%;height:100%;object-fit:cover;display:block;
+  transition:transform .18s}
+.photo-page{position:absolute;left:4px;bottom:4px;background:rgba(35,22,14,.78);
+  color:#fff;font-size:.72rem;font-weight:700;border-radius:999px;
+  min-width:20px;height:20px;display:grid;place-items:center;padding:0 5px}
+.photo-meta{display:grid;gap:1px;flex:1 1 auto;min-width:0}
+.photo-name{font-weight:700;font-size:.92rem;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.photo-detail{color:var(--muted);font-size:.85rem;line-height:1.4;overflow-wrap:break-word}
+.photo-note{color:var(--caramel-dark);font-size:.85rem;line-height:1.4}
+.photo-actions{display:flex;gap:2px;flex:0 0 auto}
+.photo-btn{width:44px;height:44px;min-height:44px;border-radius:50%;padding:0;
+  display:inline-flex;align-items:center;justify-content:center;color:var(--cocoa);
+  border:1px solid transparent;background:transparent}
+.photo-btn:hover:not(:disabled){background:var(--butter-soft);border-color:var(--line)}
+.photo-btn:disabled{opacity:.35}
+.photo-btn .ui-icon{width:19px;height:19px}
+.photo-tip{color:var(--muted);font-size:.87rem;line-height:1.5;margin:10px 0 0}
+@media(max-width:560px){
+  .photo-item{flex-wrap:wrap}
+  .photo-actions{margin-left:auto}
+  .photo-drop{padding:22px 14px}
+}
+
+/* ===== review editor: bottom sheet (Dec 29) =====
+   Anchored to the bottom of the viewport so it never covers the top
+   of the recipe; the page behind stays visible above it. */
+.dialog-backdrop.review-backdrop{display:flex;align-items:flex-end;justify-content:center;
+  padding:0}
+.review-dialog{width:100%;max-width:600px;max-height:min(88dvh,760px);overflow-y:auto;
+  border-radius:20px 20px 0 0;border-bottom:0;margin:0;
+  padding:10px 22px calc(20px + env(safe-area-inset-bottom));
+  animation:review-sheet-up .22s ease-out}
+@keyframes review-sheet-up{from{transform:translateY(28px);opacity:.6}
+  to{transform:none;opacity:1}}
+@media(prefers-reduced-motion:reduce){.review-dialog{animation:none}}
+.sheet-handle{display:block;width:44px;height:5px;border-radius:999px;
+  background:var(--line);margin:2px auto 6px}
+.review-dialog-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.review-dialog-head h3{margin:0}
+.review-close{flex:0 0 auto}
+.review-dialog .dialog-actions{position:sticky;bottom:0;background:var(--paper);
+  padding:10px 0 2px}
+.review-dialog .dialog-actions .btn{min-height:44px}
+.review-dialog .mini-btn,.review-dialog .upload-label{min-height:44px}
+@media(max-width:560px){
+  .review-dialog{max-width:none;padding-inline:18px}
+  .review-dialog .dialog-actions .btn{flex:1}
+}
+
+/* single imported badge sits in the category-badge spot (Dec 29) */
+.card .badge.imported-badge{left:12px;top:12px}
+.account-bake-gone{width:100%;display:flex;align-items:baseline;
+  justify-content:space-between;gap:18px;padding:13px 2px;color:var(--muted)}
+
+/* ===== followed-bakes feed + profile bake photos (Dec 29) ===== */
+.follow-feed{border-top:2px solid var(--ink);padding-top:16px;margin:0 0 26px}
+.feed-owner{display:inline-flex;align-items:center;gap:7px;font-weight:700;color:var(--cocoa)}
+.feed-actions{display:grid;gap:8px;justify-items:stretch}
+.feed-actions .cookbook-social{padding:0}
+.feed-actions .btn{min-height:44px}
+.cookbook-social button{min-height:44px}
+.bake-photo-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(180px,100%),1fr));gap:14px}
+.bake-photo-card{border:1px solid var(--line);border-radius:6px;background:var(--paper);
+  padding:0;overflow:hidden;text-align:left;font:inherit;color:inherit;cursor:pointer;
+  display:grid;min-height:44px}
+.bake-photo-card img,.bake-photo-card .img-fallback{width:100%;aspect-ratio:4/3;
+  object-fit:cover;display:block}
+.bake-photo-caption{display:grid;gap:2px;padding:10px 12px 12px;color:var(--muted);
+  font-size:.87rem;line-height:1.45;min-width:0}
+.bake-photo-caption strong{font-family:var(--font-serif),Georgia,serif;
+  font-size:1.02rem;color:var(--ink);overflow-wrap:break-word}
+.bake-photo-review{font-style:italic;overflow-wrap:break-word}
+.following-list{list-style:none;margin:0;padding:0}
+.following-list li{display:flex;align-items:center;justify-content:space-between;
+  gap:14px;padding:9px 0}
+.following-list li+li{border-top:1px solid var(--line)}
+.following-name{display:inline-flex;align-items:center;gap:9px;font-weight:700;min-width:0}
+.following-list .btn{min-height:44px;flex:0 0 auto}
+@media(max-width:640px){
+  .feed-actions{justify-items:start}
+  .bake-photo-grid{grid-template-columns:repeat(auto-fill,minmax(min(150px,100%),1fr))}
+}
+
+/* imported vs made: one badge each, different colors (Dec 29) */
+.card .badge.imported-badge{background:var(--butter-yellow,#f5c518);
+  color:var(--card-ink,#241a12)}
+.card .badge.done-badge{background:var(--sage,#5f7350);color:#fff}
+.kind-chip{display:inline-block;border:1.5px solid var(--card-ink,#241a12);
+  border-radius:999px;padding:1px 8px;margin-right:6px;font-size:.72rem;
+  font-weight:800;letter-spacing:.02em;vertical-align:1px}
+.kind-imported{background:var(--butter-yellow,#f5c518);color:var(--card-ink,#241a12)}
+.kind-made{background:var(--sage,#5f7350);color:#fff}
+.recipe-edit-dialog .field-label input,.recipe-edit-dialog .field-label textarea{
+  width:100%;border:1px solid var(--line);border-radius:3px;background:var(--paper);
+  padding:12px 14px;font:inherit;color:var(--ink);min-height:44px}
+.edit-row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:560px){.edit-row{grid-template-columns:1fr}}
+
+/* missing import fields: highlighted until filled (Dec 29) */
+.missing-fields{border:1.5px dashed var(--tomato,#d93a2b);border-radius:6px;
+  background:#fdf0ec;color:#7c2415;padding:12px 16px;margin:10px 0 4px;
+  font-size:.92rem;line-height:1.5}
+.missing-fields ul{margin:6px 0 0;padding-left:18px}
+input.field-missing,textarea.field-missing{
+  border:2px dashed var(--tomato,#d93a2b) !important;background:#fdf0ec !important}
+input.field-missing::placeholder,textarea.field-missing::placeholder{color:#b4551f}
+
+/* ingredient component headings (cake / frosting / filling) */
+.ingredients .ingredient-group{list-style:none;font-family:var(--font-serif),Georgia,serif;
+  font-weight:700;font-size:1.02rem;color:var(--ink);margin:16px 0 4px;
+  padding-top:10px;border-top:1px solid var(--line)}
+.ingredients .ingredient-group:first-child{margin-top:2px;padding-top:0;border-top:0}
+.discard-confirm{align-self:center;color:#7c2415;font-weight:600;font-size:.92rem}
+.bake-controls{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:6px 0 12px}
+.bake-controls .segmented button,.bake-controls .btn{min-height:44px}
+.kind-fav{background:var(--berry,#a63d57);color:#fff}

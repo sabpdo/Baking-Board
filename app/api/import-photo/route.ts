@@ -1,29 +1,113 @@
 import { NextResponse } from "next/server";
+import { MAX_PHOTOS, sanitizeExtractedRecipe } from "@/lib/photo-prep";
 export const dynamic = "force-dynamic";
-/** Photo-scan import (recipe card / cookbook page / screenshot) via OpenAI
- * vision when OPENAI_API_KEY is set in Vercel env. No key -> configured:false,
- * client tells Sabrina to paste text or add the key. Never hardcode keys. */
+export const maxDuration = 60;
+
+/** Photo-scan import (recipe card / cookbook page / screenshot) via
+ *  OpenAI vision when OPENAI_API_KEY is set in Vercel env.
+ *
+ *  Accepts { imageDataUrls: string[] } (1–6 pages, in reading order —
+ *  ingredients page first, then method) and the legacy single
+ *  { imageDataUrl }. The client pre-renders each photo (EXIF rotation
+ *  applied, long edge ≤2048, JPEG) so requests stay under the
+ *  serverless body limit; anything larger is rejected here with a
+ *  clear message instead of a platform 413.
+ *
+ *  No key -> configured:false and the client falls back to on-device
+ *  OCR. Never hardcode keys. The model transcribes only: amounts,
+ *  times, and temperatures it cannot read go in `warnings`, never
+ *  invented, and time/yield stay null when the photo shows none. */
+
+const DATA_URL_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+const MAX_TOTAL_CHARS = 4_200_000;
+
+const PROMPT =
+  "These photos show one recipe, in reading order (later photos may continue " +
+  "the ingredients or the method). Transcribe it exactly as JSON: " +
+  '{"title":string,"summary":string,"ingredients":string[],"method":string[],' +
+  '"timeText":string|null,"yieldText":string|null,"warnings":string[]}. ' +
+  "Rules: copy amounts, units, fractions, temperatures, and times exactly as " +
+  "printed; keep each ingredient as one string and each method step as one " +
+  "string, in order, joining lines that wrap. Section subheadings " +
+  "(For the frosting, Make the cake) are not ingredients or steps: append " +
+  "the group in parentheses to its ingredients and prefix the next step " +
+  "with the subheading. Summary: one plain short " +
+  "sentence saying what the dish is, no adjectives like pillowy, fragrant, " +
+  "or silky, and no reasons it was picked. timeText only when a prep, bake, " +
+  "cook, or total time is printed, labeled exactly as shown (for example " +
+  '"Bake: 25 min"); otherwise null. yieldText only when a yield, serves, or ' +
+  "makes line is printed; otherwise null. Never invent or guess an amount, " +
+  "time, or temperature: if something is blurry, cut off, or unreadable, " +
+  "leave it out and add a short warning naming what could not be read. " +
+  'If no recipe is visible, return {"title":""} with a warning saying so.';
+
 export async function POST(req: Request) {
-  const { imageDataUrl } = await req.json().catch(() => ({}));
-  if (!imageDataUrl || !String(imageDataUrl).startsWith("data:image/"))
-    return NextResponse.json({ error: "image required" }, { status: 400 });
+  const body = await req.json().catch(() => ({}));
+  const images: unknown[] = Array.isArray(body?.imageDataUrls)
+    ? body.imageDataUrls
+    : body?.imageDataUrl ? [body.imageDataUrl] : [];
+  if (!images.length)
+    return NextResponse.json({ error: "Add at least one recipe photo first." }, { status: 400 });
+  if (images.length > MAX_PHOTOS)
+    return NextResponse.json(
+      { error: `Up to ${MAX_PHOTOS} photos per recipe — remove a few and try again.` },
+      { status: 400 });
+  if (images.some((u) => typeof u !== "string" || !DATA_URL_RE.test(u)))
+    return NextResponse.json(
+      { error: "One of those photos is in a format that can't be read here. JPG, PNG, or a screenshot works." },
+      { status: 400 });
+  const totalChars = (images as string[]).reduce((n, u) => n + u.length, 0);
+  if (totalChars > MAX_TOTAL_CHARS)
+    return NextResponse.json(
+      { error: "Those photos are too large together — try fewer pages, or one page at a time." },
+      { status: 413 });
   if (!process.env.OPENAI_API_KEY)
     return NextResponse.json({ configured: false,
-      hint: "Photo import isn't available right now \u2014 paste the recipe text instead." });
+      hint: "Photo reading service isn't set up — reading on this device instead." });
+
+  let r: Response;
   try {
-    const r = await fetch("https://api.openai.com/v1/chat/completions", {
+    r = await fetch("https://api.openai.com/v1/chat/completions", {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
-      body: JSON.stringify({ model: process.env.OPENAI_MODEL || "gpt-4o-mini", max_tokens: 1500,
+      signal: AbortSignal.timeout(55_000),
+      body: JSON.stringify({
+        model: process.env.OPENAI_MODEL || "gpt-4o-mini",
+        max_tokens: 2500, temperature: 0,
         response_format: { type: "json_object" },
         messages: [{ role: "user", content: [
-          { type: "text", text: 'Extract this recipe as JSON: {"title":string,"summary":string,"ingredients":string[],"method":string[],"timeText":string|null,"yieldText":string|null}. Summary: one plain short sentence saying what the dish is, no adjectives like pillowy, fragrant, or silky, and no reasons it was picked. Only what is visible; do not invent amounts or times. Label timeText total, bake, or prep exactly as shown; use null when no time is shown.' },
-          { type: "image_url", image_url: { url: imageDataUrl } },
-        ] }] }),
+          { type: "text", text: PROMPT },
+          ...(images as string[]).map((url) => ({
+            type: "image_url", image_url: { url, detail: "high" },
+          })),
+        ] }],
+      }),
     });
-    const d = await r.json();
-    const recipe = JSON.parse(d.choices?.[0]?.message?.content ?? "{}");
-    if (!recipe.title) return NextResponse.json({ configured: true, error: "Couldn't read a recipe in that photo." }, { status: 502 });
-    return NextResponse.json({ configured: true, recipe });
-  } catch (e) { return NextResponse.json({ configured: true, error: String(e) }, { status: 502 }); }
+  } catch {
+    return NextResponse.json({ configured: true,
+      error: "The photo reading service did not answer. Your photos are kept — try again, or paste the recipe text." },
+      { status: 502 });
+  }
+  if (!r.ok) {
+    const error = r.status === 401 || r.status === 403
+      ? "The photo reading service rejected its key. Your photos are kept — paste the recipe text for now."
+      : r.status === 429
+        ? "The photo reading service is rate-limited right now. Wait a minute and try again — your photos are kept."
+        : "The photo reading service had a problem with that photo. Your photos are kept — try again, or paste the recipe text.";
+    return NextResponse.json({ configured: true, error }, { status: 502 });
+  }
+  const d = await r.json().catch(() => null);
+  let parsed: unknown = null;
+  try { parsed = JSON.parse(d?.choices?.[0]?.message?.content ?? ""); } catch { /* below */ }
+  if (!parsed)
+    return NextResponse.json({ configured: true,
+      error: "Couldn't make sense of that photo. Try a straighter, brighter shot with the whole recipe in frame." },
+      { status: 502 });
+  const recipe = sanitizeExtractedRecipe(parsed);
+  if (!recipe.title && !recipe.ingredients.length && !recipe.method.length)
+    return NextResponse.json({ configured: true,
+      error: recipe.warnings[0] ??
+        "Couldn't read a recipe in that photo. Try a straighter, brighter shot with the whole recipe in frame." },
+      { status: 502 });
+  return NextResponse.json({ configured: true, recipe });
 }

@@ -5,6 +5,7 @@
     "@neondatabase/serverless": "^1.0.1",
     "@vercel/blob": "^3.0.1",
     "next": "^15.3.0",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "tesseract.js": "^7.0.0",
@@ -26,7 +27,7 @@
     "dev": "next dev",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test": "node --test lib/ingredients.test.ts lib/recipe-time.test.ts"
+    "test": "node --test lib/ingredients.test.ts lib/recipe-time.test.ts lib/photo-prep.test.ts lib/import-checks.test.ts lib/recipe-text.test.ts lib/step-ingredients.test.ts"
   },
   "version": "2.0.0"
 }
