@@ -4043,6 +4043,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
       ? { ...p, followingCookbooks: (p.followingCookbooks ?? []).filter((x) => x !== id) }
       : p) });
   const [photoStatus, setPhotoStatus] = useState("");
+  const [avatarDrag, setAvatarDrag] = useState(false);
   const setAvatar = (avatarUrl: string | null) => {
     setDb({ ...db, profiles: db.profiles.map((p) =>
       p.id === me.id ? { ...p, avatarUrl } : p) });
@@ -4146,10 +4147,24 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
       </div>
 
       <header className="account-header">
-        <span className="account-avatar" aria-hidden="true">
-          {loggedIn && me.avatarUrl
-            ? <img src={me.avatarUrl} alt="" />
-            : (loggedIn ? me.name : "B").trim().charAt(0).toUpperCase() || "B"}</span>
+        {loggedIn ? (
+          <label className={`account-avatar account-avatar-edit${avatarDrag ? " dragging" : ""}`}
+            title="Click or drop a photo to change your profile picture"
+            onDragOver={(e) => { e.preventDefault(); setAvatarDrag(true); }}
+            onDragLeave={() => setAvatarDrag(false)}
+            onDrop={(e) => { e.preventDefault(); setAvatarDrag(false);
+              const f = e.dataTransfer.files?.[0]; if (f) void setProfilePhoto(f); }}>
+            {me.avatarUrl
+              ? <img src={me.avatarUrl} alt="" />
+              : me.name.trim().charAt(0).toUpperCase() || "B"}
+            <span className="account-avatar-cam" aria-hidden="true"><Icon name="camera" /></span>
+            <input type="file" accept="image/*" className="visually-hidden"
+              aria-label="Change profile photo"
+              onChange={(e) => { const f = e.target.files?.[0]; e.target.value = "";
+                if (f) void setProfilePhoto(f); }} />
+          </label>
+        ) : (
+          <span className="account-avatar" aria-hidden="true">B</span>)}
         <div className="account-id">
           <p className="eyebrow">{loggedIn ? "Baking Hub account" : "Log in to Baking Hub"}</p>
           <h2>{loggedIn ? me.name : mode === "register" ? "Create your account" : "Welcome back"}</h2>
