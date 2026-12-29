@@ -9,7 +9,7 @@ import { DEFAULT_RATE, loadVoices, pauseSpeaking, previewVoice, resumeSpeaking,
   savedVoiceURI, saveVoiceURI, speakText, stopSpeaking } from "./voice";
 import { downloadPdf } from "@/lib/pdf";
 import { cleanIngredient, displayIngredient, missingIngredients, scaleAmount, scaleMethodText, scaleYield } from "@/lib/ingredients";
-import { cardTime } from "@/lib/recipe-time";
+import { cardTime, durationAdjective } from "@/lib/recipe-time";
 import { ingredientsForSteps } from "@/lib/step-ingredients";
 
 const KEY = "bakingProfilesV1";
@@ -2346,7 +2346,7 @@ function BakingMode({ recipe: r, ingredients, scale, metric, onExit, initialStep
             {timersInStep.map((t, i) => (
               <button key={i} type="button" className="btn"
                 onClick={() => startNamed(t.sec, t.label)}>
-                <Icon name="clock" /> Start {t.text} timer
+                <Icon name="clock" /> Start {durationAdjective(t.text)} timer
                 {t.low !== t.high ? ` (${fmtDuration(t.sec)})` : ""}</button>))}
           </div>)}
         {started.length > 0 && (

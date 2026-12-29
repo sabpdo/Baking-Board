@@ -320,6 +320,22 @@ function simplifyListedLabel(label: string): string {
  * inside the recipe. Other long labels keep the first stage with a
  * trailing "+", e.g. "Up to 1 hr + more" becomes "1 hr+".
  */
+/**
+ * A written duration as a compound adjective, for button labels:
+ * "3 minutes" -> "3-minute" ("Start 3-minute timer"), "30 seconds"
+ * -> "30-second", "25-30 minutes" -> "25–30-minute",
+ * "1 hour 15 minutes" -> "1-hour-15-minute".
+ */
+export function durationAdjective(raw: string): string {
+  return raw.trim()
+    .replace(/(\d)\s*(?:[-–—]|\bto\b)\s*(\d)/gi, "$1–$2")
+    .replace(/\s+and\s+/gi, " ")
+    .replace(/\b(?:hours?|hrs?)\b/gi, "hour")
+    .replace(/\b(?:minutes?|mins?)\b/gi, "minute")
+    .replace(/\b(?:seconds?|secs?)\b/gi, "second")
+    .replace(/\s+/g, "-");
+}
+
 export function cardTime(raw: string | null | undefined): CardTime {
   const full = cardTimeFull(raw);
   const t = { ...full, label: simplifyListedLabel(full.label) };

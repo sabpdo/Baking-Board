@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cardTime } from "./recipe-time.ts";
+import { cardTime, durationAdjective } from "./recipe-time.ts";
 
 test("summed stage range becomes one rounded figure", () => {
   // 20 + 35 + 10–22 = 65–77 min across three stages.
@@ -27,6 +27,17 @@ test("long multi-stage label keeps first stage with a trailing +", () => {
     cardTime("Up to 1 hour + up to 2 hours chill, 11-13 minutes bake").label,
     "1 hr+",
   );
+});
+
+test("timer button durations read as compound adjectives", () => {
+  assert.equal(durationAdjective("3 minutes"), "3-minute");
+  assert.equal(durationAdjective("1 minute"), "1-minute");
+  assert.equal(durationAdjective("30 seconds"), "30-second");
+  assert.equal(durationAdjective("2 hours"), "2-hour");
+  assert.equal(durationAdjective("25-30 minutes"), "25–30-minute");
+  assert.equal(durationAdjective("25 to 30 mins"), "25–30-minute");
+  assert.equal(durationAdjective("1 hour 15 minutes"), "1-hour-15-minute");
+  assert.equal(durationAdjective("1 hour and 15 minutes"), "1-hour-15-minute");
 });
 
 test("stated totals and single stages keep their range", () => {
