@@ -4260,7 +4260,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                 onClick={() => setFavOnly(!favOnly)}>
                 <HeartIcon filled={favOnly} /> Favorites only</button>
             </div>)}
-          {bakes.length ? (
+          {bakes.length ? (<>
             <ul className="account-bakes">
               {(showAllBakes ? bakes : bakes.slice(0, 8)).map(({ id, date, recipe, stars, favorite }) => (
                 <li key={id}>
@@ -4289,7 +4289,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
               <button type="button" className="btn ghost small" aria-expanded={showAllBakes}
                 onClick={() => setShowAllBakes(!showAllBakes)}>
                 {showAllBakes ? "Show fewer" : `Show all ${bakes.length} bakes`}</button>)}
-          ) : (
+          </>) : (
             <p className="account-empty">{favOnly && allBakes.length
               ? "None of your made recipes are favorites yet — tap Save on a recipe to favorite it."
               : <>Nothing checked off yet. Open a recipe, bake it, and tap
