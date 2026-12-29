@@ -1,279 +1,260 @@
 # Baking Hub
 
-Sabrina's saved baking recipes as a real web app — clean, minimalist,
-NYT Cooking-inspired: cream paper, serif headlines, thin rules, and original
-Three.js line-drawn baking icons (whisk, rolling pin, croissant, cupcake,
-oven mitt, mixing bowl, wheat) that draw themselves in and respond to the
-cursor. Live: https://baking-inspiration-board.vercel.app (URL/repo name
-unchanged; display name is Baking Hub).
+**Every recipe I saved from Reels and the web, turned into a cookbook I can actually bake from**
 
-## Stack (migrated Dec 25, 2026 from vanilla HTML/CSS/JS)
-- **Frontend:** Next.js 15 (App Router) + React 19 + TypeScript (`app/page.tsx`)
-- **Backend:** Next.js API routes (`app/api/*`) + Neon Postgres layer (`lib/db.ts`,
-  `@neondatabase/serverless`) — activates when `DATABASE_URL` exists.
-- **Data:** `public/data.json` — 59 recipes + 10 fresh ideas exported from the Muse board.
-- Old vanilla version preserved in `legacy-vanilla/`.
+[![Live site](https://img.shields.io/badge/Live-baking--inspiration--board.vercel.app-black?style=for-the-badge&logo=vercel)](https://baking-inspiration-board.vercel.app)
+[![Next.js](https://img.shields.io/badge/Next.js-15-black?style=for-the-badge&logo=next.js)](https://nextjs.org/)
+[![Neon](https://img.shields.io/badge/Neon-Postgres-green?style=for-the-badge&logo=postgresql)](https://neon.tech/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5-blue?style=for-the-badge&logo=typescript)](https://www.typescriptlang.org/)
 
-## Run locally
-`npm install && npm run dev` · typecheck: `npm run typecheck` · build: `npm run build`
+![Baking Hub](https://baking-inspiration-board.vercel.app/opengraph-image)
+
+---
+
+## Table of Contents
+
+- [Overview](#overview)
+- [Features](#features)
+- [Tech Stack](#tech-stack)
+- [Prerequisites](#prerequisites)
+- [Getting Started](#getting-started)
+- [Environment Variables](#environment-variables)
+- [Project Structure](#project-structure)
+- [Development](#development)
+- [Deployment](#deployment)
+- [How It Works](#how-it-works)
+- [Accounts and Privacy](#accounts-and-privacy)
+- [Extractor Queue](#extractor-queue)
+- [Honest Limits](#honest-limits)
+
+---
+
+## Overview
+
+I save baking recipes everywhere — Instagram Reels, TikToks, blog posts, photos of cookbook pages — and then can never find them when I want to bake. Baking Hub is the fix: one recipe book that imports from all of those places, standardizes each recipe into ingredients and steps, and checks it against what is already in my pantry.
+
+The design is a recipe card come to life: butter yellow and tomato red, serif headlines, thin rules, and hand-drawn SVG baking icons. It is built to be used with floury hands — big tap targets, a step-by-step cook mode that keeps the screen awake, timers parsed straight out of the method text, and alerts that arrive even when the app is closed.
+
+Live at [baking-inspiration-board.vercel.app](https://baking-inspiration-board.vercel.app) (the repo and URL keep the original name; the display name is Baking Hub). Guests can browse everything; baker accounts add a private pantry, favorites, and imported recipes.
+
+### Key Capabilities
+
+- **Import from anywhere**: Reel, TikTok, link, photo or PDF scan, or pasted caption text
+- **Extractor queue**: drop a link in and a standardized recipe comes back, no manual typing
+- **Cook mode**: step-by-step baking with a scaler, inline timers, read-aloud, and wake lock
+- **Pantry-aware**: every recipe shows what you have and what you still need to get
+- **Bake Today**: search your book, discovery reels, and rated recipe sources in one place
+- **Discover bakers**: follow other bakers, see their public bakes, and browse their cookbooks
+
+---
 
 ## Features
-Search, category/tag filters, grouped variants with version switcher, per-person
-pantry + need-to-get (prep notes like "room temperature / for dusting" stripped),
-favorites, done checkbox + count, star ratings + reviews, bake-photo uploads,
-Bake Today generator, NYT-style recipe view with ½×–3× scaler, baking mode
-(step-by-step, wake lock, read-aloud), click-outside/Escape closes modals,
-Instagram embeds, fresh ideas.
 
-## Accounts (real passwords, Dec 26, 2026)
-Baker accounts with passwords, stored in Neon Postgres:
-- Passwords are scrypt-hashed with a per-account salt (`lib/auth.ts`,
-  node:crypto; format `scrypt$N$r$p$salt$hash`) — never plaintext.
-- Session: random token in an httpOnly `baking_session` cookie
-  (SameSite=Lax, Secure in production, 30 days); only its SHA-256 hash
-  is stored (`baker_sessions`).
-- **Existing named profiles (Sabrina, Ben, ...) are claimed in place:**
-  tap your name under Log in, set a password, and the same `bakers`
-  row keeps its pantry/favorites/done/ratings/reviews/photos/imported
-  recipes. The on-device copy is union-merged in at claim, so nothing
-  is lost. Claim is first-come (the UPDATE only lands while
-  `password_hash IS NULL`) — claim promptly; until then anyone could
-  set the password for an unclaimed name.
-- Guests browse everything. Pantry, favorites, done, imported recipes
-  and pantry detail are per-account: `/api/state` returns them only to
-  the logged-in owner and POST saves only the caller's own profile.
-  Ratings/reviews and bake photos stay public on recipe pages.
-  Extractor submissions require login and are stamped from the session;
-  the queue list shows only your own submissions (finished recipes are
-  public). Login failures are rate limited (8/15 min per account+IP,
-  25/15 min per IP, IPs stored hashed). Change-password and
-  delete-account (password-confirmed) live under Bakers → Settings.
-- localStorage (`bakingProfilesV1`) remains the on-device cache;
-  logging out clears private fields from the device.
-- Without `DATABASE_URL` (local dev) the app falls back to named local
-  profiles with no passwords — that mode is not used in production.
+### Finding and Saving Recipes
 
-## Not carried over
-- Instagram 3-hour auto-refresh (Muse board does it with Sabrina's connected IG).
-- Reel snapshot photos in Muse blob storage (Instagram embeds instead).
+- **Import tab**: URL (JSON-LD/OpenGraph extraction), pasted caption or text, photo/PDF scan (up to 6 pages, reorder and rotate before reading), or manual entry — always with a preview you can edit before saving
+- **Photo import**: pages are decoded with EXIF orientation applied; a vision model reads them when an API key is configured, otherwise on-device OCR (tesseract.js) does, so photo import works with no key. Amounts, times, and temperatures are transcribed only as shown — unreadable bits are flagged as warnings, never invented
+- **Watch**: a Reels-style snap feed of discovery reels; swipe or tap to save one to your book through the extractor queue, with named collections for your saves
+- **Discover**: a feed of public bakes (ratings, reviews, photos) from bakers you follow, plus baker profiles with their cookbooks, made recipes, and bake-photo gallery — follow and like from cards, cookbook pages, and feed items
+- **Bake Today**: "What do you want to bake?" search across your saved recipes (ranked by query, interests, pantry, and favorites), discovery reels, TheMealDB, and Spoonacular rated results when configured. Browsing never extracts; only "Add recipe" queues an extraction
+- **Search everything**: Ctrl/Cmd+K overlay searching recipes, techniques, saved and Discover reels, and fresh ideas, with keyboard navigation
+- **Versions**: recipes group into version cards only when their titles name the exact same item — same words, any order — so a pumpkin muffin and a pumpkin cookie never collapse into one card
+- **Tools and pans**: special equipment is extracted only from what the source actually says (a JSON-LD `tool` field, an Equipment section, or a pan named in the method); ordinary bowls and whisks are not listed, and the section stays hidden when nothing is found
 
-## GitHub / deploy
-Repo: `sabpdo/baking-inspiration-board`, branch `main`. Vercel auto-deploys
-on push to main.
+### Baking
 
-## AI assistant + import (Dec 25, 2026)
-- **One key: `OPENAI_API_KEY`** in Vercel env vars (server-only, never client,
-  never paste in chat). Covers text Q&A/substitutions/import cleanup (mini
-  models), voice walkthrough (Realtime mini), reel transcription, TTS
-  read-aloud, vision photo import. `ANTHROPIC_API_KEY` also accepted for text.
-  No key = local recipe mode (next/repeat/amounts/ingredients/timers from
-  recipe data) — clearly labeled in UI, never fake AI.
-- **Import tab:** URL (JSON-LD/OpenGraph via `/api/import`), paste caption/text,
-  photo scan, manual entry. Preview + edit, saved per-baker
-  (`imported_recipes` JSONB in Neon when connected), one "Imported" badge,
-  full baking mode/read-aloud/assistant support.
-- **Photo import (Dec 29, 2026):** drag-and-drop / paste / tap-to-pick up to
-  6 pages in reading order, with previews, reorder, rotate, and remove.
-  Photos are decoded with EXIF orientation applied and re-rendered before
-  reading (color, long edge ≤2048px, for the vision model via
-  `/api/import-photo` when `OPENAI_API_KEY` is set; grayscale +
-  contrast-stretched + upscaled for on-device tesseract.js OCR otherwise —
-  so photo import works with no key). Amounts/times/temperatures are
-  transcribed only as shown; unreadable bits are flagged as warnings,
-  never invented, and time/yield stay blank when the photo shows none.
-  Pantry scan uses the same drop zone and OCR preprocessing.
-- **Profile + social (Dec 29, 2026):** profile lists made recipes (seed,
-  imported, and extractor recipes alike), a gallery of your bake photos
-  tied to recipe/date/rating, and bakers you follow with unfollow.
-  Discover leads with a feed of public bakes (ratings/reviews/photos
-  only) from followed bakers; follow/unfollow and like live on cookbook
-  cards, cookbook pages, and feed items. Private data (pantry, favorites,
-  done dates, imported recipes) is never shown for other bakers.
-- **Read-aloud focus:** Listen button on recipe (pause/resume/speed), baking
-  mode auto-read + speed, step list with current highlighted/others dimmed,
-  wake lock, multiple named auto-timers parsed from step text, grocery list
-  copy/download.
-- **Benchmarked vs ReciMe/Paprika/Crouton/Pestle/SideChef/Samsung Food/NYT.**
-  Roadmap (not built, not faked): meal planning/calendar, cook-together/share,
-  grocery delivery handoff, realtime voice (needs key + WebRTC wiring).
+- **Recipe view**: NYT Cooking-style layout with a 1/2x to 3x scaler, ingredient checkboxes ("I have it"), and the unchecked remainder as a copyable grocery list
+- **Cook mode**: step x of y with a progress bar, current step highlighted, read-aloud with pause/resume and speed, and Screen Wake Lock so the phone does not sleep mid-bake
+- **Timers**: durations written in a step ("25 minutes", "2-3 hours") are tap-to-start inline timers; multiple named timers run at once in a draggable, resizable overlay
+- **Closed-app alerts**: Web Push timer alerts that arrive with the app closed (iOS needs the installed home-screen app), with in-page and spoken alerts as fallback
+- **Pantry**: per-baker pantry with amounts and use-by dates, need-to-get lists per recipe (prep notes like "room temperature" stripped), receipt/shelf photo scanning read on-device, and "use it up" suggestions weighted toward ingredients expiring within 7 days
+- **Your book**: favorites, done checkbox with count, star ratings and reviews, bake-photo uploads, and a printable cookbook PDF (cover, contents, one recipe per page) built by a dependency-free PDF writer
+- **Installable PWA**: standalone manifest, offline shell via service worker, install prompt on Chrome/Android and Share-sheet instructions on iOS
 
-## Quick wins (Dec 26, 2026)
-- AI-key/setup notes hidden from public UI: graceful "Local recipe mode"
-  label only; setup instructions live collapsed under Bakers → Settings / setup.
-- Mobile tap equivalents: recipe-types dropdown tap-to-open/close (hover
-  only on hover-capable devices, outside-tap/Escape closes); Watch reels
-  first tap reveals summary/tags, second tap (or Open recipe) opens.
-- Active filter pills (search / type / tag / favorites / done), each
-  removable, plus Clear all filters (also in empty states).
+### Accounts
 
-## Extractor queue (Dec 26, 2026)
-Extractor tab: paste a reel/URL, caption text, and/or photo link + notes.
-Submissions land in Neon table `extractor_queue` (created by
-`ensureSchema()` in `lib/db.ts`):
+- **Baker accounts**: username and password, with guests free to browse everything
+- **Private by default**: pantry, favorites, done dates, and imported recipes are visible only to their owner; ratings, reviews, and bake photos are public on recipe pages
+- **Claim in place**: existing named profiles are claimed by setting a password, keeping all their data
 
-| column | meaning |
-|---|---|
-| `id` | `ex_...` text id |
-| `url`, `source_text`, `photo_url`, `notes` | submission payload (any of url/text/photo) |
-| `submitted_by_id`, `submitted_by_name` | baker profile (required) |
-| `status` | `pending` → `processing` → `done` / `failed` |
-| `result_recipe` | JSONB standardized Recipe (same shape as `lib/types.ts`) when done |
-| `error` | failure reason when failed |
-| `created_at`, `updated_at` | timestamps |
+---
+
+## Tech Stack
+
+### Frontend
+
+- **Framework**: Next.js 15 (App Router)
+- **Language**: TypeScript
+- **UI**: React 19, hand-written CSS, drawn SVG icon set
+- **On-device reading**: tesseract.js OCR and pdfjs-dist for photo/PDF import, Three.js for ambient line-drawn icons
+
+### Backend and Services
+
+- **API**: Next.js API routes under `app/api/*`
+- **Database**: Neon Postgres via `@neondatabase/serverless` (activates when `DATABASE_URL` exists)
+- **Storage**: Vercel Blob for bake photos
+- **Push**: Web Push with VAPID keys for closed-app timer alerts
+- **Optional AI**: OpenAI (text cleanup, vision photo import, transcription, read-aloud) or Anthropic for text; without a key the app runs in a clearly labeled local recipe mode
+- **Hosting**: Vercel
+
+Seed data lives in `public/data.json` — the original saved recipes and fresh ideas exported from the board this app grew out of. The pre-Next.js vanilla version is preserved in `legacy-vanilla/`.
+
+---
+
+## Prerequisites
+
+- **Node.js**: v18 or higher
+- **npm**: package manager
+- **Neon account**: for accounts, pantry, and the extractor queue (optional locally — without `DATABASE_URL` the app falls back to named local profiles with no passwords; that mode is not used in production)
+
+---
+
+## Getting Started
+
+### 1. Clone the Repository
+
+```bash
+git clone https://github.com/sabpdo/baking-inspiration-board.git
+cd baking-inspiration-board
+```
+
+### 2. Install Dependencies
+
+```bash
+npm install
+```
+
+### 3. Set Up Environment Variables
+
+Create a `.env.local` file with the variables you need (see below). Everything degrades honestly: no database means local profiles, no AI key means local recipe mode, no Spoonacular key means Bake Today uses the other sources.
+
+### 4. Run the Development Server
+
+```bash
+npm run dev
+```
+
+The app will be available at `http://localhost:3000`.
+
+---
+
+## Environment Variables
+
+Names only — real values live in Vercel, never in this repo or in chat.
+
+| Variable | Description | Required |
+|----------|-------------|----------|
+| `DATABASE_URL` | Neon Postgres connection string | For accounts, pantry, queue |
+| `OPENAI_API_KEY` | Text cleanup, vision photo import, transcription, TTS | Optional |
+| `ANTHROPIC_API_KEY` | Alternative text model | Optional |
+| `SPOONACULAR_API_KEY` | Rated recipe results in Bake Today | Optional |
+| `EXTRACTOR_ADMIN_TOKEN` | Authorizes the extractor queue processor | For queue processing |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | Web Push timer alerts | For closed-app alerts |
+| `PUSH_DISPATCH_TOKEN` | Authorizes the push dispatch endpoint | For closed-app alerts |
+| `CRON_SECRET` | Authorizes scheduled jobs | For cron endpoints |
+
+`/api/health` reports which optional services are configured, without exposing values.
+
+---
+
+## Project Structure
+
+```
+baking-inspiration-board/
+├── app/
+│   ├── page.tsx          # Main app: recipes, Watch, Discover, Bake Today
+│   ├── TimerSystem.tsx   # Draggable timer overlay and alerts
+│   ├── BakingIcons.tsx   # Drawn SVG icon set
+│   ├── keepAwake.ts      # Screen Wake Lock while baking
+│   ├── pushClient.ts     # Web Push subscription handling
+│   ├── photo-client.ts   # Photo import preparation (EXIF, resize)
+│   ├── pdf-client.ts     # PDF page rendering for import
+│   └── api/              # Import, extractor, state, auth, push routes
+├── lib/
+│   ├── db.ts             # Neon layer and schema
+│   ├── auth.ts           # Password hashing and sessions
+│   ├── types.ts          # Recipe shape
+│   ├── versions.ts       # Exact-item version grouping
+│   ├── recipe-tools.ts   # Tools and pans extraction
+│   ├── ingredients.ts    # Ingredient parsing and pantry matching
+│   ├── step-ingredients.ts # Per-step ingredient matching
+│   ├── discover.ts       # Discovery reels
+│   └── pdf.ts            # Dependency-free cookbook PDF writer
+├── public/
+│   ├── data.json         # Seed recipes and fresh ideas
+│   ├── manifest.webmanifest
+│   └── sw.js             # Service worker (offline shell, push)
+├── scripts/              # Image backfill scripts
+└── legacy-vanilla/       # Original vanilla version, preserved
+```
+
+---
+
+## Development
+
+```bash
+npm run dev        # development server
+npm run build      # production build
+npm start          # production server
+npm run typecheck  # TypeScript check
+npm test           # unit tests (ingredients, versions, tools, import checks)
+```
+
+---
+
+## Deployment
+
+Repo `sabpdo/baking-inspiration-board`, branch `main`. Vercel auto-deploys on push to `main`. Set the environment variables above in Vercel (Production) and redeploy after changing them. Scheduled work (extractor queue processing, daily reel discovery, push dispatch sweeps) runs outside the web app and talks to it through the token-authorized API routes.
+
+---
+
+## How It Works
+
+### Import and Extraction
+
+A pasted link is read for structured recipe data first (JSON-LD, then OpenGraph, then the largest hero image, srcset-aware), with the source host credited on the card. Reels and pages that cannot be read directly go to the extractor queue instead: the submission is stored, a processor extracts a standardized recipe from the caption, transcript, or page, and the finished recipe merges into the book. Recipe images are the source's actual image, rehosted so signed CDN URLs cannot expire underneath the cards.
+
+### Never Invented
+
+The importer transcribes only what the source shows. Missing amounts, times, and temperatures stay blank or are flagged as warnings; review counts are shown only when a source returns them; tools and pans appear only when the source names them. A recipe with a gap is more useful than a recipe with a confident guess.
+
+### Cook Mode
+
+Steps carry their ingredients and their timers with them: durations in the text become tappable timers, ingredient checkboxes double as the grocery list, and read-aloud follows the current step. Wake Lock keeps the screen on while a recipe is open or a timer runs, and Web Push covers the case where the phone goes back in a pocket.
+
+---
+
+## Accounts and Privacy
+
+- Passwords are scrypt-hashed with a per-account salt (`lib/auth.ts`, node:crypto) — never plaintext
+- Sessions are random tokens in an httpOnly `baking_session` cookie (SameSite=Lax, Secure in production, 30 days); only the token's SHA-256 hash is stored
+- Existing named profiles are claimed in place: tap your name under Log in, set a password, and the same row keeps its pantry, favorites, done list, ratings, reviews, photos, and imported recipes. Claim is first-come, so claim promptly
+- `/api/state` returns private fields only to the logged-in owner, and saves only the caller's own profile; other bakers' private data is never shown in Discover or profiles
+- Extractor submissions require login and are stamped from the session; the queue list shows only your own submissions
+- Login failures are rate limited (per account+IP and per IP, IPs stored hashed)
+- Change-password and delete-account (password-confirmed) live under Bakers, Settings
+- localStorage remains the on-device cache; logging out clears private fields from the device
+
+---
+
+## Extractor Queue
+
+Submissions land in the Neon table `extractor_queue` (created by `ensureSchema()` in `lib/db.ts`) with the submitted URL, text, photo link, and notes, the submitting baker, a `pending` to `processing` to `done`/`failed` status, and the standardized `result_recipe` JSON when done.
 
 API (`app/api/extractor/route.ts`):
-- `GET /api/extractor` → `{ configured, items, recipes }`; done
-  `result_recipe`s are merged into the Recipes grid by the client.
-  Guests see no queue items, logged-in bakers only their own. With
-  header `x-extractor-token: $EXTRACTOR_ADMIN_TOKEN`, `items` is every
-  pending row oldest first (cron view); a wrong token returns 401.
-- `POST /api/extractor` `{ url?, text?, photoUrl?, notes?, profileId,
-  profileName }` → enqueue (profile required, http(s) URLs validated,
-  10/hour/IP rate limit, pending duplicates deduped).
-- `PATCH /api/extractor` `{ id, status, resultRecipe?, error? }` with
-  header `x-extractor-token: $EXTRACTOR_ADMIN_TOKEN` (set in Vercel env;
-  without it PATCH returns 503 and the processor must update Neon
-  directly).
 
-Processing: Crystal cron `baking-hub-extractor-queue` runs every 3 hours —
-fetch pending items, extract a standardized recipe (caption/transcript via
-Instagram connector or browser, page scrape via `/api/import` logic incl.
-og:image), mark done with `result_recipe` (unique numeric `id`,
-`imported: true`, category `techniques` if it is a method not a recipe),
-or failed with a reason. Notify Sabrina in main chat only when items were
-processed.
+- `GET /api/extractor` returns configuration, queue items, and finished recipes. Guests see no queue items; logged-in bakers see only their own. With the `x-extractor-token` header set to `EXTRACTOR_ADMIN_TOKEN`, it returns every pending row oldest first (the processor view); a wrong token returns 401
+- `POST /api/extractor` enqueues a submission (login required, http(s) URLs validated, rate limited, pending duplicates deduped)
+- `PATCH /api/extractor` updates status and result, token-authorized; without the token configured it returns 503
 
-## Recipe images (Dec 26, 2026)
-Import/extractor scrape the actual recipe image: JSON-LD `image`, then
-`og:image` / `twitter:image`, then largest hero `<img>` (srcset-aware),
-absolutized; cards credit the source host. Existing recipes backfilled
-59/59 from source pages (`node scripts/backfill-images.mjs`, `--force` to
-refresh; Instagram CDN URLs are signed and can expire, rerun to refresh).
+A scheduled processor fetches pending items, extracts the recipe, and marks each done with its result or failed with a reason.
 
-## Watch discovery + Bake Today + audit pass (Dec 26, 2026)
-- **Watch** is a Reels-style snap feed (Discover / Your saves), no overlay
-  cards: creator + title + caption bottom-left, right rail (mute, add,
-  open, original), "Add this reel to recipe book" with Add / Queued /
-  In your book states via the extractor queue. Instagram embeds get an
-  autoplay request for the reel in view; Instagram may still require a
-  tap inside its player (stated in the UI footnote, no fake playback).
-- **Discovery**: Neon table `discover_reels` (shortcode PK, dedupe) +
-  `GET/POST /api/discover`. Seed: 50 verified baking reels in
-  `lib/discover-seed.json` (from Instagram topic search Dec 26, filtered
-  for baking relevance, deduped against the 59 saved recipes); GET merges
-  the seed into Neon on read. Daily cron `baking-hub-daily-reel-discovery`
-  (~7am America/Los_Angeles) searches fresh themes, appends up to 50 new
-  reels to the seed, pushes, and verifies the live count. POST accepts a
-  batch directly when `EXTRACTOR_ADMIN_TOKEN` is set in Vercel.
-- **Bake Today**: "What do you want to bake?" search aggregating saved
-  recipes (techniques excluded, ranked by query/interests/pantry/
-  favorites), discovery reels, TheMealDB (free, no key, no ratings), and
-  Spoonacular only if `SPOONACULAR_API_KEY` is set (score/likes/time when
-  returned). Curated source search links are the web fallback. Browsing
-  never extracts; only "Add recipe" posts to the extractor queue.
-- **Fresh Ideas images**: ideas previously had no `imageUrl` and rendered
-  no photo. `scripts/backfill-ideas.mjs` now extracts each idea's own
-  source image (JSON-LD, then og/twitter), verifies it returns an image,
-  and the card renders it with credit. 7/10 verified Dec 26; 3 sources
-  block fetching (Allrecipes x2) or only offer a book-cover image
-  (Hachette) and honestly fall back to the drawn initial.
-- **Audit/UI**: dev/setup/status text removed from user-facing UI
-  (plain language only), one drawn-SVG icon set, one button system
-  (radius/padding/typography, hover/active/disabled/focus, >=40px tap
-  targets), custom selects/checkboxes/inputs/file-upload/scrollbars/
-  dialogs, method-step badge fully inside its padding with a clean
-  cream/rust highlight, labeled Notes section, proper source credit
-  (no "Recipe text from mixed"), reviews add/edit/delete (own profile
-  only, custom confirm + edit dialog, star picker, photo upload/link,
-  persisted with the profile), bake-photo delete (own photos, custom
-  confirm).
+---
 
-## Spoonacular rated search (Dec 26, 2026)
-Wired into Bake Today, **inactive until `SPOONACULAR_API_KEY` is set**.
-When on, Bake Today mixes in Spoonacular dessert results sorted by
-popularity, showing their score (0–100 shown as x.x/5), likes, and
-ready time. Spoonacular does not return a review count in search
-results, so none is shown or invented. Browsing never extracts;
-extraction happens only when "Add recipe" is tapped (extractor queue).
-`/api/health` reports `spoonacularConfigured`; `/api/bake-today`
-reports `sources.spoonacularStatus` (`off` / `on` / `error`).
+## Honest Limits
 
-**Sabrina, to switch it on (free tier is fine):**
-1. Go to https://spoonacular.com/food-api and create a free account.
-2. Copy the API key from your Spoonacular profile/console.
-3. Open Vercel → project `baking-inspiration-board` → Settings →
-   Environment Variables.
-4. Add `SPOONACULAR_API_KEY` with the key as the value (Production).
-5. Redeploy: Deployments → latest → Redeploy. Rated results then
-   appear in Bake Today automatically; no code change needed.
-The same steps are in the app under Bakers → Settings and help
-(plain language; nothing technical in the main UI).
-
-## Pantry use-it-up (Dec 26, 2026)
-Pantry items can carry an amount ("half a bag") and a use-by date
-(`pantry_items.quantity` / `expires_on`, edited in the Pantry sheet).
-"Use it up" suggestions rank recipes by how much of the pantry they
-use, weighted toward ingredients expiring within 7 days, and list
-what is still missing. Shown in the Pantry sheet (top 6) and as a
-strip in Bake Today when something is expiring (top 3).
-
-## PWA install + timer alerts (Dec 26, 2026)
-- `public/manifest.webmanifest` (standalone, cream theme), drawn-whisk
-  icons (`public/icon.svg` + PNG 192/512/maskable rendered by
-  `app/pwa-icon/[size]/route.ts`, so the repo stays text-only).
-- `public/sw.js`: offline shell (page, recipe data, icons cached;
-  navigations network-first, `/api/*` never cached).
-- Install prompt card (Chrome/Android `beforeinstallprompt`; iOS gets
-  Share → Add to Home Screen instructions), dismissible.
-- Baking-mode timers ask for notification permission on the tap that
-  starts a timer and alert through the service worker, so they show
-  with the tab in the background; in-page timer + spoken alert are the
-  fallback.
-- **Closed-app alerts (Dec 28, 2026):** Web Push with VAPID keys in
-  Vercel (`VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` /
-  `PUSH_DISPATCH_TOKEN`). Per-device subscriptions + scheduled timer
-  alerts in Neon (`push_subscriptions`, `scheduled_pushes`); starting,
-  pausing, adjusting, or deleting a timer syncs its schedule. The
-  dispatch endpoint self-chains (Hobby cron cannot run per minute) and
-  the 5-minute extractor cron sweeps it as backup. Toggle lives in the
-  timer footer; iOS needs the installed home-screen app (16.4+).
-- **Keep screen on (Dec 28, 2026):** Screen Wake Lock while a recipe
-  or baking mode is open or a timer runs, reacquired on tab return,
-  toggle in the timer footer and baking mode, plain fallback note on
-  unsupported browsers.
-
-## Improvements (Dec 26, 2026)
-- **Search everything** (Ctrl/Cmd+K or the header button): one overlay
-  searching recipes, techniques, saved + Discover reels, and fresh ideas,
-  grouped, arrow keys + Enter, click opens the recipe or reel.
-- **Cook mode**: step x/y with percent + progress bar; durations written
-  in a step ("25 minutes", "2-3 hours", "30 seconds") are tap-to-start
-  timers inline in the step text (also in the recipe page method).
-  Ingredient checkboxes mean "I have it"; unchecked items are the grocery
-  list (copy/PDF), saved per baker (`checkedIngredients` in
-  `baker_extras` JSONB) and restored next visit; first visit seeds from
-  the pantry.
-- **Slimmer cards**: title + creator · time · difficulty only; hover,
-  keyboard focus, first tap, or long-press reveals time / difficulty
-  (Easy/Moderate/A project from steps+ingredients) / source, summary,
-  and what is still needed. Second tap opens.
-- **Watch**: swipe right on the title/thumbnail area (or Save button /
-  right-arrow key) saves a reel to the book; swipe left (Skip /
-  left-arrow) hides it from Discover (bring-back button included).
-  Named reel collections: create in Watch, saves go to the chosen
-  collection, per-reel collection picker, collection filter under
-  Your saves. Collections + skips persist in `baker_extras`. Note:
-  swipes cannot start on Instagram's own player (cross-origin iframe),
-  so swipe the title area or use the buttons — tap-to-play unchanged.
-- **Pantry scan**: receipt/shelf photo read on-device with tesseract.js
-  (lazy-loaded; first scan downloads its reader, a few MB). Parsed lines
-  are matched against known recipe ingredients, receipt junk (totals,
-  tax, card lines) filtered, and shown as an editable checklist —
-  nothing is added until the baker confirms. OCR failure keeps the
-  photo and offers type/paste-a-list. Use-by-soon banner now also shows
-  on the home page, linking to the pantry's use-it-up picks.
-- **Cookbook PDF**: Cookbook button → pick recipes (favorites / made /
-  search / all), name the book, download a cream editorial PDF (cover,
-  contents, one recipe per page with ingredients, method, source, page
-  numbers) via the dependency-free writer in `lib/pdf.ts` (now with
-  cover/center/italic/page-break support).
+- Instagram embeds may still require a tap inside Instagram's own player; the UI says so rather than faking playback, and swipes cannot start on the cross-origin player itself
+- Without an AI key there is no fake AI: the app labels itself "Local recipe mode" and answers from recipe data only
+- Spoonacular search does not return review counts, so none are shown or invented
+- Closed-app timer alerts need Web Push support; on iOS that means the installed home-screen app (16.4+)
+- Meal planning, cook-together sharing, and grocery delivery handoff are roadmap, not built
