@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { timingSafeEqual } from "crypto";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { sessionBaker } from "@/lib/auth";
+import { normalizeExtractorRecipe } from "@/lib/extractor-recipe";
 
 export const dynamic = "force-dynamic";
 
@@ -91,7 +92,7 @@ export async function GET(req: Request) {
       id: r.id, url: r.url, text: r.source_text, photoUrl: r.photo_url,
       notes: r.notes ?? "", submittedById: r.submitted_by_id,
       submittedByName: r.submitted_by_name, status: r.status as Status,
-      resultRecipe: r.result_recipe ?? null, error: r.error ?? null,
+      resultRecipe: r.result_recipe ? normalizeExtractorRecipe(r.result_recipe) : null, error: r.error ?? null,
       createdAt: r.created_at, updatedAt: r.updated_at,
     }));
     if (admin)
@@ -161,7 +162,7 @@ export async function PATCH(req: Request) {
   const status = STATUSES.includes(body.status) ? (body.status as Status) : null;
   if (!id || !status)
     return NextResponse.json({ error: "id and a valid status are required." }, { status: 400 });
-  const resultRecipe = body.resultRecipe ?? null;
+  const resultRecipe = body.resultRecipe ? normalizeExtractorRecipe(body.resultRecipe) : null;
   if (status === "done" && (!resultRecipe || typeof resultRecipe !== "object" || !resultRecipe.title))
     return NextResponse.json({ error: "Done items need a resultRecipe with at least a title." }, { status: 400 });
 

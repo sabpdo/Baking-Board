@@ -249,6 +249,8 @@ API (`app/api/extractor/route.ts`):
 
 A scheduled processor fetches pending items, extracts the recipe, and marks each done with its result or failed with a reason.
 
+Component segmentation (reels, TikTok, and blocked links alike): when the source groups a recipe into parts (cake / soak / frosting, dough / filling), the processor must preserve that grouping in `result_recipe` exactly as the link importer does — tag each `ingredientsDetail` row with its `component`, and prefix the first method step of each part with its heading (`For the frosting: beat…`, `Assembling the cake: stack…`) so ingredients and method render in matching component boxes. Never invent a component the source did not name. As a safety net, `lib/extractor-recipe.ts` normalizes caption-style headings (standalone heading lines, bare `Frosting:` prefixes, `For the frosting, …` comma form) into that canonical form on both write (PATCH) and read (GET), so already-extracted recipes segment too.
+
 ---
 
 ## Honest Limits

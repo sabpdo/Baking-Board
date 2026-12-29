@@ -125,7 +125,7 @@ export function segmentIngredients(
 export function methodHeading(step: string):
   { label: string; text: string } | null {
   const m = step.match(
-    /^(For the [^:]{2,60}|Assembling(?: the)? [^:]{2,50}|Assembly|To (?:make|prepare) the [^:]{2,60}|To (?:assemble|finish)(?: the)? [^:]{2,50}|(?:Make|Prepare) the [^:]{2,60}|Finish(?:ing)?(?: the)? [^:]{2,50}):\s+/i);
+    /^(For the [^:]{2,60}|Assembling(?:(?: the)? [^:]{2,50})?|Assembly|To (?:make|prepare) the [^:]{2,60}|To (?:assemble|finish)(?:(?: the)? [^:]{2,50})?|(?:Make|Prepare) the [^:]{2,60}|Finish(?:ing)?(?:(?: the)? [^:]{2,50})?):\s+/i);
   if (!m) return null;
   const label = m[1].trim();
   // "Make the frosting" / "To make the cake" read as a component box
