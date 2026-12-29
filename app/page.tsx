@@ -402,6 +402,22 @@ export default function Home() {
     ...(doneOnly ? [{ key: "done", label: "Made it", clear: () => setDoneOnly(false) }] : []),
   ];
 
+  // Tab switches land at the top of the new view: from deep in the
+  // recipe grid, Discover/Watch headings would otherwise sit far
+  // above the viewport and look like nothing happened.
+  const goView = (v: typeof view) => {
+    setView(v);
+    // Double rAF: the hero shrinks on non-recipe views, so wait for
+    // that layout before measuring where the toolbar lands.
+    requestAnimationFrame(() => requestAnimationFrame(() =>
+      document.querySelector(".toolbar")?.scrollIntoView({ block: "start" })));
+  };
+  const searchPlaceholder =
+    view === "discover" ? "Search cookbooks and bakes…"
+    : view === "watch" ? "Search reels…"
+    : view === "techniques" ? "Search techniques…"
+    : "Search recipes, techniques, reels…";
+
   return (
     <>
       <header className={`hero${view !== "recipes" ? " hero-compact" : ""}`}>
@@ -411,8 +427,8 @@ export default function Home() {
         <div className="bar hero-search-bar">
           <label className="search hero-search">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
-            <input type="search" placeholder="Search recipes, techniques, reels…" value={q}
-              aria-label="Search recipes, techniques and reels"
+            <input type="search" placeholder={searchPlaceholder} value={q}
+              aria-label={searchPlaceholder.replace("…", "")}
               onChange={(e) => setQ(e.target.value)} />
             <button type="button" className="search-kbd" onClick={() => setSearchOpen(true)}
               aria-label="Open search everything">Ctrl K</button>
@@ -423,11 +439,11 @@ export default function Home() {
       <div className="toolbar"><div className="toolbar-inner">
         <div className="nav-primary">
           <nav aria-label="View" className="view-tabs">
-            <button className={view === "recipes" ? "on" : ""} aria-current={view === "recipes" ? "page" : undefined} onClick={() => setView("recipes")}>Recipes</button>
-            <button className={view === "today" ? "on" : ""} aria-current={view === "today" ? "page" : undefined} onClick={() => setView("today")}>Bake today</button>
-            <button className={view === "watch" ? "on" : ""} aria-current={view === "watch" ? "page" : undefined} onClick={() => setView("watch")}>Watch</button>
-            <button className={view === "discover" ? "on" : ""} aria-current={view === "discover" ? "page" : undefined} onClick={() => setView("discover")}>Discover</button>
-            <button className={view === "techniques" ? "on" : ""} aria-current={view === "techniques" ? "page" : undefined} onClick={() => setView("techniques")}>Techniques</button>
+            <button className={view === "recipes" ? "on" : ""} aria-current={view === "recipes" ? "page" : undefined} onClick={() => goView("recipes")}>Recipes</button>
+            <button className={view === "today" ? "on" : ""} aria-current={view === "today" ? "page" : undefined} onClick={() => goView("today")}>Bake today</button>
+            <button className={view === "watch" ? "on" : ""} aria-current={view === "watch" ? "page" : undefined} onClick={() => goView("watch")}>Watch</button>
+            <button className={view === "discover" ? "on" : ""} aria-current={view === "discover" ? "page" : undefined} onClick={() => goView("discover")}>Discover</button>
+            <button className={view === "techniques" ? "on" : ""} aria-current={view === "techniques" ? "page" : undefined} onClick={() => goView("techniques")}>Techniques</button>
           </nav>
           <div className="nav-primary-right">
             <div className={`add-menu${addOpen ? " open" : ""}`}>
@@ -438,9 +454,9 @@ export default function Home() {
               </button>
               {addOpen && (
                 <div className="add-panel" role="menu" aria-label="Add a recipe">
-                  <button role="menuitem" onClick={() => { setAddOpen(false); setView("extractor"); }}>
+                  <button role="menuitem" onClick={() => { setAddOpen(false); goView("extractor"); }}>
                     <Icon name="play" /> Add from a reel</button>
-                  <button role="menuitem" onClick={() => { setAddOpen(false); setView("import"); }}>
+                  <button role="menuitem" onClick={() => { setAddOpen(false); goView("import"); }}>
                     <Icon name="plus" /> Import a recipe</button>
                 </div>)}
             </div>
@@ -465,6 +481,12 @@ export default function Home() {
             )}
           </div>
         </div>
+      </div></div>
+
+      {/* Secondary row, filters and guest note live outside the sticky
+          toolbar so an open filter panel scrolls with the page instead
+          of being trapped inside a taller-than-viewport sticky header. */}
+      <div className="toolbar-extras"><div className="toolbar-inner">
         {(view === "recipes" || view === "techniques") && <div className="nav-secondary">
           <nav aria-label="Recipe filters" className="nav-filters">
             <button className={showTags || groupedFilterCount ? "on" : ""} aria-expanded={showTags}
@@ -544,9 +566,9 @@ export default function Home() {
             </div>
           </section>)}
         {!loggedIn && (
-          <p className="logged-out-note">Browsing as a guest.
+          <p className="logged-out-note">Guest mode:
             <button onClick={() => setSheet("profile")}>Log in</button>
-            for your pantry, favorites and ratings.</p>)}
+            for pantry, favorites and ratings.</p>)}
         {activeFilters.length > 0 && (
           <div className="active-filters" aria-label="Active filters">
             <span className="active-filters-label">Filtered by</span>
@@ -647,10 +669,10 @@ export default function Home() {
       {searchOpen && <GlobalSearch recipes={recipesOnly} techniques={techniques} ideas={data.ideas}
         onClose={() => setSearchOpen(false)}
         onOpenRecipe={(id) => { setSearchOpen(false); setOpenId(id); }}
-        onWatch={() => { setSearchOpen(false); setView("watch"); }} />}
+        onWatch={() => { setSearchOpen(false); goView("watch"); }} />}
       {welcomeOpen && <WelcomeScreen onClose={() => closeWelcome()}
         onLogin={() => closeWelcome(() => setSheet("profile"))} />}
-      {cookbookOpen && <CookbookSheet recipes={recipesOnly} me={me} onClose={() => setCookbookOpen(false)} />}
+      {cookbookOpen && <CookbookSheet recipes={recipesOnly} me={me} loggedIn={loggedIn} onClose={() => setCookbookOpen(false)} />}
     </>
   );
 }
@@ -1002,8 +1024,8 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
       {toast && <p className="watch-toast" role="status">{toast}</p>}
       {discoverQ.trim() && (
         <p className="watch-note" role="status">
-          {visibleCookbooks.reduce((n, c) => n + c.entries.length, 0)} matching bakes
-          in {visibleCookbooks.length} {visibleCookbooks.length === 1 ? "cookbook" : "cookbooks"}</p>)}
+          {visibleCookbooks.reduce((n, c) => n + c.entries.length, 0)} matching {visibleCookbooks.reduce((n, c) => n + c.entries.length, 0) === 1 ? "bake" : "bakes"}{" in "}
+          {visibleCookbooks.length} {visibleCookbooks.length === 1 ? "cookbook" : "cookbooks"}</p>)}
       {!cookbooks.length ? (
         <div className="empty-state"><BakingIcons variant="empty" />
           <p>No other cookbooks yet. When another baker joins and shares a review or bake photo, it will show up here.</p></div>
@@ -1411,7 +1433,7 @@ function WatchFeed({ query, saved, onOpen, addState, onAdd, loggedIn, me, update
                     {tab === "discover" ? (<>
                       <button type="button" className="add-book-btn reel-skip-btn"
                         onClick={() => skipReel(r)}><Icon name="x" /> Skip</button>
-                      <button type="button" className="add-book-btn" disabled={state === "queued"}
+                      <button type="button" className="add-book-btn" disabled={state !== "add"}
                         onClick={() => saveReel(r, i)}>
                         <Icon name={state === "add" ? "bookmark" : "check"} filled={state !== "add"} />
                         {state === "added" ? "In your book" : state === "queued" ? "Queued" : "Save reel"}</button>
@@ -1935,7 +1957,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
         <div><dt>Steps</dt><dd>{r.method.length}</dd></div>
       </dl>
 
-      {r.timeText && cardTime(r.timeText).kind !== "total" && (
+      {r.timeText && cardTime(r.timeText).label && cardTime(r.timeText).kind !== "total" && (
         <p className="time-detail">Timing: {r.timeText}</p>)}
 
       {variants.length > 1 && (
@@ -3418,8 +3440,8 @@ function GlobalSearch({ recipes, techniques, ideas, onClose, onOpenRecipe, onWat
 }
 
 /* ---------- print cookbook: pick recipes, cream editorial PDF ---------- */
-function CookbookSheet({ recipes, me, onClose }: {
-  recipes: Recipe[]; me: Profile; onClose: () => void;
+function CookbookSheet({ recipes, me, loggedIn, onClose }: {
+  recipes: Recipe[]; me: Profile; loggedIn: boolean; onClose: () => void;
 }) {
   const [title, setTitle] = useState(`${me.name === "Guest" ? "My" : `${me.name}'s`} Baking Book`);
   const [filter, setFilter] = useState("");
@@ -3474,12 +3496,14 @@ function CookbookSheet({ recipes, me, onClose }: {
             placeholder="Search your book…" /></label>
       </div>
       <div className="cookbook-quick">
+        {loggedIn && <>
         <button type="button" className="chip-btn" onClick={() =>
           setPicked(new Set(recipes.filter((r) => me.favs.includes(r.id)).map((r) => r.id)))}>
           My favorites ({me.favs.length})</button>
         <button type="button" className="chip-btn" onClick={() =>
           setPicked(new Set(recipes.filter((r) => me.done[r.id]).map((r) => r.id)))}>
           Ones I have made</button>
+        </>}
         <button type="button" className="chip-btn" onClick={() =>
           setPicked(new Set(shown.map((r) => r.id)))}>Everything shown</button>
         <button type="button" className="chip-btn" onClick={() => setPicked(new Set())}>Clear</button>
@@ -3576,7 +3600,7 @@ function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted }: {
             placeholder="e.g. make it eggless" /></label>
         <div className="import-row">
           <button className="btn btn-primary" onClick={() => loggedIn ? submit() : onRequireLogin()}
-            disabled={busy || configured === false || (loggedIn && !url.trim() && !text.trim() && !photoUrl.trim())}>
+            disabled={busy || (loggedIn && (configured === false || (!url.trim() && !text.trim() && !photoUrl.trim())))}>
             {busy ? <><BakingTraceInline label="Queueing" /> Queueing</> : loggedIn ? "Add to my recipe book" : "Log in to add"}</button>
           <button className="btn" onClick={refresh} disabled={busy}><Icon name="refresh" /> Refresh</button>
         </div>
@@ -3609,7 +3633,7 @@ function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted }: {
           ))}
         </ul>
       ) : (
-        <p className="account-empty">Nothing queued yet. Paste a reel above to add it.</p>
+        <p className="account-empty">Nothing queued yet.{loggedIn ? " Paste a reel above to add it." : " Log in to add a reel of your own."}</p>
       )}
     </section>
   );

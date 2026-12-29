@@ -2362,3 +2362,33 @@ body.baking-mode-open .timer-overlay{bottom:104px}
   .bake-top .bake-icon-btn{width:48px;padding:10px 0;justify-content:center}
   .bake-exit{white-space:nowrap}
 }
+
+/* --- Guest / Discover / mobile audit (Dec 29) ---
+   Only the primary nav sticks (see .toolbar in page.tsx: the
+   secondary row, filter panel, guest note and active-filter pills
+   moved to .toolbar-extras, which scrolls with the page). With the
+   panel open the old sticky toolbar was 1196px tall on a 390px
+   phone, taller than the viewport, trapping the filters; it was
+   221px even with filters closed. Mobile nav rows now wrap instead
+   of clipping Techniques / Pantry / Cookbook / Timer off the right
+   edge behind a hidden scrollbar. */
+html,body{overflow-x:clip} /* hidden here broke position:sticky */
+.toolbar-extras{border-bottom:1px solid var(--line);
+  --toolbar-pad:max(24px,calc((100% - 1180px)/2 + 24px))}
+.toolbar-extras .toolbar-inner{max-width:none;margin:0;padding:0}
+.nav-secondary{padding:2px var(--toolbar-pad) 4px}
+.filter-panel{margin:8px var(--toolbar-pad) 12px;scroll-margin-top:72px}
+.logged-out-note{margin:4px 0 8px;padding-inline:var(--toolbar-pad)}
+.active-filters{padding:6px var(--toolbar-pad) 10px}
+@media(max-width:760px){
+  .toolbar-extras{--toolbar-pad:14px}
+  .nav-primary .view-tabs{flex-wrap:wrap;overflow:visible;gap:2px 8px}
+  .nav-primary .view-tabs button{font-size:.86rem;padding:10px 1px;min-height:44px}
+  .nav-secondary{flex-wrap:wrap;overflow:visible;gap:2px 10px;
+    padding:2px var(--toolbar-pad) 6px}
+  .nav-filters,.nav-kitchen{flex-wrap:wrap;flex:0 1 auto}
+  .nav-filters button,.nav-kitchen button{padding:7px 6px;min-height:38px;font-size:.86rem}
+  .filter-panel{scroll-margin-top:118px}
+  .logged-out-note{font-size:.88rem;margin:2px 0 10px}
+}
+h2,h3{word-spacing:.14em} /* 900-weight -.03em tracking ate word spaces */

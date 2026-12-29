@@ -336,9 +336,61 @@ export function durationAdjective(raw: string): string {
     .replace(/\s+/g, "-");
 }
 
+/**
+ * A range that mixes hours with a minute range reads as a riddle on a
+ * card ("At least 16 hr 30–40 min"), so collapse it to one rounded
+ * figure ("About 16½ hr"). Short clear ranges ("9–12 min bake",
+ * "1–2 hr") and the full timing inside the recipe are untouched.
+ * A long "at least / up to" figure with minute precision gets the
+ * same treatment; unknown times stay blank (label "").
+ */
+function formatAbout(totalMinutes: number): string {
+  const step = totalMinutes >= 240 ? 30 : 15;
+  const rounded = Math.round(totalMinutes / step) * step;
+  const hours = Math.floor(rounded / 60);
+  const mins = rounded % 60;
+  if (hours >= 2 && mins === 30) return `${hours}½ hr`;
+  return formatMinutes(rounded);
+}
+
+function simplifyRangePiece(piece: string): string {
+  const sameHour = piece.match(/^(?:At least |Up to |About )?(\d+) hr (\d+)–(\d+) min(.*)$/);
+  if (sameHour) {
+    const mid = Number(sameHour[1]) * 60 + (Number(sameHour[2]) + Number(sameHour[3])) / 2;
+    return `About ${formatAbout(mid)}${sameHour[4]}`;
+  }
+  const crossHour = piece.match(
+    /^(?:At least |Up to |About )?(?:(\d+) hr )?(\d+) min–(\d+) hr(?: (\d+) min)?(.*)$/);
+  if (crossHour) {
+    const low = Number(crossHour[1] ?? 0) * 60 + Number(crossHour[2]);
+    const high = Number(crossHour[3]) * 60 + Number(crossHour[4] ?? 0);
+    return `About ${formatAbout((low + high) / 2)}${crossHour[5]}`;
+  }
+  const longBound = piece.match(/^(?:At least|Up to) (\d+) hr (\d+) min(.*)$/);
+  if (longBound && Number(longBound[1]) * 60 + Number(longBound[2]) >= 240) {
+    return `About ${formatAbout(Number(longBound[1]) * 60 + Number(longBound[2]))}${longBound[3]}`;
+  }
+  return piece;
+}
+
+function simplifyRangeLabel(label: string): string {
+  if (!label) return label;
+  // "At least 16 hr + 30–40 min" is one duration written in two
+  // pieces, not two stages, when neither piece carries a stage label.
+  const twoPiece = label.match(
+    /^(?:At least |Up to |About )?(\d+) hr \+ (?:at least |up to |about )?(\d+)(?:–(\d+))? min( total)?$/);
+  if (twoPiece && (/^(At least|Up to) /.test(label) || twoPiece[3]
+      || Number(twoPiece[1]) >= 4)) {
+    const mid = Number(twoPiece[1]) * 60
+      + (Number(twoPiece[2]) + Number(twoPiece[3] ?? twoPiece[2])) / 2;
+    return `About ${formatAbout(mid)}${twoPiece[4] ?? ""}`;
+  }
+  return label.split(" + ").map(simplifyRangePiece).join(" + ");
+}
+
 export function cardTime(raw: string | null | undefined): CardTime {
   const full = cardTimeFull(raw);
-  const t = { ...full, label: simplifyListedLabel(full.label) };
+  const t = { ...full, label: simplifyRangeLabel(simplifyListedLabel(full.label)) };
   if (t.label.length <= 30) return t;
   if (/overnight/i.test(t.label)) return { ...t, label: "Overnight" };
   const first = t.label.split(" + ")[0].replace(/^Up to /, "");

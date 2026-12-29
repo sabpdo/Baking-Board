@@ -40,8 +40,24 @@ test("timer button durations read as compound adjectives", () => {
   assert.equal(durationAdjective("1 hour and 15 minutes"), "1-hour-15-minute");
 });
 
-test("stated totals and single stages keep their range", () => {
-  assert.equal(cardTime("65–77 min total").label, "1 hr 5–17 min total");
+test("short clear ranges keep their range; unknown time stays blank", () => {
   assert.equal(cardTime("9–12 min bake").label, "9–12 min bake");
+  assert.equal(cardTime("1–2 hr chill").label, "1–2 hr chill");
   assert.equal(cardTime("").label, "");
+  assert.equal(cardTime(null).label, "");
+  assert.equal(cardTime(undefined).label, "");
+  assert.equal(cardTime("Time not stated").label, "");
+  assert.equal(cardTime("unknown").kind, "missing");
+});
+
+test("unclear hour-plus-minute ranges become one rounded figure", () => {
+  assert.equal(cardTime("At least 16 hr 30–40 min").label, "About 16½ hr");
+  assert.equal(
+    cardTime("At least 16 hours 30-40 minutes chill").label,
+    "About 16½ hr chill",
+  );
+  assert.equal(cardTime("65–77 min total").label, "About 1 hr 15 min total");
+  assert.equal(cardTime("2 hr 10–20 min bake").label, "About 2 hr 15 min bake");
+  assert.equal(cardTime("At least 16 hr 35 min total").label, "About 16½ hr total");
+  assert.equal(cardTime("At least 16 hr 35 min").label, "About 16½ hr");
 });
