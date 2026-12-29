@@ -3122,6 +3122,29 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
   };
 
   const fromUrl = async () => {
+    // One import box: reel/TikTok links can't be scraped, so detect
+    // them and send them straight to the extractor queue. Every other
+    // link imports directly (blocked sites fall back to the queue).
+    if (/(instagram\.com\/(reel|reels|p)\/|tiktok\.com\/|vm\.tiktok\.com\/|vt\.tiktok\.com\/)/i.test(url)) {
+      if (!loggedIn) {
+        setStatus("That's a reel/TikTok link — log in and import it again and it will be queued for extraction, or paste the caption/text below.");
+        onRequireLogin();
+        return;
+      }
+      setBusy(true); setStatus("Reel/TikTok link detected — adding it to the queue…");
+      try {
+        const q = await fetch("/api/extractor", { method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ url }) });
+        const qd = await q.json().catch(() => ({}));
+        setStatus(q.ok
+          ? (qd.duplicate ? "Already in the queue — it will be extracted for you."
+            : "Queued — it will be extracted for you and appear in your book. Paste the caption below if you want it now.")
+          : (qd.error ?? "Could not queue that link — paste the caption/text below instead."));
+      } catch { setStatus("Could not reach the queue — try again, or paste the caption/text below."); }
+      setBusy(false);
+      return;
+    }
     setBusy(true); setStatus("Fetching…");
     try {
       const res = await fetch("/api/import", { method: "POST", headers: { "content-type": "application/json" },
@@ -3285,7 +3308,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
         </>)}
       <div className="import-row">
         <input type="url" value={url} onChange={(e) => setUrl(e.target.value)}
-          placeholder="Paste a recipe / reel / Substack link…" aria-label="Recipe link" />
+          placeholder="Paste a recipe, reel, or TikTok link…" aria-label="Recipe link" />
         <button className="btn btn-primary" onClick={fromUrl} disabled={busy || !url.trim()}>{busy ? <><BakingTraceInline label="Fetching recipe" /> Fetching</> : "Import from link"}</button>
       </div>
       <textarea value={paste} onChange={(e) => setPaste(e.target.value)} rows={6}

@@ -87,6 +87,14 @@ export async function POST(req: Request) {
   try { u = new URL(String(url)); } catch { return NextResponse.json({ error: "That doesn't look like a URL." }, { status: 400 }); }
   if (!/^https?:$/.test(u.protocol) || BLOCKED.test(u.hostname))
     return NextResponse.json({ error: "Only public http(s) links can be imported." }, { status: 400 });
+  // Reel/TikTok pages don't expose the recipe to scrapers; tell the
+  // client to queue them for extraction instead of importing junk.
+  if (/(^|\.)tiktok\.com$/i.test(u.hostname)
+      || (/instagram\.com$/i.test(u.hostname) && /^\/(reel|reels|p)\//i.test(u.pathname)))
+    return NextResponse.json({
+      error: "Reel/TikTok links are extracted from the queue.",
+      blocked: true, upstreamStatus: null, queueOnly: true,
+    }, { status: 502 });
   let html: string;
   try {
     const r = await fetch(u, { redirect: "follow", signal: AbortSignal.timeout(12000),
