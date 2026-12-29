@@ -2880,6 +2880,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
   loggedIn: boolean; onRequireLogin: () => void;
 }) {
   const [url, setUrl] = useState(""); const [paste, setPaste] = useState("");
+  const [importStars, setImportStars] = useState(0);
   const [status, setStatus] = useState(""); const [busy, setBusy] = useState(false);
   const [photos, setPhotos] = useState<PhotoItem[]>([]);
   const [dragId, setDragId] = useState<string | null>(null);
@@ -2893,9 +2894,10 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
     try {
       const raw = localStorage.getItem(IMPORT_DRAFT_KEY);
       if (raw) {
-        const saved = JSON.parse(raw) as { url?: string; paste?: string; draft?: typeof draft };
+        const saved = JSON.parse(raw) as { url?: string; paste?: string; draft?: typeof draft; importStars?: number };
         if (saved.url) setUrl(saved.url);
         if (saved.paste) setPaste(saved.paste);
+        if (saved.importStars) setImportStars(Math.min(5, Math.max(0, saved.importStars)));
         if (saved.draft) {
           setDraft(saved.draft);
           setStatus("Your unsaved draft is still here — log in, then save it to your book.");
@@ -2908,10 +2910,10 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
     if (!draftRestored.current) return;
     try {
       if (draft || url || paste)
-        localStorage.setItem(IMPORT_DRAFT_KEY, JSON.stringify({ url, paste, draft }));
+        localStorage.setItem(IMPORT_DRAFT_KEY, JSON.stringify({ url, paste, draft, importStars }));
       else localStorage.removeItem(IMPORT_DRAFT_KEY);
     } catch { /* storage full/blocked: draft still lives in state */ }
-  }, [url, paste, draft]);
+  }, [url, paste, draft, importStars]);
   // Revoke preview URLs when the panel unmounts.
   const photosRef = useRef<PhotoItem[]>([]);
   photosRef.current = photos;
@@ -3125,7 +3127,26 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
       const res = await fetch("/api/import", { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ url }) });
       const d = await res.json();
-      if (!res.ok) { setStatus(d.error ?? "Import failed — paste the text below instead."); setBusy(false); return; }
+      if (!res.ok) {
+        // Blocked by the source site (403 etc.): fall back to the
+        // extractor queue instead of dead-ending the import.
+        if (d.blocked && loggedIn) {
+          setStatus("That site blocked the import — adding it to the queue instead…");
+          const q = await fetch("/api/extractor", { method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ url, notes: `Import blocked${d.upstreamStatus ? ` (${d.upstreamStatus})` : ""}; queued automatically.` }) });
+          const qd = await q.json().catch(() => ({}));
+          setStatus(q.ok
+            ? (qd.duplicate ? "That site blocked the import, and this link is already in the queue — it will be extracted for you."
+              : "That site blocked the import, so I queued it — it will be extracted for you and appear in your book. You can also paste the caption/text below to add it now.")
+            : `${d.error ?? "Import failed."} Queueing did not work either (${qd.error ?? "try again"}) — paste the caption/text below instead.`);
+        } else if (d.blocked) {
+          setStatus(`${d.error ?? "That site blocked the import."} Log in and import again and it will be queued for extraction, or paste the caption/text below.`);
+        } else {
+          setStatus(d.error ?? "Import failed — paste the text below instead.");
+        }
+        setBusy(false); return;
+      }
       const r = d.recipe;
       const parsed = r.ingredients.length || r.method.length ? null : parsePasted(r.rawText || "");
       setDraft({ title: r.title, creator: r.creator, summary: r.summary ?? "",
@@ -3165,7 +3186,10 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
       groupLabel: null, variantNote: null, extractionSource: "import", sortOrder: 999,
       imageUrl: draft.imageUrl, imported: true,
     };
-    updateMe((p) => ({ ...p, imported: [...(p.imported ?? []), recipe] }));
+    updateMe((p) => ({ ...p, imported: [...(p.imported ?? []), recipe],
+      ratings: importStars > 0
+        ? { ...p.ratings, [id]: { stars: importStars, review: "", photo: "" } }
+        : p.ratings }));
     try { localStorage.removeItem(IMPORT_DRAFT_KEY); } catch { /* noop */ }
     onSaved(id);
   };
@@ -3173,7 +3197,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
   const discardDraft = () => {
     // Clears only the unsaved import draft (and its on-device copy).
     // Saved recipes in the book are never touched.
-    setDraft(null); setUrl(""); setPaste(""); setConfirmDiscard(false);
+    setDraft(null); setUrl(""); setPaste(""); setImportStars(0); setConfirmDiscard(false);
     for (const p of photos) if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
     setPhotos([]);
     try { localStorage.removeItem(IMPORT_DRAFT_KEY); } catch { /* noop */ }
@@ -3300,6 +3324,12 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
           <label>Method (one step per line)<textarea rows={8} className={missingClass(missing, "method")}
             value={draft.method}
             onChange={(e) => setDraft({ ...draft, method: e.target.value })} /></label>
+          <div className="import-rate">
+            <span>Rate it now (optional)</span>
+            <StarPicker value={importStars} onChange={setImportStars} />
+            {importStars > 0 && <button type="button" className="btn btn-small"
+              onClick={() => setImportStars(0)}>Clear rating</button>}
+          </div>
           {!loggedIn && <p className="import-status" role="status">You are browsing as a guest.
             Log in to save — this draft is kept on this device until you do.</p>}
           <div className="import-row">

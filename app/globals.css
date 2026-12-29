@@ -2531,3 +2531,4 @@ input.field-missing::placeholder,textarea.field-missing::placeholder{color:#b455
 .bake-controls{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:6px 0 12px}
 .bake-controls .segmented button,.bake-controls .btn{min-height:44px}
 .kind-fav{background:var(--berry,#a63d57);color:#fff}
+.import-rate{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:14px 0}

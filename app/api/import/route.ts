@@ -91,10 +91,16 @@ export async function POST(req: Request) {
   try {
     const r = await fetch(u, { redirect: "follow", signal: AbortSignal.timeout(12000),
       headers: { "user-agent": "Mozilla/5.0 (compatible; BakingHub/1.0; +https://baking-inspiration-board.vercel.app)" } });
-    if (!r.ok) return NextResponse.json({ error: `Site returned ${r.status} — paste the caption/text instead.` }, { status: 502 });
+    if (!r.ok) return NextResponse.json({
+      error: `Site returned ${r.status} — it blocked the import.`,
+      blocked: [401, 403, 429].includes(r.status), upstreamStatus: r.status,
+    }, { status: 502 });
     html = (await r.text()).slice(0, 2_000_000);
   } catch {
-    return NextResponse.json({ error: "Couldn't fetch that link (Instagram often blocks this) — paste the caption/text instead." }, { status: 502 });
+    return NextResponse.json({
+      error: "Couldn't fetch that link (Instagram often blocks this).",
+      blocked: true, upstreamStatus: null,
+    }, { status: 502 });
   }
   let ld: any = null;
   for (const m of html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
