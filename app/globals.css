@@ -1434,6 +1434,19 @@ h1,h2,h3,.card h3,.reel-bottom h3,.dialog h3{overflow-wrap:break-word}
 .collection-new .btn{min-height:44px;padding:9px 16px;white-space:nowrap}
 .watch-toast{margin:0;background:var(--ink);color:var(--cream);border-radius:999px;
   padding:8px 16px;font-size:.9rem;font-weight:600}
+/* ?queue= deep-link status: fixed above sheets/welcome, phone-safe */
+.queue-toast{position:fixed;left:50%;transform:translateX(-50%);
+  bottom:calc(16px + env(safe-area-inset-bottom));z-index:110;
+  display:flex;align-items:center;gap:10px;max-width:min(92vw,560px);
+  background:var(--ink);color:var(--cream);border-radius:999px;
+  padding:10px 12px 10px 18px;font-size:.92rem;font-weight:600;
+  box-shadow:0 12px 32px rgba(59,36,22,.35)}
+.queue-toast span{min-width:0}
+.queue-toast button{flex:none;border:0;border-radius:999px;cursor:pointer;
+  background:var(--cream);color:var(--ink);font:inherit;font-weight:700;
+  padding:6px 14px;min-height:36px}
+.queue-toast button[aria-label="Dismiss"]{background:none;color:var(--cream);
+  padding:6px 8px;font-size:1.05rem;line-height:1}
 .reel{touch-action:pan-y;transition:transform .18s ease-out}
 .reel:active{transition:none}
 .swipe-badge{position:absolute;top:52px;z-index:5;display:inline-flex;gap:6px;align-items:center;

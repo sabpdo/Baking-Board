@@ -3,6 +3,7 @@ import { timingSafeEqual } from "crypto";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { sessionBaker } from "@/lib/auth";
 import { normalizeExtractorRecipe } from "@/lib/extractor-recipe";
+import { canonicalQueueUrl, sameQueueUrl } from "@/lib/deep-link-queue";
 
 export const dynamic = "force-dynamic";
 
@@ -19,7 +20,11 @@ export const dynamic = "force-dynamic";
  * POST /api/extractor            -> enqueue. Body: { url?, text?,
  *      photoUrl?, notes? }. Login required (session cookie); the
  *      submitter is taken from the session, never from the body.
- *      URLs validated http(s), 10 submissions/hour/IP.
+ *      URLs validated http(s), 10 submissions/hour/IP. A URL already
+ *      pending/processing/done (shortcode/tracking variants included)
+ *      returns { duplicate: true, item: { id, status } } instead of a
+ *      second queue row — this is what makes the ?queue= deep link
+ *      (and double-taps) safe to fire once per load.
  * DELETE /api/extractor          -> delete my own finished import.
  *      Body: { extractorId } or { recipeId }. Login required; only
  *      the baker who submitted it can delete it. The row stays as a
@@ -131,7 +136,9 @@ export async function POST(req: Request) {
   const profileId = me.id;
   const profileName = me.name;
 
-  const url = body.url ? validUrl(body.url) : null;
+  // Canonical form (Instagram shortcode URL, tracking params off) so
+  // the same reel queued from two different share links dedupes.
+  const url = body.url ? canonicalQueueUrl(body.url) : null;
   const photoUrl = body.photoUrl ? validUrl(body.photoUrl) : null;
   if (body.url && !url) return NextResponse.json({ error: "That link does not look like a valid http(s) URL." }, { status: 400 });
   if (body.photoUrl && !photoUrl) return NextResponse.json({ error: "That photo link does not look like a valid http(s) URL." }, { status: 400 });
@@ -143,12 +150,24 @@ export async function POST(req: Request) {
   await ensureSchema();
   const q = sql();
   if (url) {
-    const dup = await q`
-      SELECT id, status FROM extractor_queue
-      WHERE url = ${url} AND status IN ('pending','processing') LIMIT 1`;
-    if (dup.length)
-      return NextResponse.json({ configured: true, duplicate: true, item: dup[0],
-        message: "Already in the queue — Crystal will get to it." });
+    // Dedupe against pending/processing AND done, across URL variants
+    // (reel vs p, ?igsh= tracking, trailing slash): older rows were
+    // stored uncanonicalized, so compare in JS, not just by equality.
+    // Failed/deleted rows do not block a fresh submission.
+    const candidates = await q`
+      SELECT id, url, status FROM extractor_queue
+      WHERE url IS NOT NULL AND status IN ('pending','processing','done')
+      ORDER BY created_at DESC LIMIT 300`;
+    const rank = (s: string) => s === "done" ? 0 : s === "processing" ? 1 : 2;
+    const dup = (candidates as any[])
+      .filter((r) => sameQueueUrl(r.url, url))
+      .sort((a, b) => rank(a.status) - rank(b.status))[0];
+    if (dup)
+      return NextResponse.json({ configured: true, duplicate: true,
+        item: { id: dup.id, status: dup.status },
+        message: dup.status === "done"
+          ? "Already in your book — that recipe is already here."
+          : "Already in the queue — Crystal will get to it." });
   }
   const id = `ex_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
   await q`

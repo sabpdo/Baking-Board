@@ -247,7 +247,8 @@ Submissions land in the Neon table `extractor_queue` (created by `ensureSchema()
 API (`app/api/extractor/route.ts`):
 
 - `GET /api/extractor` returns configuration, queue items, and finished recipes. Guests see no queue items; logged-in bakers see only their own. With the `x-extractor-token` header set to `EXTRACTOR_ADMIN_TOKEN`, it returns every pending row oldest first (the processor view); a wrong token returns 401
-- `POST /api/extractor` enqueues a submission (login required, http(s) URLs validated, rate limited, pending duplicates deduped)
+- `POST /api/extractor` enqueues a submission (login required, http(s) URLs validated, rate limited, pending/processing/done duplicates deduped across URL variants)
+- Deep link: `/?queue=<encoded reel/recipe URL>&source=sabjen` queues that link once on load when logged in (toast says queued or already queued/in the book, params stripped); guests get the login sheet and it queues right after login. No secret — the session cookie is the only credential
 - `PATCH /api/extractor` updates status and result, token-authorized; without the token configured it returns 503
 
 A scheduled processor fetches pending items, extracts the recipe, and marks each done with its result or failed with a reason.
