@@ -2899,3 +2899,5 @@ input.field-missing::placeholder,textarea.field-missing::placeholder{color:#b455
   .nav-group-label{display:inline}
   .timer-overlay-pill{right:12px;left:auto!important;top:auto!important}
 }
+.collection-new{box-sizing:border-box;min-width:0}
+.collection-new input{width:0}
