@@ -968,6 +968,13 @@ footer{border-top:1px solid var(--line);max-width:1180px;margin:40px auto 0;
   color:var(--cocoa);font-size:.92rem}
 .logged-out-note button{border:0;background:none;padding:0;font:inherit;font-weight:700;
   color:var(--caramel);text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+/* Split-account / sync explanation by the filter chips: quiet,
+   wraps on phone, buttons read as inline actions. */
+.account-split-note{display:flex;flex-wrap:wrap;gap:4px 8px;align-items:baseline;
+  margin:8px 2px 2px;color:var(--cocoa);font-size:.92rem;max-width:72ch}
+.account-split-note button{border:0;background:none;padding:0;font:inherit;
+  font-weight:700;color:var(--caramel);text-decoration:underline;
+  text-underline-offset:3px;cursor:pointer;white-space:nowrap}
 .account-top-actions{display:inline-flex;gap:12px;align-items:center}
 
 /* ============================================================

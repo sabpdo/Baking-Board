@@ -329,6 +329,12 @@ export default function Home() {
   const [cloud, setCloud] = useState(false); // accounts configured on the server
   const [loggedIn, setLoggedIn] = useState(false);
   const [meId, setMeId] = useState<string | null>(null);
+  // A failed profile save used to be silent: this tab kept showing
+  // its local counts (Made 20, Your uploaded 20) while every fresh
+  // tab read the older server copy (Made 0, 1 upload), with nothing
+  // saying why. Surface it and keep retrying instead.
+  const [syncError, setSyncError] = useState(false);
+  const [splitNoteDismissed, setSplitNoteDismissed] = useState(false);
   // Sync baseline: JSON of my profile as last known on the server.
   // A fresh tab must never auto-save on load — the whole-profile POST
   // replaces everything server-side, so a tab that loaded before
@@ -446,18 +452,31 @@ export default function Home() {
     const mine = db.profiles.find((p) => p.id === meId);
     if (!mine) return;
     const raw = JSON.stringify(mine);
-    if (raw === syncedRef.current) return; // load / refetch echo, not an edit
-    const save = (keepalive = false) =>
+    if (raw === syncedRef.current) { setSyncError(false); return; } // load / refetch echo, not an edit
+    const save = (keepalive = false) => {
+      if (raw === syncedRef.current) { setSyncError(false); return; }
       fetch("/api/state", { method: "POST", keepalive,
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ profile: mine }) })
-        .then((r) => { if (r.ok) syncedRef.current = raw; }).catch(() => {});
+        .then((r) => {
+          if (r.ok) { syncedRef.current = raw; setSyncError(false); }
+          else setSyncError(true);
+        }).catch(() => setSyncError(true));
+    };
     const t = setTimeout(() => { void save(); }, 800);
+    // A failed save retries on a timer and when the tab regains
+    // focus, so a tab holding the only copy of merged/local history
+    // eventually lands it on the server for fresh tabs to read.
+    const retry = setInterval(() => { void save(); }, 20_000);
+    const onFocus = () => { void save(); };
+    window.addEventListener("focus", onFocus);
     // Tab closing / switching away inside the debounce window must not
     // lose the edit (the next fresh tab would then read the old copy).
     const onHide = () => { if (document.visibilityState === "hidden") void save(true); };
     document.addEventListener("visibilitychange", onHide);
-    return () => { clearTimeout(t); document.removeEventListener("visibilitychange", onHide); };
+    return () => { clearTimeout(t); clearInterval(retry);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onHide); };
   }, [db, cloud, loggedIn, meId]);
   // Cross-tab / cross-device sync: another tab's local write, or
   // returning to this tab, pulls the newest copy in — but only while
@@ -717,27 +736,54 @@ export default function Home() {
     return groupVersions(list);
   }, [data, me, q, cat, tag, timeFilter, difficulty, favOnly, doneOnly, mineOnly, allRecipes, recipesOnly, techniques, view]);
 
+  // Split identity still unmerged on the server: another account
+  // with a matching name may hold this baker's earlier bakes and
+  // uploads, so this account's counts can look near-empty next to a
+  // tab that merged local history. The note by the filter chips
+  // says so, without showing the other account's private numbers.
+  // Dismissal is per account pair on this device; merging the
+  // accounts also dismisses it (see the profile merge form).
+  const splitSiblingId = loggedIn && cloud && db && me ? db.profiles.find((p) =>
+    p.id !== me.id && sameBakerName(p.name, me.name))?.id : undefined;
+  const splitNoteKey = splitSiblingId && me
+    ? `bakingSplitNoteDismissed:${me.id}:${splitSiblingId}` : "";
+  useEffect(() => {
+    try { setSplitNoteDismissed(Boolean(splitNoteKey &&
+      localStorage.getItem(splitNoteKey))); }
+    catch { setSplitNoteDismissed(false); }
+  }, [splitNoteKey]);
+
   if (!data || !db || !me) return (<>
     <BakingLoader />
     {welcomeOpen && <WelcomeScreen onClose={() => closeWelcome()}
       onLogin={() => closeWelcome(() => setSheet("profile"))} />}
   </>);
   // Filter counts count grouped cards (versions collapse into one
-  // card), with the other active filters applied, so a count always
-  // matches the number of cards the grid will show.
+  // card) over the same base list the grid uses — searching surfaces
+  // techniques in the grid, so counts must include them too, or a
+  // chip count disagrees with the cards under it. Category/time/
+  // difficulty/flavor counts apply every other active filter.
+  // The personal chips (Favorites / Made / Your uploaded) are the
+  // exception: each shows its own total within the search/category
+  // context, never narrowed by the other personal toggles. Narrowing
+  // them made "Made 20" collapse to "Made 0" the moment "Your
+  // uploaded" was tapped, which read as the bakes vanishing; the
+  // grid count line and active-filter pills show the intersection.
   const groupCount = (dimension: "cat" | "time" | "difficulty" | "flavor" | "done" | "mine" | "fav",
     predicate: (r: Recipe) => boolean) => {
     const query = q.toLowerCase();
+    const personal = dimension === "fav" || dimension === "done" || dimension === "mine";
+    const base = query ? [...recipesOnly, ...techniques] : recipesOnly;
     const keys = new Set<string>();
-    for (const r of recipesOnly) {
+    for (const r of base) {
       if (!predicate(r)) continue;
       if (dimension !== "cat" && cat !== "All" && r.category !== cat) continue;
       if (dimension !== "flavor" && tag && !hasFlavor(r, tag)) continue;
       if (dimension !== "time" && !matchesTime(r, timeFilter)) continue;
       if (dimension !== "difficulty" && difficulty && difficultyOf(r) !== difficulty) continue;
-      if (dimension !== "fav" && favOnly && !me.favs.includes(r.id)) continue;
-      if (dimension !== "done" && doneOnly && !me.done[r.id]) continue;
-      if (dimension !== "mine" && mineOnly && !myUploadedIds.has(r.id)) continue;
+      if (!personal && favOnly && !me.favs.includes(r.id)) continue;
+      if (!personal && doneOnly && !me.done[r.id]) continue;
+      if (!personal && mineOnly && !myUploadedIds.has(r.id)) continue;
       if (query && !`${r.title} ${r.groupLabel ?? ""} ${r.creator} ${r.tags.join(" ")} ${r.summary}`
         .toLowerCase().includes(query)) continue;
       keys.add(versionKey(r.title));
@@ -752,11 +798,15 @@ export default function Home() {
     .filter((f) => f.count > 0)
     .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value))
     .slice(0, 18);
-  // Chip counts respect every other active filter/search, so they
-  // match the cards toggling the chip on would show.
+  // Personal chip counts are stable totals for this account within
+  // the current search/category context (see groupCount): tapping
+  // "Your uploaded" shows exactly uploadedCount cards, and Made /
+  // Favorites keep showing their totals instead of collapsing.
   const favCount = loggedIn ? groupCount("fav", (r) => me.favs.includes(r.id)) : 0;
   const madeCount = loggedIn ? groupCount("done", (r) => Boolean(me.done[r.id])) : 0;
   const uploadedCount = loggedIn ? groupCount("mine", (r) => myUploadedIds.has(r.id)) : 0;
+  const splitSibling = loggedIn && cloud ? db.profiles.find((p) =>
+    p.id !== me.id && sameBakerName(p.name, me.name)) : undefined;
   const groupedFilterCount =
     (cat !== "All" ? 1 : 0) + (timeFilter ? 1 : 0) + (difficulty ? 1 : 0) + (tag ? 1 : 0);
   const clearGroupedFilters = () => {
@@ -912,6 +962,27 @@ export default function Home() {
             <button onClick={openManualTimer}><Icon name="clock" /> Timer</button>
           </nav>
         </div>}
+        {loggedIn && syncError && (view === "recipes" || view === "techniques") && (
+          <p className="account-split-note" role="status">
+            This tab could not save your latest changes to your account
+            yet, so its counts may differ from other tabs. It keeps
+            retrying — keep this tab open until this note goes away.
+          </p>)}
+        {splitSibling && !splitNoteDismissed &&
+          (view === "recipes" || view === "techniques") && (
+          <p className="account-split-note" role="note">
+            Counts above are for {me.name}. Another account named{" "}
+            {splitSibling.name} may hold your earlier bakes and uploads,
+            so they are not counted here yet.
+            <button onClick={() => setSheet("profile")}>Merge accounts</button>
+            <button onClick={() => {
+              try { localStorage.setItem(splitNoteKey, "1"); } catch { /* noop */ }
+              setSplitNoteDismissed(true);
+            }}>Dismiss</button>
+            <span>If another tab or device shows more, open Baking Hub
+              there while logged in as {me.name} so it can sync, then
+              refresh here.</span>
+          </p>)}
         {showTags && (view === "recipes" || view === "techniques") && (
           <section className="filter-panel" aria-label="Recipe filters">
             <div className="filter-panel-head">
@@ -4635,6 +4706,12 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
             const d = await authCall({ action: "merge-account",
               username: sibling.name, password: mergePw });
             if (d) { setMergePw("");
+              // The other account is left intact server-side, so
+              // remember the merge here or the split-account note
+              // by the filter chips would nag forever.
+              try { localStorage.setItem(
+                `bakingSplitNoteDismissed:${me.id}:${sibling.id}`, "1"); }
+              catch { /* noop */ }
               setStatus(`Merged ${d.mergedFrom}: ${d.bakesBefore} to ${d.bakesAfter} bakes. Reloading your profile…`);
               setTimeout(() => window.location.reload(), 900); }
           }}>

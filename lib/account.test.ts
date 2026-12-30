@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isEmailLike, normalizeEmail, welcomeGreeting } from "./account.ts";
+import { isEmailLike, localCopyAddsData, normalizeEmail,
+  sameBakerName, welcomeGreeting } from "./account.ts";
+import type { Profile } from "./types.ts";
+
+const profile = (over: Partial<Profile> = {}): Profile => ({
+  id: "p1", name: "Sabrina", emoji: "", pantry: [], favs: [],
+  done: {}, ratings: {}, photos: {}, imported: [], ...over,
+});
 
 test("greeting uses the full username, not its first letter", () => {
   assert.equal(welcomeGreeting("sabrinado"), "Welcome back, sabrinado");
@@ -22,4 +29,40 @@ test("normalizeEmail trims, lowercases, and rejects non-addresses", () => {
 test("isEmailLike routes login identifiers", () => {
   assert.equal(isEmailLike("sabrina@example.com"), true);
   assert.equal(isEmailLike("sabrinado"), false);
+});
+
+test("sameBakerName matches a split identity, not other bakers", () => {
+  assert.equal(sameBakerName("Sabrina", "sabrinado"), true);
+  assert.equal(sameBakerName("sabrinado", "Sabrina"), true);
+  assert.equal(sameBakerName("Sabrina", "Brigitte"), false);
+  assert.equal(sameBakerName("Ben", "Benjamin"), false); // too short to trust
+});
+
+test("a sanitized server echo adds nothing over the server copy", () => {
+  // Fresh tab: localStorage holds the public fields the API returned
+  // for Sabrina (one rating), done/pantry stripped. Rescuing this
+  // echo used to drop Sabrina from the UI and hide the merge offer.
+  const server = profile({ claimed: true, ratings: { 5: { stars: 5, review: "" } } });
+  const echo = profile({ ratings: { 5: { stars: 5, review: "" } } });
+  assert.equal(localCopyAddsData(echo, server), false);
+  assert.equal(localCopyAddsData(profile(), server), false);
+  const echoFav = profile({ favs: [5], imported: [{ id: 9 } as Profile["imported"][number]] });
+  const serverFav = profile({ favs: [5], imported: [{ id: 9 } as Profile["imported"][number]] });
+  assert.equal(localCopyAddsData(echoFav, serverFav), false);
+});
+
+test("a real on-device history adds data over the server copy", () => {
+  const server = profile({ claimed: true, ratings: { 5: { stars: 5, review: "" } } });
+  assert.equal(localCopyAddsData(
+    profile({ done: { 5: "2026-12-01" } }), server), true);
+  assert.equal(localCopyAddsData(
+    profile({ pantry: ["flour"] }), server), true);
+  assert.equal(localCopyAddsData(
+    profile({ imported: [{ id: 9 } as Profile["imported"][number]] }), server), true);
+  assert.equal(localCopyAddsData(profile({ favs: [7] }), server), true);
+  assert.equal(localCopyAddsData(
+    profile({ photos: { 5: ["https://example.com/a.jpg"] } }), server), true);
+  // No server copy at all: any data counts, empty does not.
+  assert.equal(localCopyAddsData(profile({ favs: [7] })), true);
+  assert.equal(localCopyAddsData(profile()), false);
 });

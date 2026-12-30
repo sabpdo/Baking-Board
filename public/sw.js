@@ -2,7 +2,11 @@
    Timer alerts arrive two ways: local messages from the page while it
    is open/background, and Web Push from the server when the app is
    fully closed (installed PWA + permission; see app/pushClient.ts). */
-const CACHE = "baking-hub-v3";
+/* Bump on deploys that change client state handling: an open tab
+   checks for a new worker on focus, and controllerchange reloads
+   it onto the new code instead of running stale count/merge logic
+   against fresh API data indefinitely. */
+const CACHE = "baking-hub-v4";
 const SHELL = ["/", "/manifest.webmanifest", "/icon.svg",
   "/pwa-icon/192", "/pwa-icon/512", "/data-a.json", "/data-b.json"];
 
