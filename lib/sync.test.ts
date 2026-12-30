@@ -72,3 +72,29 @@ test("failure banner text names the exact status", () => {
     /Photo upload 1 of 3 failed \(HTTP 500\)\. Server said: boom/);
   assert.match(describeSyncFailure("Save", 0), /network error/);
 });
+
+import { applyPhotoReplacements, payloadProblem, photoFingerprint,
+  profileBackup } from "./sync.ts";
+test("photo replacements rewrite data URLs, counts unchanged", () => {
+  const url = photo(5000);
+  const prof: any = { ...p, photos: { 1: [url] },
+    ratings: { 1: { stars: 5, review: "", photo: url } },
+    imported: [{ id: 9, title: "B", imageUrl: url }], avatarUrl: url };
+  const out = applyPhotoReplacements(prof,
+    [{ key: photoFingerprint(url), url: "https://blob.example/x.jpg" }]);
+  assert.ok(!JSON.stringify(out).includes("data:image"));
+  assert.deepEqual(profileCounts(out), profileCounts(prof));
+  assert.equal(applyPhotoReplacements(prof, []), prof);
+  assert.notEqual(photoFingerprint(url), photoFingerprint(photo(5001)));
+});
+test("payload preflight refuses pieces near the edge limit", () => {
+  assert.equal(payloadProblem(1000), null);
+  assert.match(payloadProblem(MAX_CHUNK_BYTES + 1)!, /over the .* safe save limit/);
+  assert.ok(MAX_CHUNK_BYTES < 4_500_000, "chunk limit stays under Vercel edge");
+});
+test("backup carries counts and the full profile", () => {
+  const b = profileBackup(p, "2026-12-29T00:00:00Z");
+  assert.equal(b.kind, "baking-hub-profile-backup");
+  assert.deepEqual(b.counts, profileCounts(p));
+  assert.equal(b.profile.id, "sabrinado");
+});

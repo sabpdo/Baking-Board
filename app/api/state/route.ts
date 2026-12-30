@@ -2,7 +2,8 @@ import { NextResponse } from "next/server";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { sessionBaker } from "@/lib/auth";
 import type { Profile } from "@/lib/types";
-import { photoAccepted, profileCounts, type PhotoItem } from "@/lib/sync";
+import { MAX_CHUNK_BYTES, photoAccepted, profileCounts, type PhotoItem } from "@/lib/sync";
+import { blobConfigured, blobifyItems, blobifyProfile } from "@/lib/photo-storage";
 export const dynamic = "force-dynamic";
 
 /**
@@ -108,9 +109,13 @@ async function saveChunk(me: { id: string }, body: any, bytes: number) {
     return NextResponse.json({ error: "Your account changed in another tab. Merging before saving.",
       syncVersion: currentVersion }, { status: 409 });
   }
+  // Photos go to Blob; only short https URLs land in Neon. If Blob
+  // is unavailable the data URL is stored (never lose a photo) and
+  // the ack says fallback > 0 so it cannot pass unnoticed.
+  const blobified = await blobifyItems(me.id, items);
   const queries: any[] = [];
   let applied = 0;
-  for (const item of items) {
+  for (const item of blobified.items) {
     if (!item || typeof item !== "object") continue;
     if (item.kind === "bake" && Number.isFinite(item.recipeId) &&
         photoAccepted(me.id, Number(item.recipeId), item.url)) {
@@ -127,7 +132,8 @@ async function saveChunk(me: { id: string }, body: any, bytes: number) {
       applied++;
     } else if (item.kind === "avatar" && typeof item.url === "string" &&
         item.url.length < 600_000 &&
-        /^data:image\/(jpeg|png|webp);base64,/.test(item.url)) {
+        (/^data:image\/(jpeg|png|webp);base64,/.test(item.url) ||
+         /^https:\/\/[^\s]{1,500}$/.test(item.url))) {
       queries.push(q`UPDATE bakers SET avatar_url = ${item.url} WHERE id = ${me.id}`);
       applied++;
     } else if (item.kind === "importedImage" && Number.isFinite(item.recipeId) &&
@@ -151,14 +157,28 @@ async function saveChunk(me: { id: string }, body: any, bytes: number) {
   }
   const counts = await dbCounts(q, me.id);
   logSave("profile_chunk_saved", { baker: me.id, bytes, items: items.length,
-    applied, syncVersion: currentVersion, counts });
+    applied, syncVersion: currentVersion, counts,
+    photosMigrated: blobified.result.migrated,
+    photosFallback: blobified.result.fallback });
   return NextResponse.json({ configured: true, saved: me.id,
-    syncVersion: currentVersion, counts, applied });
+    syncVersion: currentVersion, counts, applied,
+    photoReplacements: blobified.result.replacements,
+    photoStorage: blobConfigured() ? "blob" : "data-url-fallback" });
 }
 
 export async function POST(req: Request) {
   const raw = await req.text().catch(() => "");
   const bytes = Buffer.byteLength(raw);
+  // Hard ceiling well under Vercel's 4.5MB edge limit: an oversized
+  // save that reaches us gets an exact, logged 413 instead of the
+  // silent edge rejection that hid the Dec 29 sync failure.
+  if (bytes > MAX_CHUNK_BYTES + 700_000) {
+    logSave("profile_save_rejected", { status: 413, bytes, reason: "payload_too_large" });
+    return NextResponse.json({ error:
+      `That save piece is ${(bytes / 1_000_000).toFixed(1)}MB, over the safe limit. ` +
+      "Photos upload in chunks; reload Baking Hub and it will retry in pieces." },
+      { status: 413 });
+  }
   if (!dbConfigured()) {
     logSave("profile_save_rejected", { status: 503, bytes, reason: "db_not_configured" });
     return NextResponse.json({ configured: false }, { status: 503 });
@@ -194,18 +214,20 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Your account changed in another tab. Merging before saving.", syncVersion: currentVersion }, { status: 409 });
   }
   const nextVersion = currentVersion + 1;
+  const blobified = await blobifyProfile(p);
+  const bp = blobified.profile;
   // Profile photo: small image data URL or https URL; anything else
   // (including explicit null/empty from Remove) clears it. A profile
   // that predates the field leaves the stored photo untouched.
-  const avatar = p.avatarUrl === undefined ? undefined
-    : typeof p.avatarUrl === "string" && p.avatarUrl.length < 600_000 &&
-        (/^data:image\/(jpeg|png|webp);base64,/.test(p.avatarUrl) ||
-         /^https:\/\/[^\s]{1,500}$/.test(p.avatarUrl))
-      ? p.avatarUrl : null;
+  const avatar = bp.avatarUrl === undefined ? undefined
+    : typeof bp.avatarUrl === "string" && bp.avatarUrl.length < 600_000 &&
+        (/^data:image\/(jpeg|png|webp);base64,/.test(bp.avatarUrl) ||
+         /^https:\/\/[^\s]{1,500}$/.test(bp.avatarUrl))
+      ? bp.avatarUrl : null;
   const queries: any[] = [
     avatar === undefined
-      ? q`UPDATE bakers SET emoji = ${p.emoji ?? ""} WHERE id = ${me.id}`
-      : q`UPDATE bakers SET emoji = ${p.emoji ?? ""}, avatar_url = ${avatar} WHERE id = ${me.id}`,
+      ? q`UPDATE bakers SET emoji = ${bp.emoji ?? ""} WHERE id = ${me.id}`
+      : q`UPDATE bakers SET emoji = ${bp.emoji ?? ""}, avatar_url = ${avatar} WHERE id = ${me.id}`,
     q`DELETE FROM pantry_items WHERE baker_id = ${me.id}`,
     q`DELETE FROM favorites WHERE baker_id = ${me.id}`,
     q`DELETE FROM bakes_done WHERE baker_id = ${me.id}`,
@@ -213,32 +235,32 @@ export async function POST(req: Request) {
     q`DELETE FROM bake_photos WHERE baker_id = ${me.id}`,
     q`DELETE FROM imported_recipes WHERE baker_id = ${me.id}`,
   ];
-  for (const ing of (p.pantry ?? []).slice(0, 500)) {
+  for (const ing of (bp.pantry ?? []).slice(0, 500)) {
     if (typeof ing !== "string" || !ing.trim()) continue;
-    const meta = p.pantryMeta?.[ing.trim().toLowerCase()] ?? {};
+    const meta = bp.pantryMeta?.[ing.trim().toLowerCase()] ?? {};
     queries.push(q`INSERT INTO pantry_items (baker_id, ingredient, expires_on, quantity)
       VALUES (${me.id}, ${ing.trim().slice(0, 120)},
         ${/^\d{4}-\d{2}-\d{2}$/.test(meta.expires ?? "") ? meta.expires : null},
         ${(meta.quantity ?? "").slice(0, 60)})
       ON CONFLICT (baker_id, ingredient) DO NOTHING`);
   }
-  for (const id of (p.favs ?? []).slice(0, 2000))
+  for (const id of (bp.favs ?? []).slice(0, 2000))
     if (Number.isFinite(id)) queries.push(q`INSERT INTO favorites VALUES (${me.id}, ${Number(id)}) ON CONFLICT DO NOTHING`);
-  for (const [id, at] of Object.entries(p.done ?? {}).slice(0, 2000))
+  for (const [id, at] of Object.entries(bp.done ?? {}).slice(0, 2000))
     if (/^\d{4}-\d{2}-\d{2}/.test(String(at)))
       queries.push(q`INSERT INTO bakes_done VALUES (${me.id}, ${Number(id)}, ${String(at).slice(0, 10)}) ON CONFLICT DO NOTHING`);
-  for (const [id, r] of Object.entries(p.ratings ?? {}).slice(0, 2000))
+  for (const [id, r] of Object.entries(bp.ratings ?? {}).slice(0, 2000))
     if (r && r.stars >= 1 && r.stars <= 5)
       queries.push(q`INSERT INTO ratings (baker_id, recipe_id, stars, review, photo)
         VALUES (${me.id}, ${Number(id)}, ${Math.round(r.stars)}, ${String(r.review ?? "").slice(0, 4000)},
           ${photoAccepted(me.id, Number(id), r.photo) ? r.photo : null})
         ON CONFLICT DO NOTHING`);
-  const deletedIds = new Set((Array.isArray(p.deletedImportedIds)
-    ? p.deletedImportedIds : []).filter((n: any) => Number.isFinite(n)).map(Number));
-  for (const r of (p.imported ?? []).slice(0, 500))
+  const deletedIds = new Set((Array.isArray(bp.deletedImportedIds)
+    ? bp.deletedImportedIds : []).filter((n: any) => Number.isFinite(n)).map(Number));
+  for (const r of (bp.imported ?? []).slice(0, 500))
     if (r && Number.isFinite(r.id) && r.title && !deletedIds.has(Number(r.id)))
       queries.push(q`INSERT INTO imported_recipes VALUES (${me.id}, ${r.id}, ${JSON.stringify(r)}::jsonb) ON CONFLICT DO NOTHING`);
-  for (const [id, urls] of Object.entries(p.photos ?? {}).slice(0, 500))
+  for (const [id, urls] of Object.entries(bp.photos ?? {}).slice(0, 500))
     // Deduped: counts ack unique photos, and the deleted floor-plan
     // upload must never be re-saved from a stale on-device copy.
     for (const url of [...new Set(urls ?? [])].slice(0, 20))
@@ -246,23 +268,23 @@ export async function POST(req: Request) {
         queries.push(q`INSERT INTO bake_photos (baker_id, recipe_id, url) VALUES (${me.id}, ${Number(id)}, ${url})`);
   // Deleted-upload tombstones: an older client that does not send the
   // field must not wipe them (its stale copy would resurrect uploads).
-  const prevExtras = Array.isArray(p.deletedImportedIds) ? null : prevRow;
+  const prevExtras = Array.isArray(bp.deletedImportedIds) ? null : prevRow;
   const extras = {
-    caption: typeof p.caption === "string" ? p.caption.trim().slice(0, 160) : "",
-    deletedImportedIds: (Array.isArray(p.deletedImportedIds)
-      ? p.deletedImportedIds : prevExtras?.deletedImportedIds ?? [])
+    caption: typeof bp.caption === "string" ? bp.caption.trim().slice(0, 160) : "",
+    deletedImportedIds: (Array.isArray(bp.deletedImportedIds)
+      ? bp.deletedImportedIds : prevExtras?.deletedImportedIds ?? [])
       .filter((n: any) => Number.isFinite(n)).slice(0, 2000).map(Number),
-    checkedIngredients: Object.fromEntries(Object.entries(p.checkedIngredients ?? {}).slice(0, 500)
+    checkedIngredients: Object.fromEntries(Object.entries(bp.checkedIngredients ?? {}).slice(0, 500)
       .map(([k, v]) => [k, (Array.isArray(v) ? v : []).filter((x) => typeof x === "string").slice(0, 80).map((x) => x.slice(0, 120))])),
-    reelCollections: (p.reelCollections ?? []).slice(0, 60)
+    reelCollections: (bp.reelCollections ?? []).slice(0, 60)
       .filter((c) => c && typeof c.name === "string")
       .map((c) => ({ id: String(c.id ?? "").slice(0, 60), name: c.name.slice(0, 80),
         urls: (Array.isArray(c.urls) ? c.urls : []).filter((u) => typeof u === "string").slice(0, 500) })),
-    skippedReels: (p.skippedReels ?? []).filter((u) => typeof u === "string").slice(0, 1000),
-    tools: [...new Set((p.tools ?? []).filter((t) => typeof t === "string" && t.trim())
+    skippedReels: (bp.skippedReels ?? []).filter((u) => typeof u === "string").slice(0, 1000),
+    tools: [...new Set((bp.tools ?? []).filter((t) => typeof t === "string" && t.trim())
       .map((t) => t.trim().slice(0, 80)))].slice(0, 200),
-    followingCookbooks: (p.followingCookbooks ?? []).filter((u) => typeof u === "string").slice(0, 500),
-    likedCookbooks: (p.likedCookbooks ?? []).filter((u) => typeof u === "string").slice(0, 500),
+    followingCookbooks: (bp.followingCookbooks ?? []).filter((u) => typeof u === "string").slice(0, 500),
+    likedCookbooks: (bp.likedCookbooks ?? []).filter((u) => typeof u === "string").slice(0, 500),
     syncVersion: nextVersion, savedAt: new Date().toISOString(),
   };
   queries.push(q`INSERT INTO baker_extras (baker_id, data) VALUES (${me.id}, ${JSON.stringify(extras)}::jsonb)
@@ -271,7 +293,13 @@ export async function POST(req: Request) {
     logSave("profile_save_failed", { baker: me.id, bytes, error: String(e).slice(0, 300) });
     return NextResponse.json({ error: "Save failed on the server. Your changes are queued on this device and will retry." }, { status: 500 });
   }
-  const counts = profileCounts(p);
-  logSave("profile_saved", { baker: me.id, bytes, mode: body.mode ?? "full", syncVersion: nextVersion, counts });
-  return NextResponse.json({ configured: true, saved: me.id, syncVersion: nextVersion, counts });
+  const counts = profileCounts(bp);
+  logSave("profile_saved", { baker: me.id, bytes, mode: body.mode ?? "full",
+    syncVersion: nextVersion, counts,
+    photosMigrated: blobified.result.migrated,
+    photosFallback: blobified.result.fallback });
+  return NextResponse.json({ configured: true, saved: me.id,
+    syncVersion: nextVersion, counts,
+    photoReplacements: blobified.result.replacements,
+    photoStorage: blobConfigured() ? "blob" : "data-url-fallback" });
 }

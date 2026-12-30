@@ -179,3 +179,55 @@ export function describeSyncFailure(step: string, status: number,
 /** Exponential-ish retry cadence, capped; never gives up silently. */
 export const retryDelayMs = (attempts: number) =>
   Math.min(60_000, 2_000 * 2 ** Math.min(Math.max(attempts, 0), 5));
+
+/** Fingerprint a photo data URL without echoing it: length + FNV-1a
+ *  64-bit over the whole string. The server ack maps fingerprint ->
+ *  hosted Blob URL; the client rewrites matching local copies. */
+export function photoFingerprint(u: string): string {
+  let h = 0xcbf29ce484222325n;
+  for (let i = 0; i < u.length; i++) {
+    h ^= BigInt(u.charCodeAt(i));
+    h = (h * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return `${u.length}:${h.toString(16)}`;
+}
+export interface PhotoReplacement { key: string; url: string }
+/** Rewrite local photo data URLs to their hosted URLs from an ack.
+ *  Counts are unchanged (same photos, shorter addresses), so the
+ *  ack count check still holds after rewriting. */
+export function applyPhotoReplacements(p: Profile,
+    replacements: PhotoReplacement[] | undefined): Profile {
+  if (!replacements?.length) return p;
+  const map = new Map(replacements.map((r) => [r.key, r.url]));
+  const swap = (u: unknown) =>
+    isDataUrl(u) ? map.get(photoFingerprint(u)) ?? u : u;
+  const photos: Profile["photos"] = {};
+  for (const [id, urls] of Object.entries(p.photos ?? {}))
+    photos[Number(id)] = [...new Set((urls ?? []).map((u) => swap(u) as string))];
+  const ratings: Profile["ratings"] = {};
+  for (const [id, r] of Object.entries(p.ratings ?? {}))
+    ratings[Number(id)] = r?.photo ? { ...r, photo: swap(r.photo) as string } : r;
+  return { ...p, photos, ratings,
+    avatarUrl: p.avatarUrl === undefined ? undefined
+      : swap(p.avatarUrl) as string | null,
+    imported: (p.imported ?? []).map((r) =>
+      r && isDataUrl(r.imageUrl)
+        ? { ...r, imageUrl: swap(r.imageUrl) as string } : r) };
+}
+/** Preflight: no save request may approach Vercel's 4.5MB edge
+ *  limit. Chunking keeps pieces under MAX_CHUNK_BYTES; anything
+ *  still over is refused locally with an exact reason instead of
+ *  dying silently as an edge 413. */
+export const payloadProblem = (bytes: number): string | null =>
+  bytes > MAX_CHUNK_BYTES
+    ? `this piece is ${(bytes / 1_000_000).toFixed(1)}MB, over the ` +
+      `${(MAX_CHUNK_BYTES / 1_000_000).toFixed(1)}MB safe save limit`
+    : null;
+/** Portable backup of one profile: everything needed to restore
+ *  bakes/favorites/ratings/photos/uploads by hand if sync ever
+ *  breaks again. Photos keep whatever address they have (hosted
+ *  URL or data URL), so the file is self-describing. */
+export function profileBackup(p: Profile, exportedAt: string) {
+  return { kind: "baking-hub-profile-backup", version: 1, exportedAt,
+    counts: profileCounts(p), profile: p };
+}

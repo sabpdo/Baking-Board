@@ -28,9 +28,25 @@ import { COMMON_TOOLS, toolStatus } from "@/lib/pantry-tools";
 import { deleteOwnRecipe, isOwnRecipe } from "@/lib/own-recipes";
 import { existingQueueStatus, parseQueueDeepLink,
   stripQueueParams } from "@/lib/deep-link-queue";
-import { ackMatches, chunkItems, countsMatch, describeSyncFailure,
-  MAX_CHUNK_BYTES, parsePending, pendingKey, retryDelayMs, scanPending,
-  splitProfile } from "@/lib/sync";
+import { ackMatches, applyPhotoReplacements, chunkItems, countsMatch,
+  describeSyncFailure, MAX_CHUNK_BYTES, parsePending, payloadProblem,
+  pendingKey, profileBackup, retryDelayMs, scanPending,
+  splitProfile, type PhotoReplacement } from "@/lib/sync";
+
+/** Download a portable JSON backup of my profile (bakes, favorites,
+ *  ratings, photos, uploads). The escape hatch if sync ever breaks:
+ *  nothing here depends on the server answering. */
+function downloadProfileBackup(me: Profile) {
+  const blob = new Blob([JSON.stringify(
+    profileBackup(me, new Date().toISOString()), null, 2)],
+    { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `baking-hub-backup-${me.name}-${
+    new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
 
 /** Missing-field highlights for import review / recipe editing.
  *  Derived from the current draft, so filling a field clears it.
@@ -669,6 +685,13 @@ export default function Home() {
     };
     const post = async (body: unknown, keepalive: boolean) => {
       const text = JSON.stringify(body);
+      // Preflight: never send a piece big enough to die silently at
+      // Vercel's 4.5MB edge limit (the Dec 29 sync failure).
+      const problem = payloadProblem(text.length);
+      if (problem) throw new Error(
+        `Save stopped before sending: ${problem}. ` +
+        "Your changes stay queued on this device — download a backup " +
+        "from the banner, then reload Baking Hub.");
       // Browsers cap keepalive bodies at ~64KB; a bigger keepalive
       // fetch fails outright, so only small saves use it.
       const r = await fetch("/api/state", { method: "POST",
@@ -692,9 +715,18 @@ export default function Home() {
       }
       setSyncErrorMsg(describeSyncFailure("Save", 409, ack.error));
     };
-    const succeed = (version: number) => {
-      syncedRef.current = raw; syncVersionRef.current = version;
+    const succeed = (version: number,
+        replacements?: PhotoReplacement[]) => {
+      // Photos may have moved to Blob: rewrite local data URLs to
+      // the hosted URLs the ack named, so this tab, other tabs and
+      // the server all hold the same small profile.
+      const canonical = applyPhotoReplacements(mine, replacements);
+      syncedRef.current = JSON.stringify(canonical);
+      syncVersionRef.current = version;
       saveAttemptsRef.current = 0; setSyncErrorMsg(null);
+      if (replacements?.length) setDb((prev) => prev && ({ ...prev,
+        profiles: prev.profiles.map((p) => p.id === meId
+          ? applyPhotoReplacements(p, replacements) : p) }));
       try { const q = readPending(meId);
         if (q && JSON.stringify(q.profile) === raw)
           localStorage.removeItem(pendingKey(meId)); } catch { /* noop */ }
@@ -706,7 +738,7 @@ export default function Home() {
         if (raw.length <= MAX_CHUNK_BYTES) {
           const { r, ack } = await post({ profile: mine, baseVersion }, keepalive);
           if (r.status === 409) { await mergeConflict(ack); return; }
-          if (r.ok && ackMatches(ack, mine, baseVersion)) succeed(ack.syncVersion);
+          if (r.ok && ackMatches(ack, mine, baseVersion)) succeed(ack.syncVersion, ack.photoReplacements);
           else fail("Save", r.status, ack.error ??
             (r.ok ? "The server acknowledgement did not match this tab's counts." : undefined));
           return;
@@ -732,6 +764,8 @@ export default function Home() {
         queuePending();
         setSyncErrorMsg(`Core profile saved. Uploading photos in ${chunks.length} chunk${chunks.length === 1 ? "" : "s"}…`);
         let lastAck: any = coreRes.ack;
+        const replacements: PhotoReplacement[] =
+          [...(coreRes.ack.photoReplacements ?? [])];
         for (let i = 0; i < chunks.length; i++) {
           const { r, ack } = await post({ mode: "chunk",
             expectVersion: baseVersion, items: chunks[i] }, false);
@@ -742,8 +776,9 @@ export default function Home() {
             return;
           }
           lastAck = ack;
+          replacements.push(...(ack.photoReplacements ?? []));
         }
-        if (countsMatch(lastAck, mine)) succeed(baseVersion);
+        if (countsMatch(lastAck, mine)) succeed(baseVersion, replacements);
         else fail("Save", 200,
           "The server counts after uploading photos do not match this tab yet.");
       } catch (e) {
@@ -1280,6 +1315,9 @@ export default function Home() {
             {syncErrorMsg} Counts in this tab may differ from other
             tabs until it syncs. Do not clear browser data.
             <button onClick={() => setSyncNonce((n) => n + 1)}>Retry now</button>
+            {loggedIn && me && (
+              <button onClick={() => downloadProfileBackup(me)}>
+                Download backup</button>)}
           </p>)}
         {pendingOther && (
           <p className="account-split-note" role="status">
@@ -5373,6 +5411,13 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
             </form>
             {status && <p className="import-status" role="status">{status}</p>}
           </>)}
+          <h3 className="settings-subhead">Backup</h3>
+          <p className="auth-note">A JSON copy of your bakes, favorites,
+            ratings, photos and uploaded recipes, saved to this device.
+            Handy before clearing browser data or switching phones.</p>
+          <button type="button" className="btn"
+            onClick={() => downloadProfileBackup(me)}>
+            <Icon name="download" /> Download my backup</button>
           {cloud && (
         <div className="account-danger">
           <div>
