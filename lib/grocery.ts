@@ -51,8 +51,18 @@ export function groceryAmount(d: GroceryDetail, scale = 1): string {
   return cleanAmount(scaleAmount(chosen, scale));
 }
 
+const FRAC: Record<string, number> = { "¼": .25, "½": .5, "¾": .75, "⅓": 1/3, "⅔": 2/3, "⅛": .125, "⅜": .375, "⅝": .625, "⅞": .875 };
+function parseAmount(a: string): { n: number; unit: string } | null {
+  const m = a.match(/^(\d+(?:\.\d+)?)?\s*([¼½¾⅓⅔⅛⅜⅝⅞])?\s*([a-zA-Z]*)$/);
+  if (!m || (!m[1] && !m[2])) return null;
+  return { n: (m[1] ? parseFloat(m[1]) : 0) + (m[2] ? FRAC[m[2]] : 0), unit: (m[3] || "").toLowerCase() };
+}
+function fmt(n: number): string {
+  const r = Math.round(n * 100) / 100;
+  return Number.isInteger(r) ? String(r) : String(r);
+}
 /** Clean grocery lines, grouped by item: repeated items (cake sugar +
- *  frosting sugar) become one line with amounts joined by +. */
+ *  frosting sugar) sum when units match, else amounts join by +. */
 export function groceryLines(details: GroceryDetail[], scale = 1): string[] {
   const byName = new Map<string, string[]>();
   for (const d of details) {
@@ -60,7 +70,20 @@ export function groceryLines(details: GroceryDetail[], scale = 1): string[] {
     if (!name) continue;
     const amount = groceryAmount(d, scale);
     const amounts = byName.get(name) ?? [];
-    if (amount && !amounts.includes(amount)) amounts.push(amount);
+    if (amount) {
+      const p = parseAmount(amount);
+      let merged = false;
+      if (p) {
+        for (let i = 0; i < amounts.length; i++) {
+          const q = parseAmount(amounts[i]);
+          if (q && q.unit === p.unit) {
+            amounts[i] = `${fmt(q.n + p.n)}${p.unit ? (amount.includes(" ") ? " " : "") + p.unit : ""}`;
+            merged = true; break;
+          }
+        }
+      }
+      if (!merged) amounts.push(amount);
+    }
     byName.set(name, amounts);
   }
   return [...byName.entries()].map(([name, amounts]) =>

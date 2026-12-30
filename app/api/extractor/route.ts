@@ -98,7 +98,7 @@ export async function GET(req: Request) {
                  submitted_by_id, submitted_by_name, status,
                  result_recipe, error,
                  created_at::text AS created_at, updated_at::text AS updated_at
-          FROM extractor_queue ORDER BY created_at DESC LIMIT 100`;
+          FROM extractor_queue ORDER BY created_at DESC LIMIT 500`;
     const items = rows.map((r: any) => ({
       id: r.id, url: r.url, text: r.source_text, photoUrl: r.photo_url,
       notes: r.notes ?? "", submittedById: r.submitted_by_id,

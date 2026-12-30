@@ -349,6 +349,7 @@ function useItUp(recipes: Recipe[], me: Profile, limit = 6) {
 export default function Home() {
   const { openManualTimer } = useTimers();
   const [data, setData] = useState<BoardData | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [db, setDb] = useState<ProfileDB | null>(null);
   const [q, setQ] = useState(""); const [cat, setCat] = useState("All");
   const [tag, setTag] = useState(""); const [favOnly, setFavOnly] = useState(false);
@@ -448,7 +449,7 @@ export default function Home() {
   }, [view]);
 
   useEffect(() => {
-    Promise.all(["/data-a.json", "/data-b.json"].map((u) => fetch(u).then((r) => r.json())))
+    Promise.all(["/data-a.json", "/data-b.json"].map((u) => fetch(u).then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })))
       .then(([a, b]) => {
         const d: BoardData = { recipes: [...a.recipes, ...b.recipes], ideas: b.ideas, pantry: b.pantry };
         setData(d);
@@ -500,7 +501,7 @@ export default function Home() {
           setLoggedIn(Boolean(s.me));
           setAuthReady(true);
         }).catch(() => setAuthReady(true));
-      }).catch(() => setAuthReady(true));
+      }).catch(() => { setLoadFailed(true); setAuthReady(true); });
   }, []);
   // Done extractor-queue recipes join the grid. Refreshed on
   // navigation and on a timer too — a long-lived tab used to show
@@ -1135,7 +1136,13 @@ export default function Home() {
       <button type="button" aria-label="Dismiss" onClick={dismissQueueToast}>×</button>
     </div>);
   if (!data || !db || !me) return (<>
-    <BakingLoader />
+    {loadFailed ? (
+      <div className="empty-state" role="alert">
+        <BakingIcons variant="empty" />
+        <p>Your recipes could not load. Check your connection and try again.</p>
+        <button className="btn btn-primary" onClick={() => window.location.reload()}>Try again</button>
+      </div>
+    ) : <BakingLoader />}
     {queueToastEl}
     {welcomeOpen && <WelcomeScreen onClose={() => closeWelcome()}
       onLogin={() => closeWelcome(() => setSheet("profile"))} />}
@@ -1513,7 +1520,7 @@ export default function Home() {
         </section>
         {!groups.length && <div className="empty-state"><BakingIcons variant="empty" /><p>Nothing matches those filters.</p><button className="btn" onClick={clearFilters}>Clear all filters</button></div>}
 
-        <div className="section-head"><h2>Fresh ideas</h2></div>
+        {!q && !favOnly && !doneOnly && !mineOnly && cat === "All" && !tag && !timeFilter && !difficulty && (<><div className="section-head"><h2>Fresh ideas</h2></div>
         <section className="grid">
           {data.ideas.map((i) => (
             <article key={i.id} className="card idea-card">
@@ -1533,7 +1540,7 @@ export default function Home() {
                 {i.sourceUrl && <a className="text-link" href={i.sourceUrl} target="_blank" rel="noreferrer">See the recipe <Icon name="external" /></a>}
               </div>
             </div></article>))}
-        </section>
+        </section></>)}
         </>)}
       </main>
       <InstallPrompt />
@@ -4713,7 +4720,7 @@ function PantrySheet({ data, me, recipes, updateMe, onClose, onOpen, backLabel }
       <div className="variant-row">{all.map(([ing, n]) => (
         <button key={ing} className={mine.includes(ing) ? "on" : ""} onClick={() => toggle(ing)}>
           {ing} <span style={{ opacity: .65 }}>{n}</span></button>))}</div>
-      <form onSubmit={(e) => { e.preventDefault(); if (custom.trim()) { toggle(cleanIngredient(custom)); setCustom(""); } }}
+      <form onSubmit={(e) => { e.preventDefault(); const ing = cleanIngredient(custom); if (ing && !mine.includes(ing)) toggle(ing); setCustom(""); }}
         className="pantry-add">
         <input type="text" value={custom} onChange={(e) => setCustom(e.target.value)} placeholder="Add ingredient…"
           aria-label="Add ingredient" />
@@ -5451,9 +5458,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
             </form>
             {emailStatus && <p className="import-status" role="status">{emailStatus}</p>}
             {emailConfigured === false && (
-              <p className="auth-note">Heads up: reset email is not set up yet
-                (RESEND_API_KEY is not set), so a saved email can log in but
-                cannot receive a reset link until then.</p>)}
+              <p className="auth-note">Heads up: password-reset email is not set up yet, so a saved email can log in but cannot receive a reset link until then.</p>)}
             <h3 className="settings-subhead">Change password</h3>
             <form className="auth-form" onSubmit={async (e) => {
               e.preventDefault();

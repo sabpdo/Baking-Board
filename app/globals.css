@@ -1511,7 +1511,7 @@ h1,h2,h3,.card h3,.reel-bottom h3,.dialog h3{overflow-wrap:break-word}
   .search-backdrop{padding:12px}
   .global-search{max-height:calc(100dvh - 24px)}
   .cookbook-foot .btn{flex:1}
-  .collection-new{flex-basis:100%;max-width:none}
+  .collection-new{flex-basis:100%;max-width:100%;box-sizing:border-box;padding:0 4px}
   .reel-actions .add-book-btn{padding:10px 15px}
 }
 @media(prefers-reduced-motion:reduce){.reel,.step-progress i{transition:none}}

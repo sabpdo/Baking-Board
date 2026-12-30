@@ -32,7 +32,7 @@ test("repeated items group into one line", () => {
     { amount: "100g", name: "granulated sugar" },
     { amount: "50g", name: "granulated sugar, divided" },
     { amount: "100g", name: "granulated sugar" },
-  ]), ["100g + 50g granulated sugar"]);
+  ]), ["250g granulated sugar"]);
 });
 
 test("names drop prep clauses and footnotes", () => {
