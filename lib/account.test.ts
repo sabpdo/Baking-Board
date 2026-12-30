@@ -66,3 +66,17 @@ test("a real on-device history adds data over the server copy", () => {
   assert.equal(localCopyAddsData(profile({ favs: [7] })), true);
   assert.equal(localCopyAddsData(profile()), false);
 });
+
+import { siblingHoldsMeaningfulData } from "./account.ts";
+test("merge prompt gate: p1 echo (1 shared rating) is not meaningful", () => {
+  const mine: any = { id: "sabrinado", name: "sabrinado", pantry: [], favs: [],
+    done: {}, ratings: { 5: { stars: 5, review: "" } }, photos: {},
+    imported: [{ id: 1798578015392, title: "X" }] };
+  const p1: any = { id: "p1", name: "Sabrina", pantry: [], favs: [], done: {},
+    ratings: { 5: { stars: 5, review: "" } }, photos: {}, imported: [] };
+  assert.equal(siblingHoldsMeaningfulData(p1, mine), false);
+  const rich: any = { ...p1, imported: [{ id: 7, title: "Y" }] };
+  assert.equal(siblingHoldsMeaningfulData(rich, mine), true);
+  const twoRatings: any = { ...p1, ratings: { 5: { stars: 5 }, 6: { stars: 4 }, 7: { stars: 4 } } };
+  assert.equal(siblingHoldsMeaningfulData(twoRatings, mine), true);
+});

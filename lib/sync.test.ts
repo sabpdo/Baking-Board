@@ -23,3 +23,52 @@ test("recipe_id columns hold Date.now() imported ids (no INT overflow aborting p
       `${t}.recipe_id widened to BIGINT`);
   assert.ok(1798578015392 > 2147483647, "the id from the live NeonDbError exceeds INT");
 });
+
+import { chunkItems, countsMatch, describeSyncFailure, MAX_CHUNK_BYTES,
+  scanPending, splitProfile } from "./sync.ts";
+const photo = (n: number) => "data:image/jpeg;base64," + "A".repeat(n);
+test("splitProfile slims every photo data URL out of the core", () => {
+  const big: any = { id: "sabrinado", name: "sabrinado", emoji: "", pantry: [],
+    favs: [1], done: { 1: "2026-12-01" },
+    ratings: { 1: { stars: 5, review: "x", photo: photo(1_400_000) } },
+    photos: { 1: [photo(1_500_000), "https://x/y.jpg"], 2: [photo(1_500_000)] },
+    imported: [{ id: 1798578015392, title: "T", imageUrl: photo(900_000) }],
+    avatarUrl: photo(400_000), deletedImportedIds: [] };
+  assert.ok(JSON.stringify(big).length > 4_500_000, "exceeds Vercel limit whole");
+  const { core, items } = splitProfile(big);
+  assert.ok(!JSON.stringify(core).includes("data:image"), "core has no data URLs");
+  assert.equal(core.avatarUrl, undefined);
+  assert.deepEqual(core.photos, { 1: ["https://x/y.jpg"] });
+  assert.equal(core.ratings[1].photo, undefined);
+  assert.equal(core.imported[0].imageUrl, null);
+  assert.deepEqual(items.map((i) => i.kind).sort(),
+    ["avatar", "bake", "bake", "importedImage", "rating"]);
+  const chunks = chunkItems(items);
+  assert.ok(chunks.length >= 2);
+  for (const c of chunks)
+    assert.ok(JSON.stringify({ mode: "chunk", items: c }).length < MAX_CHUNK_BYTES);
+  // Core ack counts exclude chunked photos; final counts are the full profile's.
+  assert.equal(profileCounts(core).photos, 1);
+  assert.equal(profileCounts(big).photos, 3);
+  assert.equal(countsMatch({ counts: profileCounts(big) }, big), true);
+});
+test("counts dedupe photos/imported like the DB primary keys", () => {
+  const dup: any = { ...p, photos: { 1: ["https://x/y.jpg", "https://x/y.jpg"] },
+    imported: [{ id: 9, title: "A" }, { id: 9, title: "A" }] };
+  assert.equal(profileCounts(dup).photos, 1);
+  assert.equal(profileCounts(dup).imported, 1);
+});
+test("scanPending finds queued saves for logged-out accounts", () => {
+  const raw = JSON.stringify({ profile: p, baseVersion: 1, queuedAt: "x", attempts: 2 });
+  const found = scanPending([[pendingKey("sabrinado"), raw], ["other", raw],
+    [pendingKey("p1"), "{bad"]]);
+  assert.equal(found.length, 1);
+  assert.equal(found[0].profile.name, "sabrinado");
+});
+test("failure banner text names the exact status", () => {
+  assert.match(describeSyncFailure("Save", 401), /HTTP 401.*not logged in/);
+  assert.match(describeSyncFailure("Save", 413), /HTTP 413.*too large/);
+  assert.match(describeSyncFailure("Photo upload 1 of 3", 500, "boom"),
+    /Photo upload 1 of 3 failed \(HTTP 500\)\. Server said: boom/);
+  assert.match(describeSyncFailure("Save", 0), /network error/);
+});

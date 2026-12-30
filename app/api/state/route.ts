@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { sessionBaker } from "@/lib/auth";
 import type { Profile } from "@/lib/types";
-import { profileCounts } from "@/lib/sync";
+import { photoAccepted, profileCounts, type PhotoItem } from "@/lib/sync";
 export const dynamic = "force-dynamic";
 
 /**
@@ -73,18 +73,116 @@ export async function GET(req: Request) {
   } catch (e) { return NextResponse.json({ configured: true, error: String(e), me: null, profiles: [] }, { status: 500 }); }
 }
 
+/** Every POST outcome is logged with payload bytes — a save that
+ *  fails silently (401/403 unlogged, or 413 at the edge never
+ *  reaching this function) is indistinguishable from no save. */
+const logSave = (event: string, fields: Record<string, unknown>) =>
+  console.info(JSON.stringify({ event, ...fields }));
+
+async function dbCounts(q: any, bakerId: string) {
+  const [done, imported, favs, ratings, photos] = await Promise.all([
+    q`SELECT count(*)::int AS n FROM bakes_done WHERE baker_id = ${bakerId}`,
+    q`SELECT count(*)::int AS n FROM imported_recipes WHERE baker_id = ${bakerId}`,
+    q`SELECT count(*)::int AS n FROM favorites WHERE baker_id = ${bakerId}`,
+    q`SELECT count(*)::int AS n FROM ratings WHERE baker_id = ${bakerId}`,
+    q`SELECT count(*)::int AS n FROM bake_photos WHERE baker_id = ${bakerId}`,
+  ]);
+  return { done: done[0].n, imported: imported[0].n, favs: favs[0].n,
+    ratings: ratings[0].n, photos: photos[0].n };
+}
+
+/** Photo chunk: appends/replaces only the pieces the slim core
+ *  left out. Idempotent (bake photos dedupe on retry) and pinned
+ *  to the sync version the core save created, so a stale tab's
+ *  chunks can never land on a newer profile. Does not bump the
+ *  version: core + chunks are one logical save. */
+async function saveChunk(me: { id: string }, body: any, bytes: number) {
+  const items: PhotoItem[] = Array.isArray(body.items) ? body.items.slice(0, 200) : [];
+  await ensureSchema();
+  const q = sql();
+  const prevRow = (await q`SELECT data FROM baker_extras WHERE baker_id = ${me.id}`)[0]?.data ?? {};
+  const currentVersion = Number.isFinite(prevRow.syncVersion) ? prevRow.syncVersion : 0;
+  if (body.expectVersion !== currentVersion) {
+    logSave("profile_chunk_conflict", { baker: me.id, bytes,
+      expectVersion: body.expectVersion ?? null, currentVersion });
+    return NextResponse.json({ error: "Your account changed in another tab. Merging before saving.",
+      syncVersion: currentVersion }, { status: 409 });
+  }
+  const queries: any[] = [];
+  let applied = 0;
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    if (item.kind === "bake" && Number.isFinite(item.recipeId) &&
+        photoAccepted(me.id, Number(item.recipeId), item.url)) {
+      queries.push(q`INSERT INTO bake_photos (baker_id, recipe_id, url)
+        SELECT ${me.id}, ${Number(item.recipeId)}, ${item.url}
+        WHERE NOT EXISTS (SELECT 1 FROM bake_photos
+          WHERE baker_id = ${me.id} AND recipe_id = ${Number(item.recipeId)}
+            AND url = ${item.url})`);
+      applied++;
+    } else if (item.kind === "rating" && Number.isFinite(item.recipeId) &&
+        photoAccepted(me.id, Number(item.recipeId), item.url)) {
+      queries.push(q`UPDATE ratings SET photo = ${item.url}
+        WHERE baker_id = ${me.id} AND recipe_id = ${Number(item.recipeId)}`);
+      applied++;
+    } else if (item.kind === "avatar" && typeof item.url === "string" &&
+        item.url.length < 600_000 &&
+        /^data:image\/(jpeg|png|webp);base64,/.test(item.url)) {
+      queries.push(q`UPDATE bakers SET avatar_url = ${item.url} WHERE id = ${me.id}`);
+      applied++;
+    } else if (item.kind === "importedImage" && Number.isFinite(item.recipeId) &&
+        typeof item.url === "string" && item.url.length < 2_000_000) {
+      queries.push(q`UPDATE imported_recipes
+        SET recipe = jsonb_set(recipe, '{imageUrl}', to_jsonb(${item.url}::text))
+        WHERE baker_id = ${me.id} AND recipe_id = ${Number(item.recipeId)}`);
+      applied++;
+    } else if (item.kind === "importedRecipe" && item.recipe &&
+        Number.isFinite(item.recipe.id) && item.recipe.title) {
+      queries.push(q`INSERT INTO imported_recipes VALUES (${me.id}, ${item.recipe.id},
+        ${JSON.stringify(item.recipe)}::jsonb)
+        ON CONFLICT (baker_id, recipe_id) DO UPDATE SET recipe = EXCLUDED.recipe`);
+      applied++;
+    }
+  }
+  try { if (queries.length) await q.transaction(queries); } catch (e) {
+    logSave("profile_chunk_failed", { baker: me.id, bytes, items: items.length,
+      error: String(e).slice(0, 300) });
+    return NextResponse.json({ error: "Photo upload failed on the server. Your changes are queued on this device and will retry." }, { status: 500 });
+  }
+  const counts = await dbCounts(q, me.id);
+  logSave("profile_chunk_saved", { baker: me.id, bytes, items: items.length,
+    applied, syncVersion: currentVersion, counts });
+  return NextResponse.json({ configured: true, saved: me.id,
+    syncVersion: currentVersion, counts, applied });
+}
+
 export async function POST(req: Request) {
-  if (!dbConfigured()) return NextResponse.json({ configured: false }, { status: 503 });
+  const raw = await req.text().catch(() => "");
+  const bytes = Buffer.byteLength(raw);
+  if (!dbConfigured()) {
+    logSave("profile_save_rejected", { status: 503, bytes, reason: "db_not_configured" });
+    return NextResponse.json({ configured: false }, { status: 503 });
+  }
   const me = await sessionBaker(req);
-  if (!me) return NextResponse.json({ error: "Log in to save your pantry and favorites." }, { status: 401 });
-  const body = await req.json().catch(() => ({}));
+  if (!me) {
+    logSave("profile_save_rejected", { status: 401, bytes, reason: "no_session" });
+    return NextResponse.json({ error: "Log in to save your pantry and favorites." }, { status: 401 });
+  }
+  let body: any;
+  try { body = JSON.parse(raw || "{}"); } catch {
+    logSave("profile_save_rejected", { status: 400, bytes, baker: me.id, reason: "bad_json" });
+    return NextResponse.json({ error: "That save was not readable JSON." }, { status: 400 });
+  }
+  if (body.mode === "chunk") return saveChunk(me, body, bytes);
   // Accept the current { profile } shape; tolerate the old { profiles }
   // shape by picking out only the caller's own entry.
   const p: Profile | undefined = body.profile
     ?? (Array.isArray(body.profiles) ? body.profiles.find((x: Profile) => x?.id === me.id) : undefined);
-  if (!p || p.id !== me.id)
+  if (!p || p.id !== me.id) {
+    logSave("profile_save_rejected", { status: 403, bytes, baker: me.id,
+      profileId: p?.id ?? null, reason: "not_own_profile" });
     return NextResponse.json({ error: "You can only save your own profile." }, { status: 403 });
-
+  }
   await ensureSchema();
   const q = sql();
   const prevRow = (await q`SELECT data FROM baker_extras WHERE baker_id = ${me.id}`)[0]?.data ?? {};
@@ -92,7 +190,7 @@ export async function POST(req: Request) {
   // Optimistic concurrency: a stale tab/device must merge, never
   // whole-profile replace a newer server copy (the 20 vs 0/1 bug).
   if (typeof body.baseVersion === "number" && body.baseVersion !== currentVersion) {
-    console.warn(JSON.stringify({ event: "profile_save_conflict", baker: me.id, baseVersion: body.baseVersion, currentVersion }));
+    logSave("profile_save_conflict", { baker: me.id, bytes, baseVersion: body.baseVersion, currentVersion });
     return NextResponse.json({ error: "Your account changed in another tab. Merging before saving.", syncVersion: currentVersion }, { status: 409 });
   }
   const nextVersion = currentVersion + 1;
@@ -133,8 +231,7 @@ export async function POST(req: Request) {
     if (r && r.stars >= 1 && r.stars <= 5)
       queries.push(q`INSERT INTO ratings (baker_id, recipe_id, stars, review, photo)
         VALUES (${me.id}, ${Number(id)}, ${Math.round(r.stars)}, ${String(r.review ?? "").slice(0, 4000)},
-          ${typeof r.photo === "string" && r.photo.length < 2_000_000
-            && !(me.id === "p1" && Number(id) === 5 && r.photo.length === 139571) ? r.photo : null})
+          ${photoAccepted(me.id, Number(id), r.photo) ? r.photo : null})
         ON CONFLICT DO NOTHING`);
   const deletedIds = new Set((Array.isArray(p.deletedImportedIds)
     ? p.deletedImportedIds : []).filter((n: any) => Number.isFinite(n)).map(Number));
@@ -142,11 +239,10 @@ export async function POST(req: Request) {
     if (r && Number.isFinite(r.id) && r.title && !deletedIds.has(Number(r.id)))
       queries.push(q`INSERT INTO imported_recipes VALUES (${me.id}, ${r.id}, ${JSON.stringify(r)}::jsonb) ON CONFLICT DO NOTHING`);
   for (const [id, urls] of Object.entries(p.photos ?? {}).slice(0, 500))
-    for (const url of (urls ?? []).slice(0, 20))
-      // Privacy cleanup: the deleted floor-plan upload must never be
-      // re-saved from a stale on-device profile copy.
-      if (typeof url === "string" && url.length < 2_000_000
-        && !(me.id === "p1" && Number(id) === 5 && url.length === 139571))
+    // Deduped: counts ack unique photos, and the deleted floor-plan
+    // upload must never be re-saved from a stale on-device copy.
+    for (const url of [...new Set(urls ?? [])].slice(0, 20))
+      if (photoAccepted(me.id, Number(id), url))
         queries.push(q`INSERT INTO bake_photos (baker_id, recipe_id, url) VALUES (${me.id}, ${Number(id)}, ${url})`);
   // Deleted-upload tombstones: an older client that does not send the
   // field must not wipe them (its stale copy would resurrect uploads).
@@ -172,10 +268,10 @@ export async function POST(req: Request) {
   queries.push(q`INSERT INTO baker_extras (baker_id, data) VALUES (${me.id}, ${JSON.stringify(extras)}::jsonb)
     ON CONFLICT (baker_id) DO UPDATE SET data = EXCLUDED.data`);
   try { await q.transaction(queries); } catch (e) {
-    console.error(JSON.stringify({ event: "profile_save_failed", baker: me.id, error: String(e).slice(0, 300) }));
+    logSave("profile_save_failed", { baker: me.id, bytes, error: String(e).slice(0, 300) });
     return NextResponse.json({ error: "Save failed on the server. Your changes are queued on this device and will retry." }, { status: 500 });
   }
   const counts = profileCounts(p);
-  console.info(JSON.stringify({ event: "profile_saved", baker: me.id, syncVersion: nextVersion, counts }));
+  logSave("profile_saved", { baker: me.id, bytes, mode: body.mode ?? "full", syncVersion: nextVersion, counts });
   return NextResponse.json({ configured: true, saved: me.id, syncVersion: nextVersion, counts });
 }

@@ -22,13 +22,15 @@ import { componentOfIngredientLine, parsePastedRecipe as parsePasted } from "@/l
 import { groupVersions, sameItem, versionKey } from "@/lib/versions";
 import { groupMethodSteps } from "@/lib/import-sections";
 import { localCopyAddsData, normalizeEmail, sameBakerName,
-  welcomeGreeting } from "@/lib/account";
+  siblingHoldsMeaningfulData, welcomeGreeting } from "@/lib/account";
 import { toolsForRecipe } from "@/lib/recipe-tools";
 import { COMMON_TOOLS, toolStatus } from "@/lib/pantry-tools";
 import { deleteOwnRecipe, isOwnRecipe } from "@/lib/own-recipes";
 import { existingQueueStatus, parseQueueDeepLink,
   stripQueueParams } from "@/lib/deep-link-queue";
-import { ackMatches, parsePending, pendingKey, retryDelayMs } from "@/lib/sync";
+import { ackMatches, chunkItems, countsMatch, describeSyncFailure,
+  MAX_CHUNK_BYTES, parsePending, pendingKey, retryDelayMs, scanPending,
+  splitProfile } from "@/lib/sync";
 
 /** Missing-field highlights for import review / recipe editing.
  *  Derived from the current draft, so filling a field clears it.
@@ -239,6 +241,16 @@ const readPending = (id: string) => {
   try { return parsePending(localStorage.getItem(pendingKey(id)), id); }
   catch { return null; }
 };
+/** Queued saves for ANY account on this device. A pending entry
+ *  whose account is logged out used to be invisible (the banner
+ *  required loggedIn), so the tab holding the only copy of the
+ *  history looked synced. */
+const scanAllPending = () => {
+  try {
+    return scanPending(Object.keys(localStorage)
+      .map((k) => [k, localStorage.getItem(k)] as [string, string | null]));
+  } catch { return []; }
+};
 /** Delete one of my own added recipes (uploaded, or imported through
  *  the extractor queue) from my profile, tombstone included. See
  *  lib/own-recipes. Only ever applied to the logged-in baker's own
@@ -353,7 +365,12 @@ export default function Home() {
   // its local counts (Made 20, Your uploaded 20) while every fresh
   // tab read the older server copy (Made 0, 1 upload), with nothing
   // saying why. Surface it and keep retrying instead.
-  const [syncError, setSyncError] = useState(false);
+  // Exact sync status for the banner (HTTP status + server error),
+  // never a generic "could not save".
+  const [syncErrorMsg, setSyncErrorMsg] = useState<string | null>(null);
+  // Queued changes on this device for an account that is not the
+  // logged-in one (or logged out entirely): name to log in as.
+  const [pendingOther, setPendingOther] = useState<string | null>(null);
   const [syncNonce, setSyncNonce] = useState(0);
   const [splitNoteDismissed, setSplitNoteDismissed] = useState(false);
   // Sync baseline: JSON of my profile as last known on the server.
@@ -434,7 +451,10 @@ export default function Home() {
           syncedRef.current = serverMine ? JSON.stringify(serverMine) : null;
           syncVersionRef.current = serverMine?.syncVersion ?? 0;
           const pending = s.me ? readPending(s.me.id) : null;
-          if (pending) setSyncError(true);
+          if (pending) setSyncErrorMsg(
+            "Queued changes on this device have not synced yet — retrying automatically. Do not clear browser data.");
+          const other = scanAllPending().find((p) => p.profile.id !== s.me?.id);
+          setPendingOther(other ? other.profile.name : null);
           setDb((prev) => {
             if (!prev) return prev;
             const merged = serverProfiles.map((sp) => {
@@ -625,44 +645,110 @@ export default function Home() {
     const mine = db.profiles.find((p) => p.id === meId);
     if (!mine) return;
     const raw = JSON.stringify(mine);
-    if (raw === syncedRef.current) { setSyncError(false); return; }
+    if (raw === syncedRef.current) {
+      setSyncErrorMsg(null);
+      // Server already holds exactly this profile (e.g. a queued
+      // save landed before a reload): the queue entry is done.
+      try { localStorage.removeItem(pendingKey(meId)); } catch { /* noop */ }
+      return;
+    }
     // Queue BEFORE sending: closing/offline/crash cannot lose it.
     // Cleared only on a verified server ack (account+version+counts).
-    const baseVersion = syncVersionRef.current;
-    try { localStorage.setItem(pendingKey(meId), JSON.stringify(
-      { profile: mine, baseVersion, queuedAt: new Date().toISOString(),
-        attempts: saveAttemptsRef.current })); } catch { /* banner below */ }
+    let baseVersion = syncVersionRef.current;
+    const queuePending = () => {
+      try { localStorage.setItem(pendingKey(meId), JSON.stringify(
+        { profile: mine, baseVersion, queuedAt: new Date().toISOString(),
+          attempts: saveAttemptsRef.current })); }
+      catch { setSyncErrorMsg("This device could not store the queued save (storage full). Keep this tab open and delete some bake photos."); }
+    };
+    queuePending();
     let saving = false;
+    const fail = (step: string, status: number, serverError?: string) => {
+      saveAttemptsRef.current += 1;
+      setSyncErrorMsg(describeSyncFailure(step, status, serverError));
+    };
+    const post = async (body: unknown, keepalive: boolean) => {
+      const text = JSON.stringify(body);
+      // Browsers cap keepalive bodies at ~64KB; a bigger keepalive
+      // fetch fails outright, so only small saves use it.
+      const r = await fetch("/api/state", { method: "POST",
+        keepalive: keepalive && text.length < 60_000,
+        headers: { "content-type": "application/json" }, body: text });
+      const ack = await r.json().catch(() => ({} as any));
+      return { r, ack };
+    };
+    const mergeConflict = async (ack: any) => {
+      // Another tab/device saved first: union-merge server truth
+      // with this tab's edits (tombstones respected in mergeProfile),
+      // then the effect re-saves the union. The richer tab wins;
+      // nothing downgrades to the poorer copy.
+      const s = await (await fetch("/api/state", { cache: "no-store" })).json();
+      const serverMine = (s.profiles as Profile[] | undefined)?.find((sp) => sp.id === meId);
+      if (serverMine) {
+        syncedRef.current = JSON.stringify(serverMine);
+        syncVersionRef.current = serverMine.syncVersion ?? ack.syncVersion ?? baseVersion;
+        setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) =>
+          p.id === meId ? mergeProfile(serverMine, mine) : p) }));
+      }
+      setSyncErrorMsg(describeSyncFailure("Save", 409, ack.error));
+    };
+    const succeed = (version: number) => {
+      syncedRef.current = raw; syncVersionRef.current = version;
+      saveAttemptsRef.current = 0; setSyncErrorMsg(null);
+      try { const q = readPending(meId);
+        if (q && JSON.stringify(q.profile) === raw)
+          localStorage.removeItem(pendingKey(meId)); } catch { /* noop */ }
+    };
     const save = async (keepalive = false) => {
       if (saving || raw === syncedRef.current) return;
       saving = true;
       try {
-        const r = await fetch("/api/state", { method: "POST", keepalive,
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ profile: mine, baseVersion }) });
-        const ack = await r.json().catch(() => ({}));
-        if (r.status === 409) {
-          // Another tab/device saved first: merge server truth with
-          // this tab's edits, then the effect re-saves the union.
-          const s = await (await fetch("/api/state", { cache: "no-store" })).json();
-          const serverMine = (s.profiles as Profile[] | undefined)?.find((sp) => sp.id === meId);
-          if (serverMine) {
-            syncedRef.current = JSON.stringify(serverMine);
-            syncVersionRef.current = serverMine.syncVersion ?? ack.syncVersion ?? baseVersion;
-            setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) =>
-              p.id === meId ? mergeProfile(serverMine, mine) : p) }));
-          }
-          setSyncError(true); return;
+        if (raw.length <= MAX_CHUNK_BYTES) {
+          const { r, ack } = await post({ profile: mine, baseVersion }, keepalive);
+          if (r.status === 409) { await mergeConflict(ack); return; }
+          if (r.ok && ackMatches(ack, mine, baseVersion)) succeed(ack.syncVersion);
+          else fail("Save", r.status, ack.error ??
+            (r.ok ? "The server acknowledgement did not match this tab's counts." : undefined));
+          return;
         }
-        if (r.ok && ackMatches(ack, mine, baseVersion)) {
-          syncedRef.current = raw; syncVersionRef.current = ack.syncVersion;
-          saveAttemptsRef.current = 0; setSyncError(false);
-          try { const q = readPending(meId);
-            if (q && JSON.stringify(q.profile) === raw)
-              localStorage.removeItem(pendingKey(meId)); } catch { /* noop */ }
-        } else { saveAttemptsRef.current += 1; setSyncError(true); }
-      } catch { saveAttemptsRef.current += 1; setSyncError(true); }
-      finally { saving = false; }
+        // Oversized (photo data URLs): slim core first, verified by
+        // its own ack, then photos in chunks under the limit, each
+        // acked. A single whole-profile POST this big is rejected
+        // 413 at Vercel's edge and never reaches the server.
+        const { core, items } = splitProfile(mine);
+        const chunks = chunkItems(items);
+        const coreRes = await post(
+          { mode: "core", profile: core, baseVersion }, keepalive);
+        if (coreRes.r.status === 409) { await mergeConflict(coreRes.ack); return; }
+        if (!coreRes.r.ok || !ackMatches(coreRes.ack, core, baseVersion)) {
+          fail("Save (core profile)", coreRes.r.status, coreRes.ack.error ??
+            (coreRes.r.ok ? "The server acknowledgement did not match the core counts." : undefined));
+          return;
+        }
+        // Core landed: rebase the queue entry so a reload retries
+        // from the new version instead of conflicting with itself.
+        baseVersion = coreRes.ack.syncVersion;
+        syncVersionRef.current = baseVersion;
+        queuePending();
+        setSyncErrorMsg(`Core profile saved. Uploading photos in ${chunks.length} chunk${chunks.length === 1 ? "" : "s"}…`);
+        let lastAck: any = coreRes.ack;
+        for (let i = 0; i < chunks.length; i++) {
+          const { r, ack } = await post({ mode: "chunk",
+            expectVersion: baseVersion, items: chunks[i] }, false);
+          if (r.status === 409) { await mergeConflict(ack); return; }
+          if (!r.ok || ack.saved !== meId || ack.applied !== chunks[i].length) {
+            fail(`Photo upload ${i + 1} of ${chunks.length}`, r.status,
+              ack.error ?? (r.ok ? "The server did not confirm every photo in this chunk." : undefined));
+            return;
+          }
+          lastAck = ack;
+        }
+        if (countsMatch(lastAck, mine)) succeed(baseVersion);
+        else fail("Save", 200,
+          "The server counts after uploading photos do not match this tab yet.");
+      } catch (e) {
+        fail("Save", 0, e instanceof Error ? e.message : undefined);
+      } finally { saving = false; }
     };
     const t = setTimeout(() => { void save(); }, 800);
     const retry = setInterval(() => { void save(); }, retryDelayMs(saveAttemptsRef.current));
@@ -822,7 +908,11 @@ export default function Home() {
         const serverMine = (s.profiles as Profile[]).find((sp) => sp.id === id);
         syncedRef.current = serverMine ? JSON.stringify(serverMine) : null;
         syncVersionRef.current = serverMine?.syncVersion ?? 0;
-        const pending = readPending(id); if (pending) setSyncError(true);
+        const pending = readPending(id);
+        if (pending) setSyncErrorMsg(
+          "Queued changes on this device have not synced yet — retrying automatically. Do not clear browser data.");
+        setPendingOther(scanAllPending()
+          .find((p) => p.profile.id !== id)?.profile.name ?? null);
         setDb((prev) => {
           if (!prev) return prev;
           const all = [
@@ -844,6 +934,8 @@ export default function Home() {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ action: "logout" }) }); } catch { /* cookie expires anyway */ } }
     setLoggedIn(false); setMeId(null); syncedRef.current = null; setSheet(null);
+    setSyncErrorMsg(null);
+    setPendingOther(scanAllPending()[0]?.profile.name ?? null);
     setFavOnly(false); setDoneOnly(false); setMineOnly(false);
     try { localStorage.setItem(SESSION_KEY, "out"); } catch { /* noop */ }
     // Clear my private data from this device; the account keeps it all.
@@ -948,8 +1040,14 @@ export default function Home() {
   // says so, without showing the other account's private numbers.
   // Dismissal is per account pair on this device; merging the
   // accounts also dismisses it (see the profile merge form).
-  const splitSiblingId = loggedIn && cloud && db && me ? db.profiles.find((p) =>
-    p.id !== me.id && sameBakerName(p.name, me.name))?.id : undefined;
+  // Gate on the sibling actually holding history mine lacks (p1
+  // holds one shared rating — an echo, not a split identity), and
+  // never while a local sync is pending: then the richer local
+  // same-account history is the issue, and the sync banner (not a
+  // password merge) is the fix.
+  const splitSiblingId = loggedIn && cloud && db && me && !syncErrorMsg && !pendingOther
+    ? db.profiles.find((p) => p.id !== me.id && sameBakerName(p.name, me.name)
+        && siblingHoldsMeaningfulData(p, me))?.id : undefined;
   const splitNoteKey = splitSiblingId && me
     ? `bakingSplitNoteDismissed:${me.id}:${splitSiblingId}` : "";
   useEffect(() => {
@@ -1020,8 +1118,8 @@ export default function Home() {
   const favCount = loggedIn ? groupCount("fav", (r) => me.favs.includes(r.id)) : 0;
   const madeCount = loggedIn ? groupCount("done", (r) => Boolean(me.done[r.id])) : 0;
   const uploadedCount = loggedIn ? groupCount("mine", (r) => myUploadedIds.has(r.id)) : 0;
-  const splitSibling = loggedIn && cloud ? db.profiles.find((p) =>
-    p.id !== me.id && sameBakerName(p.name, me.name)) : undefined;
+  const splitSibling = splitSiblingId
+    ? db.profiles.find((p) => p.id === splitSiblingId) : undefined;
   const groupedFilterCount =
     (cat !== "All" ? 1 : 0) + (timeFilter ? 1 : 0) + (difficulty ? 1 : 0) + (tag ? 1 : 0);
   const clearGroupedFilters = () => {
@@ -1177,12 +1275,18 @@ export default function Home() {
             <button onClick={openManualTimer}><Icon name="clock" /> Timer</button>
           </nav>
         </div>}
-        {loggedIn && syncError && (
+        {syncErrorMsg && (
           <p className="account-split-note" role="status">
-            This tab could not save your latest changes to your account
-            yet, so its counts may differ from other tabs. It keeps
-            retrying — your changes are queued on this device.
+            {syncErrorMsg} Counts in this tab may differ from other
+            tabs until it syncs. Do not clear browser data.
             <button onClick={() => setSyncNonce((n) => n + 1)}>Retry now</button>
+          </p>)}
+        {pendingOther && (
+          <p className="account-split-note" role="status">
+            Queued changes on this device for {pendingOther} have not
+            synced. Log in as {pendingOther} on this device to sync
+            them — do not clear browser data.
+            <button onClick={() => setSheet("profile")}>Log in</button>
           </p>)}
         {splitSibling && !splitNoteDismissed &&
           (view === "recipes" || view === "techniques") && (
@@ -4786,7 +4890,8 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
   // Another account with a matching name likely holds this baker's
   // history (split identity) — offer the password-proved merge.
   const sibling = loggedIn ? db.profiles.find((p) =>
-    p.id !== me.id && sameBakerName(p.name, me.name)) : undefined;
+    p.id !== me.id && sameBakerName(p.name, me.name)
+    && siblingHoldsMeaningfulData(p, me)) : undefined;
   const setAvatar = (avatarUrl: string | null) => {
     setDb({ ...db, profiles: db.profiles.map((p) =>
       p.id === me.id ? { ...p, avatarUrl } : p) });

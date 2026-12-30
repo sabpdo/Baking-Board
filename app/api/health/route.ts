@@ -12,5 +12,5 @@ export async function GET() {
     // Whether password-reset email can be sent (RESEND_API_KEY set).
     // Boolean only — never the value.
     emailConfigured: Boolean(process.env.RESEND_API_KEY),
-    spoonacularConfigured: Boolean(process.env.SPOONACULAR_API_KEY), profileSync: "versioned-ack-v1" });
+    spoonacularConfigured: Boolean(process.env.SPOONACULAR_API_KEY), profileSync: "chunked-ack-v2" });
 }

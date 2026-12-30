@@ -1,42 +1,180 @@
-import type { Profile } from "./types.ts";
+import type { Profile, Recipe } from "./types.ts";
 
 /** Durable profile-sync contract.
  * Server is source of truth. A local edit is not "saved" until the
  * server acknowledges the exact account, a newer sync version, and
  * the counts it stored. Until then the edit stays in an on-device
- * pending queue and is retried (online/focus/timer/manual). */
+ * pending queue and is retried (online/focus/timer/manual).
+ *
+ * Chunked saves (Dec 29, 2026): a whole-profile POST carrying bake
+ * photo data URLs (up to 2MB each) + rating photos + avatar can
+ * exceed Vercel's 4.5MB function payload limit, so the request is
+ * rejected with 413 at the edge and never reaches the function —
+ * no server log, no save, retrying forever. Payloads over
+ * MAX_CHUNK_BYTES therefore save in pieces: a slim core profile
+ * (no photo data URLs) first, verified by its own ack, then the
+ * photos in chunks under the limit, each acked. The pending queue
+ * entry is cleared only after the final chunk ack's counts match
+ * the full local profile. */
 export interface ProfileCounts { done: number; imported: number; favs: number; ratings: number; photos: number }
-export interface SaveAck { saved?: unknown; syncVersion?: unknown; counts?: Partial<ProfileCounts> }
+export interface SaveAck { saved?: unknown; syncVersion?: unknown; counts?: Partial<ProfileCounts>; applied?: unknown }
+/** One oversized piece moved out of the core profile into a chunk. */
+export type PhotoItem =
+  | { kind: "bake" | "rating" | "importedImage"; recipeId: number; url: string }
+  | { kind: "avatar"; url: string }
+  | { kind: "importedRecipe"; recipe: Recipe };
 export interface PendingSave { profile: Profile; baseVersion: number; queuedAt: string; attempts: number }
+
+/** Stay well under Vercel's 4.5MB function payload ceiling. */
+export const MAX_CHUNK_BYTES = 2_800_000;
+export const isDataUrl = (u: unknown): u is string =>
+  typeof u === "string" && u.startsWith("data:");
+/** Server-side photo acceptance, mirrored: strings under 2MB, minus
+ *  the deleted floor-plan upload that must never be re-saved. */
+export const photoAccepted = (bakerId: string, recipeId: number, u: unknown): u is string =>
+  typeof u === "string" && u.length < 2_000_000 &&
+  !(bakerId === "p1" && recipeId === 5 && u.length === 139571);
 
 export function profileCounts(p: Profile): ProfileCounts {
   const deleted = new Set((p.deletedImportedIds ?? []).filter(Number.isFinite).map(Number));
   return {
     done: Object.entries(p.done ?? {}).slice(0, 2000)
       .filter(([, at]) => /^\d{4}-\d{2}-\d{2}/.test(String(at))).length,
-    imported: (p.imported ?? []).slice(0, 500)
-      .filter((r) => r && Number.isFinite(r.id) && r.title && !deleted.has(Number(r.id))).length,
+    // Unique by id: the DB primary key dedupes, so counts must too
+    // or a duplicated local entry could never ack.
+    imported: new Set((p.imported ?? []).slice(0, 500)
+      .filter((r) => r && Number.isFinite(r.id) && r.title && !deleted.has(Number(r.id)))
+      .map((r) => Number(r.id))).size,
     favs: new Set((p.favs ?? []).slice(0, 2000).filter(Number.isFinite).map(Number)).size,
     ratings: Object.values(p.ratings ?? {}).slice(0, 2000)
       .filter((r) => r && r.stars >= 1 && r.stars <= 5).length,
-    photos: Object.values(p.photos ?? {}).slice(0, 500)
-      .reduce((n, urls) => n + (urls ?? []).slice(0, 20)
-        .filter((u) => typeof u === "string" && u.length < 2_000_000).length, 0),
+    // Unique per recipe: chunk uploads dedupe server-side.
+    photos: Object.entries(p.photos ?? {}).slice(0, 500)
+      .reduce((n, [id, urls]) => n + new Set((urls ?? []).slice(0, 20)
+        .filter((u) => photoAccepted(p.id, Number(id), u))).size, 0),
   };
 }
-export function ackMatches(ack: SaveAck, profile: Profile, baseVersion: number): boolean {
-  if (ack.saved !== profile.id) return false;
-  if (typeof ack.syncVersion !== "number" || ack.syncVersion <= baseVersion) return false;
+export function countsMatch(ack: SaveAck, profile: Profile): boolean {
   const want = profileCounts(profile);
   return (Object.keys(want) as (keyof ProfileCounts)[])
     .every((k) => ack.counts?.[k] === want[k]);
 }
+export function ackMatches(ack: SaveAck, profile: Profile, baseVersion: number): boolean {
+  if (ack.saved !== profile.id) return false;
+  if (typeof ack.syncVersion !== "number" || ack.syncVersion <= baseVersion) return false;
+  return countsMatch(ack, profile);
+}
+
+/** Split a profile into a slim core (no photo data URLs anywhere:
+ *  bake photos, rating photos, avatar, imported-recipe images) and
+ *  the photo items to upload in chunks after the core ack. If the
+ *  core is still oversized (huge imported recipe text), whole
+ *  imported recipes move into chunks too, largest first. Non-data
+ *  (https) photo URLs stay in the core: they are tiny. */
+export function splitProfile(p: Profile): { core: Profile; items: PhotoItem[] } {
+  const items: PhotoItem[] = [];
+  const photos: Profile["photos"] = {};
+  for (const [id, urls] of Object.entries(p.photos ?? {})) {
+    photos[Number(id)] = [];
+    for (const u of urls ?? []) {
+      if (isDataUrl(u)) {
+        if (photoAccepted(p.id, Number(id), u))
+          items.push({ kind: "bake", recipeId: Number(id), url: u });
+      } else if (typeof u === "string") photos[Number(id)].push(u);
+    }
+    if (!photos[Number(id)].length) delete photos[Number(id)];
+  }
+  const ratings: Profile["ratings"] = {};
+  for (const [id, r] of Object.entries(p.ratings ?? {})) {
+    if (!r) continue;
+    const { photo, ...rest } = r;
+    ratings[Number(id)] = isDataUrl(photo) ? rest
+      : photo === undefined ? r : { ...rest, photo };
+    if (isDataUrl(photo) && r.stars >= 1 && r.stars <= 5 &&
+        photoAccepted(p.id, Number(id), photo))
+      items.push({ kind: "rating", recipeId: Number(id), url: photo });
+  }
+  let avatarUrl = p.avatarUrl;
+  if (isDataUrl(avatarUrl)) {
+    // Core omits the field, which the server reads as "leave the
+    // stored photo untouched" until the avatar chunk lands.
+    if (avatarUrl.length < 600_000 &&
+        /^data:image\/(jpeg|png|webp);base64,/.test(avatarUrl))
+      items.push({ kind: "avatar", url: avatarUrl });
+    avatarUrl = undefined;
+  }
+  let imported = (p.imported ?? []).map((r) => {
+    if (r && isDataUrl(r.imageUrl)) {
+      if (r.imageUrl.length < 2_000_000)
+        items.push({ kind: "importedImage", recipeId: Number(r.id), url: r.imageUrl });
+      return { ...r, imageUrl: null };
+    }
+    return r;
+  });
+  const core: Profile = { ...p, photos, ratings, avatarUrl, imported };
+  // Still too big: move whole imported recipes into chunks.
+  while (JSON.stringify(core).length > MAX_CHUNK_BYTES && imported.length) {
+    const biggest = [...imported].sort((a, b) =>
+      JSON.stringify(b).length - JSON.stringify(a).length)[0];
+    imported = imported.filter((r) => r !== biggest);
+    core.imported = imported;
+    items.push({ kind: "importedRecipe", recipe: biggest });
+  }
+  return { core, items };
+}
+
+/** Pack photo items into chunks whose JSON stays under the limit.
+ *  A single item larger than the limit (impossible for accepted
+ *  photos, which cap at 2MB) would travel alone. */
+export function chunkItems(items: PhotoItem[],
+    limit = MAX_CHUNK_BYTES): PhotoItem[][] {
+  const chunks: PhotoItem[][] = [];
+  let cur: PhotoItem[] = [], size = 0;
+  for (const item of items) {
+    const n = JSON.stringify(item).length + 1;
+    if (cur.length && size + n > limit) { chunks.push(cur); cur = []; size = 0; }
+    cur.push(item); size += n;
+  }
+  if (cur.length) chunks.push(cur);
+  return chunks;
+}
+
 export const pendingKey = (id: string) => `bakingPendingSaveV1:${id}`;
+export const PENDING_PREFIX = "bakingPendingSaveV1:";
 export function parsePending(raw: string | null, id: string): PendingSave | null {
   try {
     const v = JSON.parse(raw ?? "null") as PendingSave | null;
     return v?.profile?.id === id && typeof v.baseVersion === "number" ? v : null;
   } catch { return null; }
+}
+/** Every queued save on this device, any account — a pending entry
+ *  whose account is not logged in must still surface (it used to be
+ *  invisible, so a logged-out tab looked synced while holding the
+ *  only copy of 20 bakes). */
+export function scanPending(entries: [string, string | null][]): PendingSave[] {
+  const out: PendingSave[] = [];
+  for (const [key, raw] of entries) {
+    if (!key.startsWith(PENDING_PREFIX)) continue;
+    const p = parsePending(raw, key.slice(PENDING_PREFIX.length));
+    if (p) out.push(p);
+  }
+  return out;
+}
+/** Exact failure for the banner — never a generic "could not save". */
+export function describeSyncFailure(step: string, status: number,
+    serverError?: string): string {
+  const detail = serverError ? ` Server said: ${serverError}` : "";
+  if (status === 401)
+    return `${step} failed (HTTP 401): this tab is not logged in, so nothing was saved.${detail} Log in and it will retry automatically.`;
+  if (status === 403)
+    return `${step} failed (HTTP 403): the server refused this profile.${detail}`;
+  if (status === 413)
+    return `${step} failed (HTTP 413): the save was too large for the server to accept.${detail}`;
+  if (status === 409)
+    return `${step} hit a newer copy on the server (HTTP 409); merging and retrying.${detail}`;
+  if (status === 0)
+    return `${step} could not reach the server (network error).${detail} It keeps retrying; your changes are queued on this device.`;
+  return `${step} failed (HTTP ${status}).${detail} It keeps retrying; your changes are queued on this device.`;
 }
 /** Exponential-ish retry cadence, capped; never gives up silently. */
 export const retryDelayMs = (attempts: number) =>

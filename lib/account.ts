@@ -73,3 +73,29 @@ export function welcomeGreeting(username: string): string {
   const name = username.trim();
   return name ? `Welcome back, ${name}` : "Welcome back";
 }
+
+/** Should the merge-accounts prompt show for a same-name sibling?
+ *  Only when the sibling actually holds meaningful history this
+ *  account lacks. The p1 "Sabrina" profile holds a single rating
+ *  (recipe 5, which sabrinado also has) and nothing else, yet every
+ *  tab showed "merge Sabrina" — a false prompt that pointed at the
+ *  wrong fix while the real issue was unsynced local history on
+ *  the sabrinado account itself. One shared rating/favorite is an
+ *  echo, not a split identity worth a password merge. */
+export function siblingHoldsMeaningfulData(sibling: Profile, mine: Profile): boolean {
+  const extra = <T,>(theirs: T[], ours: T[]) => {
+    const known = new Set(ours);
+    return theirs.filter((x) => !known.has(x)).length;
+  };
+  const extraImported = extra((sibling.imported ?? []).map((r) => r.id),
+    (mine.imported ?? []).map((r) => r.id));
+  const extraDone = extra(Object.keys(sibling.done ?? {}),
+    Object.keys(mine.done ?? {}));
+  const myPhotos = new Set(Object.values(mine.photos ?? {}).flat());
+  const extraPhotos = Object.values(sibling.photos ?? {}).flat()
+    .filter((u) => !myPhotos.has(u)).length;
+  if (extraImported > 0 || extraDone > 0 || extraPhotos > 0) return true;
+  const extraSmall = extra(sibling.favs ?? [], mine.favs ?? []) +
+    extra(Object.keys(sibling.ratings ?? {}), Object.keys(mine.ratings ?? {}));
+  return extraSmall > 1;
+}
