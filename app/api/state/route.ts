@@ -26,10 +26,10 @@ export async function GET(req: Request) {
     const [bakers, pantry, favs, done, ratings, photos, imported, extras] = await Promise.all([
       q`SELECT id, name, emoji, avatar_url, (password_hash IS NOT NULL) AS claimed FROM bakers ORDER BY created_at`,
       q`SELECT baker_id, ingredient, expires_on::text AS expires_on, quantity FROM pantry_items`,
-      q`SELECT baker_id, recipe_id FROM favorites`,
-      q`SELECT baker_id, recipe_id, done_at::text AS done_at FROM bakes_done`,
-      q`SELECT baker_id, recipe_id, stars, review, photo FROM ratings`,
-      q`SELECT baker_id, recipe_id, url FROM bake_photos ORDER BY id`,
+      q`SELECT baker_id, recipe_id::text AS recipe_id FROM favorites`,
+      q`SELECT baker_id, recipe_id::text AS recipe_id, done_at::text AS done_at FROM bakes_done`,
+      q`SELECT baker_id, recipe_id::text AS recipe_id, stars, review, photo FROM ratings`,
+      q`SELECT baker_id, recipe_id::text AS recipe_id, url FROM bake_photos ORDER BY id`,
       q`SELECT baker_id, recipe FROM imported_recipes ORDER BY recipe_id`,
       q`SELECT baker_id, data FROM baker_extras`,
     ]);
@@ -44,13 +44,13 @@ export async function GET(req: Request) {
           .filter((r: any) => r.expires_on || r.quantity)
           .map((r: any) => [String(r.ingredient).toLowerCase(),
             { expires: r.expires_on ?? undefined, quantity: r.quantity || undefined }])),
-        favs: favs.filter((r: any) => r.baker_id === b.id).map((r: any) => r.recipe_id),
-        done: own ? Object.fromEntries(done.filter((r: any) => r.baker_id === b.id).map((r: any) => [r.recipe_id, r.done_at])) : {},
-        ratings: Object.fromEntries(ratings.filter((r: any) => r.baker_id === b.id).map((r: any) => [r.recipe_id, { stars: r.stars, review: r.review ?? "", ...(r.photo != null ? { photo: r.photo } : {}) }])),
+        favs: favs.filter((r: any) => r.baker_id === b.id).map((r: any) => Number(r.recipe_id)),
+        done: own ? Object.fromEntries(done.filter((r: any) => r.baker_id === b.id).map((r: any) => [Number(r.recipe_id), r.done_at])) : {},
+        ratings: Object.fromEntries(ratings.filter((r: any) => r.baker_id === b.id).map((r: any) => [Number(r.recipe_id), { stars: r.stars, review: r.review ?? "", ...(r.photo != null ? { photo: r.photo } : {}) }])),
         imported: imported.filter((r: any) => r.baker_id === b.id
           && !(extras.find((x: any) => x.baker_id === b.id)?.data?.deletedImportedIds ?? [])
             .includes(r.recipe?.id)).map((r: any) => r.recipe),
-        photos: photos.filter((r: any) => r.baker_id === b.id).reduce((m: any, r: any) => ((m[r.recipe_id] ??= []).push(r.url), m), {}),
+        photos: photos.filter((r: any) => r.baker_id === b.id).reduce((m: any, r: any) => ((m[Number(r.recipe_id)] ??= []).push(r.url), m), {}),
         ...(() => { const x = extras.find((r: any) => r.baker_id === b.id)?.data ?? {};
           const pub = { followingCookbooks:
             Array.isArray(x.followingCookbooks) ? x.followingCookbooks : [] };

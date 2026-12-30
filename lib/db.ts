@@ -26,13 +26,13 @@ CREATE TABLE IF NOT EXISTS pantry_items (
   baker_id TEXT REFERENCES bakers(id) ON DELETE CASCADE, ingredient TEXT,
   PRIMARY KEY (baker_id, ingredient));
 CREATE TABLE IF NOT EXISTS favorites (
-  baker_id TEXT REFERENCES bakers(id) ON DELETE CASCADE, recipe_id INT,
+  baker_id TEXT REFERENCES bakers(id) ON DELETE CASCADE, recipe_id BIGINT,
   PRIMARY KEY (baker_id, recipe_id));
 CREATE TABLE IF NOT EXISTS bakes_done (
-  baker_id TEXT REFERENCES bakers(id) ON DELETE CASCADE, recipe_id INT,
+  baker_id TEXT REFERENCES bakers(id) ON DELETE CASCADE, recipe_id BIGINT,
   done_at DATE DEFAULT CURRENT_DATE, PRIMARY KEY (baker_id, recipe_id));
 CREATE TABLE IF NOT EXISTS ratings (
-  baker_id TEXT REFERENCES bakers(id) ON DELETE CASCADE, recipe_id INT,
+  baker_id TEXT REFERENCES bakers(id) ON DELETE CASCADE, recipe_id BIGINT,
   stars INT CHECK (stars BETWEEN 1 AND 5), review TEXT DEFAULT '',
   PRIMARY KEY (baker_id, recipe_id));
 CREATE TABLE IF NOT EXISTS imported_recipes (
@@ -40,7 +40,17 @@ CREATE TABLE IF NOT EXISTS imported_recipes (
   recipe JSONB NOT NULL, PRIMARY KEY (baker_id, recipe_id));
 CREATE TABLE IF NOT EXISTS bake_photos (
   id SERIAL PRIMARY KEY, baker_id TEXT REFERENCES bakers(id) ON DELETE CASCADE,
-  recipe_id INT, url TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT now());
+  recipe_id BIGINT, url TEXT NOT NULL, created_at TIMESTAMPTZ DEFAULT now());
+-- Imported recipe ids are Date.now() timestamps (e.g. 1798578015392),
+-- far beyond INT. favorites/bakes_done/ratings/bake_photos were INT,
+-- so one done/fav/rating/photo on an imported recipe overflowed and
+-- aborted the whole profile-save transaction: the tab showed Made 20 /
+-- Uploaded 20 while the server stayed at 0 / 1, retrying forever.
+-- Widen every recipe_id to BIGINT (no-op once widened).
+ALTER TABLE favorites ALTER COLUMN recipe_id TYPE BIGINT;
+ALTER TABLE bakes_done ALTER COLUMN recipe_id TYPE BIGINT;
+ALTER TABLE ratings ALTER COLUMN recipe_id TYPE BIGINT;
+ALTER TABLE bake_photos ALTER COLUMN recipe_id TYPE BIGINT;
 CREATE TABLE IF NOT EXISTS extractor_queue (
   id TEXT PRIMARY KEY,
   url TEXT, source_text TEXT, photo_url TEXT, notes TEXT DEFAULT '',

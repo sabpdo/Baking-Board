@@ -14,3 +14,12 @@ test("pending queue only restores its own account",()=>{
  assert.equal(parsePending(raw,"Sabrina"),null); assert.equal(parsePending("{bad","sabrinado"),null);
  assert.equal(pendingKey("sabrinado"),"bakingPendingSaveV1:sabrinado");});
 test("retry backs off and caps",()=>{assert.equal(retryDelayMs(0),2000);assert.equal(retryDelayMs(99),60000);});
+
+import { SCHEMA_SQL } from "./db.ts";
+test("recipe_id columns hold Date.now() imported ids (no INT overflow aborting profile saves)", () => {
+  assert.ok(!/recipe_id INT\b/.test(SCHEMA_SQL), "no recipe_id INT remains");
+  for (const t of ["favorites", "bakes_done", "ratings", "bake_photos"])
+    assert.ok(SCHEMA_SQL.includes(`ALTER TABLE ${t} ALTER COLUMN recipe_id TYPE BIGINT`),
+      `${t}.recipe_id widened to BIGINT`);
+  assert.ok(1798578015392 > 2147483647, "the id from the live NeonDbError exceeds INT");
+});
