@@ -50,7 +50,7 @@ test("splitProfile slims every photo data URL out of the core", () => {
   // Core ack counts exclude chunked photos; final counts are the full profile's.
   assert.equal(profileCounts(core).photos, 1);
   assert.equal(profileCounts(big).photos, 3);
-  assert.equal(countsMatch({ counts: profileCounts(big) }, big), true);
+  assert.equal(countsMatch({ counts: profileCounts(big), avatarUrl: big.avatarUrl }, big), true);
 });
 test("counts dedupe photos/imported like the DB primary keys", () => {
   const dup: any = { ...p, photos: { 1: ["https://x/y.jpg", "https://x/y.jpg"] },
@@ -97,4 +97,30 @@ test("backup carries counts and the full profile", () => {
   assert.equal(b.kind, "baking-hub-profile-backup");
   assert.deepEqual(b.counts, profileCounts(p));
   assert.equal(b.profile.id, "sabrinado");
+});
+
+import { avatarAccepted, avatarAckMatches } from "./sync.ts";
+test("ack must prove the profile photo landed (Dec 29 avatar loss)", () => {
+  const url = photo(5000);
+  const prof: any = { ...p, avatarUrl: url };
+  const counts = profileCounts(prof);
+  // Counts-only ack with no avatar stored must NOT pass.
+  assert.equal(ackMatches({ saved: "sabrinado", syncVersion: 3, counts, avatarUrl: null }, prof, 2), false);
+  assert.equal(ackMatches({ saved: "sabrinado", syncVersion: 3, counts }, prof, 2), false);
+  // Stored as-is, or as its Blob replacement, passes.
+  assert.equal(ackMatches({ saved: "sabrinado", syncVersion: 3, counts, avatarUrl: url }, prof, 2), true);
+  assert.equal(avatarAckMatches({ avatarUrl: "https://blob.example/a.jpg",
+    photoReplacements: [{ key: photoFingerprint(url), url: "https://blob.example/a.jpg" }] }, prof), true);
+  // Removal must ack null; core (undefined) leaves stored untouched.
+  assert.equal(avatarAckMatches({ avatarUrl: null }, { ...p, avatarUrl: null }), true);
+  assert.equal(avatarAckMatches({ avatarUrl: url }, { ...p, avatarUrl: null }), false);
+  assert.equal(avatarAckMatches({ avatarUrl: null }, { ...p, avatarUrl: undefined }), true);
+});
+test("oversized avatar is chunked, never silently dropped", () => {
+  const big: any = { ...p, avatarUrl: photo(900_000) };
+  const { core, items } = splitProfile(big);
+  assert.equal(core.avatarUrl, undefined);
+  assert.deepEqual(items.map((i) => i.kind), ["avatar"]);
+  assert.equal(avatarAccepted(photo(900_000)), true);
+  assert.equal(avatarAccepted("data:image/gif;base64,AAAA"), false);
 });

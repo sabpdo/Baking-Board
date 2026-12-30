@@ -214,7 +214,8 @@ function loadDB(defaultPantry: string[]): ProfileDB {
 /** Union-merge the on-device copy of a profile into the server copy.
  *  Used at login/claim so edits made before passwords existed (or on
  *  this device) are never lost; the server copy wins on conflicts. */
-function mergeProfile(server: Profile, local?: Profile): Profile {
+function mergeProfile(server: Profile, local?: Profile,
+    opts?: { localAvatarWins?: boolean }): Profile {
   if (!local) return server;
   const photos: Record<number, string[]> = { ...local.photos };
   for (const [id, urls] of Object.entries(server.photos))
@@ -251,7 +252,11 @@ function mergeProfile(server: Profile, local?: Profile): Profile {
     likedCookbooks: [...new Set([...(local.likedCookbooks ?? []), ...(server.likedCookbooks ?? [])])],
     // Server photo wins once claimed (so removing it sticks);
     // a photo added on this device before claiming carries over.
-    avatarUrl: server.avatarUrl ?? (server.claimed ? null : local.avatarUrl ?? null),
+    // But a pending/conflict merge carries this tab's unsaved edit:
+    // its avatar (set or removed) must win, or a 409 merge silently
+    // dropped a just-added profile photo (Dec 29, 2026).
+    avatarUrl: opts?.localAvatarWins ? local.avatarUrl ?? null
+      : server.avatarUrl ?? (server.claimed ? null : local.avatarUrl ?? null),
     caption: server.caption ?? local.caption ?? "",
     photos: withoutDeleted(photos), imported };
 }
@@ -483,7 +488,7 @@ export default function Home() {
               // profile nobody has claimed yet; a claimed profile's
               // private data comes from the server alone.
               const mergedLocal = (s.me?.id === sp.id || !sp.claimed) ? mergeProfile(sp, local) : sp;
-              return pending && sp.id === s.me?.id ? mergeProfile(mergedLocal, pending.profile) : mergedLocal;
+              return pending && sp.id === s.me?.id ? mergeProfile(mergedLocal, pending.profile, { localAvatarWins: true }) : mergedLocal;
             });
             const localOnly = prev.profiles.filter(
               (p) => !serverProfiles.some((sp) => sp.id === p.id));
@@ -735,7 +740,7 @@ export default function Home() {
         syncedRef.current = JSON.stringify(serverMine);
         syncVersionRef.current = serverMine.syncVersion ?? ack.syncVersion ?? baseVersion;
         setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) =>
-          p.id === meId ? mergeProfile(serverMine, mine) : p) }));
+          p.id === meId ? mergeProfile(serverMine, mine, { localAvatarWins: true }) : p) }));
       }
       setSyncErrorMsg(describeSyncFailure("Save", 409, ack.error));
     };
@@ -976,7 +981,7 @@ export default function Home() {
           if (!prev) return prev;
           const all = [
             ...(s.profiles as Profile[]).map((sp) =>
-              sp.id === id ? mergeProfile(mergeProfile(sp, prev.profiles.find((p) => p.id === id)), pending?.profile) : sp),
+              sp.id === id ? mergeProfile(mergeProfile(sp, prev.profiles.find((p) => p.id === id)), pending?.profile, { localAvatarWins: Boolean(pending) }) : sp),
             ...prev.profiles.filter((p) => !(s.profiles as Profile[]).some((sp) => sp.id === p.id)),
           ];
           return { activeId: id, profiles: rescueSplitIdentity(all, id, prev.profiles) };
@@ -4839,7 +4844,7 @@ function PantryGuestSheet({ onClose, onLogin, backLabel }: { onClose: () => void
 
 /* ---------- accounts: claim, log in, settings ---------- */
 function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth, onLogInLocal, onLogOut, onClose, onOpen, backLabel }: {
-  db: ProfileDB; setDb: (db: ProfileDB) => void; data: BoardData; recipes: Recipe[];
+  db: ProfileDB; setDb: React.Dispatch<React.SetStateAction<ProfileDB | null>>; data: BoardData; recipes: Recipe[];
   loggedIn: boolean; cloud: boolean; meId: string | null;
   onAuth: (id: string) => void; onLogInLocal: (id: string) => void;
   onLogOut: () => void; onClose: () => void; onOpen: (id: number) => void;
@@ -4979,9 +4984,11 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
     p.id !== me.id && sameBakerName(p.name, me.name)
     && siblingHoldsMeaningfulData(p, me)) : undefined;
   const setAvatar = (avatarUrl: string | null) => {
-    setDb({ ...db, profiles: db.profiles.map((p) =>
-      p.id === me.id ? { ...p, avatarUrl } : p) });
-    setPhotoStatus(avatarUrl ? "Profile photo updated." : "Profile photo removed.");
+    // Functional update: a stale db closure could resurrect the
+    // pre-photo profile and overwrite the edit before it saved.
+    setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) =>
+      p.id === me.id ? { ...p, avatarUrl } : p) }));
+    setPhotoStatus(avatarUrl ? "Profile photo updated — saving…" : "Profile photo removed — saving…");
   };
   // Center-crop square, shrink to 512px, store as a small JPEG data
   // URL on the profile (same storage pattern as bake photos).
@@ -5009,7 +5016,13 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
       canvas.getContext("2d")!.drawImage(bmp,
         (w - side) / 2, (h - side) / 2, side, side, 0, 0, 512, 512);
       if (bmp instanceof ImageBitmap) bmp.close();
-      setAvatar(canvas.toDataURL("image/jpeg", 0.85));
+      // Shrink until safely under the server avatar limit: a noisy
+      // 512px JPEG can exceed it and used to be silently dropped.
+      let quality = 0.85, url = canvas.toDataURL("image/jpeg", quality);
+      while (url.length > 400_000 && quality > 0.4) {
+        quality -= 0.15; url = canvas.toDataURL("image/jpeg", quality);
+      }
+      setAvatar(url);
     } catch {
       setPhotoStatus("That photo couldn't be read here — try a JPG or PNG screenshot of it.");
     }

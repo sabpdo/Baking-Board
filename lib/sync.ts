@@ -17,7 +17,8 @@ import type { Profile, Recipe } from "./types.ts";
  * entry is cleared only after the final chunk ack's counts match
  * the full local profile. */
 export interface ProfileCounts { done: number; imported: number; favs: number; ratings: number; photos: number }
-export interface SaveAck { saved?: unknown; syncVersion?: unknown; counts?: Partial<ProfileCounts>; applied?: unknown }
+export interface SaveAck { saved?: unknown; syncVersion?: unknown; counts?: Partial<ProfileCounts>; applied?: unknown;
+  avatarUrl?: unknown; photoReplacements?: PhotoReplacement[] }
 /** One oversized piece moved out of the core profile into a chunk. */
 export type PhotoItem =
   | { kind: "bake" | "rating" | "importedImage"; recipeId: number; url: string }
@@ -57,8 +58,28 @@ export function profileCounts(p: Profile): ProfileCounts {
 export function countsMatch(ack: SaveAck, profile: Profile): boolean {
   const want = profileCounts(profile);
   return (Object.keys(want) as (keyof ProfileCounts)[])
-    .every((k) => ack.counts?.[k] === want[k]);
+    .every((k) => ack.counts?.[k] === want[k]) && avatarAckMatches(ack, profile);
 }
+/** The ack must prove the profile photo landed, not just counts:
+ *  counts never included the avatar, so a rejected/oversized avatar
+ *  acked as "saved", the pending queue cleared, and the photo
+ *  vanished on the next reload (Dec 29, 2026). Undefined avatar =
+ *  core chunk leaving the stored photo untouched; null = removed;
+ *  a data URL may come back as its hosted Blob replacement. */
+export function avatarAckMatches(ack: SaveAck, profile: Profile): boolean {
+  if (profile.avatarUrl === undefined) return true;
+  if (profile.avatarUrl === null) return ack.avatarUrl === null;
+  if (ack.avatarUrl === profile.avatarUrl) return true;
+  if (!isDataUrl(profile.avatarUrl) || typeof ack.avatarUrl !== "string")
+    return false;
+  const key = photoFingerprint(profile.avatarUrl);
+  return (ack.photoReplacements ?? []).some(
+    (r) => r.key === key && r.url === ack.avatarUrl);
+}
+export const avatarAccepted = (u: unknown): u is string =>
+  typeof u === "string" && u.length < 2_000_000 &&
+  (/^data:image\/(jpeg|png|webp);base64,/.test(u) ||
+   /^https:\/\/[^\s]{1,500}$/.test(u));
 export function ackMatches(ack: SaveAck, profile: Profile, baseVersion: number): boolean {
   if (ack.saved !== profile.id) return false;
   if (typeof ack.syncVersion !== "number" || ack.syncVersion <= baseVersion) return false;
@@ -98,9 +119,10 @@ export function splitProfile(p: Profile): { core: Profile; items: PhotoItem[] } 
   if (isDataUrl(avatarUrl)) {
     // Core omits the field, which the server reads as "leave the
     // stored photo untouched" until the avatar chunk lands.
-    if (avatarUrl.length < 600_000 &&
-        /^data:image\/(jpeg|png|webp);base64,/.test(avatarUrl))
-      items.push({ kind: "avatar", url: avatarUrl });
+    // Always chunk it, even if oversized/invalid: dropping it here
+    // acked as saved and silently lost the photo. The chunk ack's
+    // applied count + avatar check surface any rejection instead.
+    items.push({ kind: "avatar", url: avatarUrl });
     avatarUrl = undefined;
   }
   let imported = (p.imported ?? []).map((r) => {

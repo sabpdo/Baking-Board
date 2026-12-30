@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { sessionBaker } from "@/lib/auth";
 import type { Profile } from "@/lib/types";
-import { MAX_CHUNK_BYTES, photoAccepted, profileCounts, type PhotoItem } from "@/lib/sync";
+import { avatarAccepted, MAX_CHUNK_BYTES, photoAccepted, profileCounts, type PhotoItem } from "@/lib/sync";
 import { blobConfigured, blobifyItems, blobifyProfile } from "@/lib/photo-storage";
 import { decodeEntitiesDeep } from "@/lib/import-sections";
 export const dynamic = "force-dynamic";
@@ -131,10 +131,7 @@ async function saveChunk(me: { id: string }, body: any, bytes: number) {
       queries.push(q`UPDATE ratings SET photo = ${item.url}
         WHERE baker_id = ${me.id} AND recipe_id = ${Number(item.recipeId)}`);
       applied++;
-    } else if (item.kind === "avatar" && typeof item.url === "string" &&
-        item.url.length < 600_000 &&
-        (/^data:image\/(jpeg|png|webp);base64,/.test(item.url) ||
-         /^https:\/\/[^\s]{1,500}$/.test(item.url))) {
+    } else if (item.kind === "avatar" && avatarAccepted(item.url)) {
       queries.push(q`UPDATE bakers SET avatar_url = ${item.url} WHERE id = ${me.id}`);
       applied++;
     } else if (item.kind === "importedImage" && Number.isFinite(item.recipeId) &&
@@ -157,12 +154,13 @@ async function saveChunk(me: { id: string }, body: any, bytes: number) {
     return NextResponse.json({ error: "Photo upload failed on the server. Your changes are queued on this device and will retry." }, { status: 500 });
   }
   const counts = await dbCounts(q, me.id);
+  const storedAvatar = (await q`SELECT avatar_url FROM bakers WHERE id = ${me.id}`)[0]?.avatar_url ?? null;
   logSave("profile_chunk_saved", { baker: me.id, bytes, items: items.length,
     applied, syncVersion: currentVersion, counts,
     photosMigrated: blobified.result.migrated,
     photosFallback: blobified.result.fallback });
   return NextResponse.json({ configured: true, saved: me.id,
-    syncVersion: currentVersion, counts, applied,
+    syncVersion: currentVersion, counts, applied, avatarUrl: storedAvatar,
     photoReplacements: blobified.result.replacements,
     photoStorage: blobConfigured() ? "blob" : "data-url-fallback" });
 }
@@ -221,10 +219,10 @@ export async function POST(req: Request) {
   // (including explicit null/empty from Remove) clears it. A profile
   // that predates the field leaves the stored photo untouched.
   const avatar = bp.avatarUrl === undefined ? undefined
-    : typeof bp.avatarUrl === "string" && bp.avatarUrl.length < 600_000 &&
-        (/^data:image\/(jpeg|png|webp);base64,/.test(bp.avatarUrl) ||
-         /^https:\/\/[^\s]{1,500}$/.test(bp.avatarUrl))
-      ? bp.avatarUrl : null;
+    : avatarAccepted(bp.avatarUrl) ? bp.avatarUrl : null;
+  const prevAvatar = avatar === undefined
+    ? (await q`SELECT avatar_url FROM bakers WHERE id = ${me.id}`)[0]?.avatar_url ?? null
+    : avatar;
   const queries: any[] = [
     avatar === undefined
       ? q`UPDATE bakers SET emoji = ${bp.emoji ?? ""} WHERE id = ${me.id}`
@@ -300,7 +298,7 @@ export async function POST(req: Request) {
     photosMigrated: blobified.result.migrated,
     photosFallback: blobified.result.fallback });
   return NextResponse.json({ configured: true, saved: me.id,
-    syncVersion: nextVersion, counts,
+    syncVersion: nextVersion, counts, avatarUrl: prevAvatar,
     photoReplacements: blobified.result.replacements,
     photoStorage: blobConfigured() ? "blob" : "data-url-fallback" });
 }
