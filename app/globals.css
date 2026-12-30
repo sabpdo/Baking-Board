@@ -1437,7 +1437,8 @@ h1,h2,h3,.card h3,.reel-bottom h3,.dialog h3{overflow-wrap:break-word}
 /* ?queue= deep-link status: fixed above sheets/welcome, phone-safe */
 .queue-toast{position:fixed;left:50%;transform:translateX(-50%);
   bottom:calc(16px + env(safe-area-inset-bottom));z-index:110;
-  display:flex;align-items:center;gap:10px;max-width:min(92vw,560px);
+  display:flex;align-items:center;gap:10px;width:max-content;
+  max-width:min(92vw,560px);
   background:var(--ink);color:var(--cream);border-radius:999px;
   padding:10px 12px 10px 18px;font-size:.92rem;font-weight:600;
   box-shadow:0 12px 32px rgba(59,36,22,.35)}
