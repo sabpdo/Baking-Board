@@ -1,4 +1,5 @@
 import { neon } from "@neondatabase/serverless";
+import { createHash } from "crypto";
 
 /**
  * Neon Postgres layer — activates when DATABASE_URL exists (connected in
@@ -129,7 +130,19 @@ CREATE INDEX IF NOT EXISTS scheduled_pushes_due_idx
 
 let schemaReady: Promise<void> | null = null;
 export function ensureSchema() {
-  schemaReady ??= (async () => { const q = sql(); for (const stmt of SCHEMA_SQL.split(";").map(s => s.trim()).filter(Boolean)) await q.query(stmt);
+  schemaReady ??= (async () => {
+    const q = sql();
+    /* Cold starts used to replay ~35 sequential DDL statements before
+       any API could answer. A hash marker in the DB lets a cold
+       instance confirm the current schema in one query; any edit to
+       SCHEMA_SQL changes the hash and replays the full (idempotent)
+       DDL once, then records the new hash. */
+    const hash = createHash("sha256").update(SCHEMA_SQL).digest("hex");
+    try {
+      const rows = await q`SELECT value FROM baking_schema_meta WHERE key = 'schema_hash'`;
+      if (rows[0]?.value === hash) return;
+    } catch { /* meta table does not exist yet: full run below */ }
+    for (const stmt of SCHEMA_SQL.split(";").map(s => s.trim()).filter(Boolean)) await q.query(stmt);
     // One-time privacy cleanup (Dec 28, 2026): an apartment floor plan was
     // uploaded as a bake photo and shown publicly as Sabrina's cookbook
     // cover. Delete that exact stored image (matched by owner, recipe and
@@ -137,6 +150,9 @@ export function ensureSchema() {
     // the data URL remains in the database.
     await q`DELETE FROM bake_photos WHERE baker_id = 'p1' AND recipe_id = 5 AND length(url) = 139571`;
     await q`UPDATE ratings SET photo = NULL WHERE baker_id = 'p1' AND recipe_id = 5 AND length(photo) = 139571`;
+    await q`CREATE TABLE IF NOT EXISTS baking_schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`;
+    await q`INSERT INTO baking_schema_meta (key, value) VALUES ('schema_hash', ${hash})
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
   })()
     .catch((e) => { schemaReady = null; throw e; });
   return schemaReady;

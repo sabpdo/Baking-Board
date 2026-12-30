@@ -6,7 +6,7 @@
    checks for a new worker on focus, and controllerchange reloads
    it onto the new code instead of running stale count/merge logic
    against fresh API data indefinitely. */
-const CACHE = "baking-hub-v7";
+const CACHE = "baking-hub-v8";
 const SHELL = ["/", "/manifest.webmanifest", "/icon.svg",
   "/pwa-icon/192", "/pwa-icon/512", "/data-a.json", "/data-b.json"];
 
