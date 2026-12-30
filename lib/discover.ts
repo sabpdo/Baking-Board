@@ -1,5 +1,6 @@
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import seed from "@/lib/discover-seed.json";
+import { decodeEntities } from "@/lib/import-sections";
 
 export interface DiscoverReel {
   shortcode: string; url: string; embedUrl: string; title: string;
@@ -19,12 +20,12 @@ const BAKING = /brookie|cookie|cake|cheesecake|tiramisu|brownie|blondie|croissan
  *  creator, stopping mid-sentence, or running long become a line
  *  built from the title. */
 export function cleanCaption(title: string, raw: string): string {
-  const c = raw.replace(/\s+/g, " ").trim();
+  const c = decodeEntities(raw).replace(/\s+/g, " ").trim();
   const bad = !c || c.length > 110
     || /\b(hair|wearing|outfit|dress|shirt|smiling|woman|man|girl|guy|creator|demonstrat\w*|tutorial|step-by-step|short-form|video|hands|kitchen|close-up|on-screen)\b/i.test(c)
     || !/[.!?]$/.test(c);
   if (!bad) return c;
-  const t = title.replace(/\s+/g, " ").trim();
+  const t = decodeEntities(title).replace(/\s+/g, " ").trim();
   return t ? `${t.charAt(0).toUpperCase() + t.slice(1)}.` : "";
 }
 
@@ -33,7 +34,7 @@ export function cleanReel(input: any): DiscoverReel | null {
   const m = url.match(/^https:\/\/(?:www\.)?instagram\.com\/(?:reel|p)\/([\w-]+)\/?/i);
   if (!m) return null;
   const shortcode = m[1];
-  const title = String(input.title ?? "").trim().slice(0, 140);
+  const title = decodeEntities(String(input.title ?? "")).trim().slice(0, 140);
   const caption = cleanCaption(title, String(input.caption ?? ""));
   if (!BAKING.test(`${title} ${caption} ${input.searchQuery ?? ""}`)) return null;
   const thumb = typeof input.thumbnailUrl === "string" && /^https:\/\//.test(input.thumbnailUrl)
@@ -45,9 +46,9 @@ export function cleanReel(input: any): DiscoverReel | null {
     url: `https://www.instagram.com/reel/${shortcode}/`,
     embedUrl: `https://www.instagram.com/reel/${shortcode}/embed/`,
     title: title || "Baking reel",
-    creator: String(input.creator ?? "").trim().slice(0, 80),
+    creator: decodeEntities(String(input.creator ?? "")).trim().slice(0, 80),
     caption, thumbnailUrl: thumb, videoUrl,
-    searchQuery: String(input.searchQuery ?? "").trim().slice(0, 120),
+    searchQuery: decodeEntities(String(input.searchQuery ?? "")).trim().slice(0, 120),
     discoveredAt: null,
   };
 }
@@ -185,9 +186,13 @@ export async function listReels(limit = 200): Promise<{ configured: boolean; ree
            search_query, discovered_at::text AS discovered_at
     FROM discover_reels ORDER BY discovered_at DESC, shortcode LIMIT ${limit}`;
   const fromDb: DiscoverReel[] = rows.map((r: any) => ({
-    shortcode: r.shortcode, url: r.url, embedUrl: r.embed_url, title: r.title,
-    creator: r.creator, caption: cleanCaption(r.title, r.caption ?? ""), thumbnailUrl: r.thumbnail_url,
-    searchQuery: r.search_query, discoveredAt: r.discovered_at,
+    shortcode: r.shortcode, url: r.url, embedUrl: r.embed_url,
+    title: decodeEntities(r.title ?? ""),
+    creator: decodeEntities(r.creator ?? ""),
+    caption: cleanCaption(r.title ?? "", r.caption ?? ""),
+    thumbnailUrl: r.thumbnail_url,
+    searchQuery: decodeEntities(r.search_query ?? ""),
+    discoveredAt: r.discovered_at,
   }));
   const seen = new Set(fromDb.map((r) => r.shortcode));
   // Seed is appended oldest-first by the daily cron, so reverse it:

@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { listReels } from "@/lib/discover";
 import dataA from "@/public/data-a.json";
 import dataB from "@/public/data-b.json";
+import { decodeEntities, decodeEntitiesDeep } from "@/lib/import-sections";
 
 export const dynamic = "force-dynamic";
 
@@ -42,7 +43,7 @@ const isTechnique = (r: any) =>
 /** Plain one-sentence summary for web results (instructions/descriptions
  *  from recipe APIs run long and adjective-heavy). */
 const plainSummary = (raw: string) => {
-  const t = raw.replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+  const t = decodeEntities(raw.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
   const m = t.match(/^.*?[.!?](?=\s|$)/);
   let first = m && m[0].length >= 20 ? m[0] : t;
   if (first.length > 140) first = first.slice(0, 140).replace(/\s+\S*$/, "") + ".";
@@ -195,6 +196,6 @@ export async function GET(req: Request) {
       spoonacularConfigured: Boolean(process.env.SPOONACULAR_API_KEY),
       spoonacularStatus: spoonRes.status,
     },
-    results, searchLinks,
+    results: decodeEntitiesDeep(results), searchLinks,
   });
 }

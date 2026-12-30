@@ -7,7 +7,10 @@
  *  "springform pan"). Ordinary bowls, spoons and whisks are not
  *  listed. No tools found -> empty list -> the section stays hidden. */
 
-const clean = (v: unknown) => String(v ?? "").replace(/\s+/g, " ").trim()
+import { decodeEntities } from "./import-sections.ts";
+
+const clean = (v: unknown) =>
+  decodeEntities(String(v ?? "")).replace(/\s+/g, " ").trim()
   .replace(/^[-•*]\s*/, "").replace(/[.;]$/, "");
 
 const EQUIPMENT_HEADING =
@@ -29,7 +32,7 @@ export function toolsFromLines(lines: string[]): string[] {
   const out: string[] = [];
   let inSection = false;
   for (const raw of lines) {
-    const line = raw.trim();
+    const line = decodeEntities(raw).trim();
     if (!line) continue;
     if (EQUIPMENT_HEADING.test(line)) { inSection = true; continue; }
     if (!inSection) continue;
@@ -70,8 +73,8 @@ const OPTIONAL_CONTEXT =
 
 export function toolsFromMethod(method: string[]): string[] {
   const out: string[] = [];
-  for (const step of method)
-    for (const sentence of step.split(/(?<=[.!?])\s+/))
+  for (const rawStep of method)
+    for (const sentence of decodeEntities(rawStep).split(/(?<=[.!?])\s+/))
       for (const [re, label] of NAMED)
         // Every mention, not just the first: "electric mixer, then an
         // immersion blender" names two tools in one sentence.

@@ -14,6 +14,8 @@
  *  invents a component: segmentation only appears when the source
  *  (or the processor) actually named one. */
 
+import { decodeEntitiesDeep } from "./import-sections.ts";
+
 type Detail = { amount?: string | null; name?: string;
   component?: string | null; [k: string]: unknown };
 type RecipeLike = { ingredients?: unknown; ingredientsDetail?: unknown;
@@ -196,6 +198,10 @@ function segmentMethod(steps: string[], known: string[]): string[] {
  *  already-segmented recipes pass through unchanged in shape. */
 export function normalizeExtractorRecipe<T extends RecipeLike>(recipe: T): T {
   if (!recipe || typeof recipe !== "object") return recipe;
+  // Partner/caption text arrives with HTML entities ("It&#8217;s",
+  // "spooned &amp; leveled"); decode every field before segmenting.
+  // GET re-runs this, so already-stored recipes are reprocessed too.
+  recipe = decodeEntitiesDeep(recipe);
   const ingredients = Array.isArray(recipe.ingredients)
     ? segmentIngredientLines(recipe.ingredients.map(clean).filter(Boolean))
     : recipe.ingredients;

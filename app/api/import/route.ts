@@ -8,9 +8,11 @@ export const dynamic = "force-dynamic";
  * schema.org/Recipe, fall back to OpenGraph + visible text. Instagram
  * usually blocks scrapers — client then offers paste-caption fallback. */
 const BLOCKED = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.|\[::1\])/i;
-const strip = (h: string) => h.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ")
-  .replace(/<[^>]+>/g, "\n").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
-  .replace(/&nbsp;/g, " ").split("\n").map((l) => l.trim()).filter(Boolean);
+const strip = (h: string) => decodeEntities(
+    h.replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, "\n"))
+  .split("\n").map((l) => l.trim()).filter(Boolean);
 const meta = (h: string, prop: string) => {
   const raw = h.match(new RegExp(`<meta[^>]+(?:property|name)=["']${prop}["'][^>]+content=["']([^"']+)["']`, "i"))?.[1]
     ?? h.match(new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${prop}["']`, "i"))?.[1] ?? null;

@@ -1,4 +1,5 @@
 import { extractTools } from "./recipe-tools.ts";
+import { decodeEntities } from "./import-sections.ts";
 
 /** Parse pasted/OCR'd recipe text into title, ingredients, method.
  *
@@ -56,7 +57,7 @@ export function parsePastedRecipe(text: string):
   { title: string; ingredients: string[]; method: string[];
     components: string[]; ingredientComponents: (string | null)[];
     tools: string[] } {
-  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  const lines = decodeEntities(text).split("\n").map((l) => l.trim()).filter(Boolean);
   const firstSection = lines.findIndex((l) => ING_HEADING.test(l) || STEP_HEADING.test(l));
   const titleLine = lines.slice(0, firstSection >= 0 ? firstSection : lines.length)
     .find((l) =>

@@ -68,3 +68,15 @@ test("only labeled time/yield lines are promoted from OCR", () => {
   assert.equal(yieldText, "Makes: 12 bars");
   assert.equal(labeledTimeYield("Bake 25 minutes.").timeText, null);
 });
+
+test("photo extraction entities decode", () => {
+  const r = sanitizeExtractedRecipe({
+    title: "Cr&egrave;me br&ucirc;l&eacute;e",
+    ingredients: ["&frac12; cup cream &amp; milk"],
+    method: ["Bake until it&#8217;s set."],
+  });
+  assert.equal(r.title, "Cr\u00e8me br\u00fbl\u00e9e");
+  assert.deepEqual(r.ingredients, ["\u00bd cup cream & milk"]);
+  assert.deepEqual(r.method, ["Bake until it\u2019s set."]);
+  assert.equal(cleanOcrText("It&#8217;s &amp; ready"), "It's & ready");
+});

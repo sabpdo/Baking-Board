@@ -4,6 +4,7 @@ import { sessionBaker } from "@/lib/auth";
 import type { Profile } from "@/lib/types";
 import { MAX_CHUNK_BYTES, photoAccepted, profileCounts, type PhotoItem } from "@/lib/sync";
 import { blobConfigured, blobifyItems, blobifyProfile } from "@/lib/photo-storage";
+import { decodeEntitiesDeep } from "@/lib/import-sections";
 export const dynamic = "force-dynamic";
 
 /**
@@ -50,7 +51,7 @@ export async function GET(req: Request) {
         ratings: Object.fromEntries(ratings.filter((r: any) => r.baker_id === b.id).map((r: any) => [Number(r.recipe_id), { stars: r.stars, review: r.review ?? "", ...(r.photo != null ? { photo: r.photo } : {}) }])),
         imported: imported.filter((r: any) => r.baker_id === b.id
           && !(extras.find((x: any) => x.baker_id === b.id)?.data?.deletedImportedIds ?? [])
-            .includes(r.recipe?.id)).map((r: any) => r.recipe),
+            .includes(r.recipe?.id)).map((r: any) => decodeEntitiesDeep(r.recipe)),
         photos: photos.filter((r: any) => r.baker_id === b.id).reduce((m: any, r: any) => ((m[Number(r.recipe_id)] ??= []).push(r.url), m), {}),
         ...(() => { const x = extras.find((r: any) => r.baker_id === b.id)?.data ?? {};
           const pub = { followingCookbooks:
@@ -145,7 +146,7 @@ async function saveChunk(me: { id: string }, body: any, bytes: number) {
     } else if (item.kind === "importedRecipe" && item.recipe &&
         Number.isFinite(item.recipe.id) && item.recipe.title) {
       queries.push(q`INSERT INTO imported_recipes VALUES (${me.id}, ${item.recipe.id},
-        ${JSON.stringify(item.recipe)}::jsonb)
+        ${JSON.stringify(decodeEntitiesDeep(item.recipe))}::jsonb)
         ON CONFLICT (baker_id, recipe_id) DO UPDATE SET recipe = EXCLUDED.recipe`);
       applied++;
     }
@@ -259,7 +260,7 @@ export async function POST(req: Request) {
     ? bp.deletedImportedIds : []).filter((n: any) => Number.isFinite(n)).map(Number));
   for (const r of (bp.imported ?? []).slice(0, 500))
     if (r && Number.isFinite(r.id) && r.title && !deletedIds.has(Number(r.id)))
-      queries.push(q`INSERT INTO imported_recipes VALUES (${me.id}, ${r.id}, ${JSON.stringify(r)}::jsonb) ON CONFLICT DO NOTHING`);
+      queries.push(q`INSERT INTO imported_recipes VALUES (${me.id}, ${r.id}, ${JSON.stringify(decodeEntitiesDeep(r))}::jsonb) ON CONFLICT DO NOTHING`);
   for (const [id, urls] of Object.entries(bp.photos ?? {}).slice(0, 500))
     // Deduped: counts ack unique photos, and the deleted floor-plan
     // upload must never be re-saved from a stale on-device copy.

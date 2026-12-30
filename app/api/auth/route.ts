@@ -12,6 +12,7 @@ import {
 } from "@/lib/email";
 import { createHash } from "node:crypto";
 import type { Profile } from "@/lib/types";
+import { decodeEntitiesDeep } from "@/lib/import-sections";
 
 export const dynamic = "force-dynamic";
 
@@ -90,7 +91,7 @@ async function mergeSnapshot(bakerId: string, snap: Partial<Profile> | undefined
       queries.push(q`INSERT INTO ratings VALUES (${bakerId}, ${Number(id)}, ${Math.round(r.stars)}, ${String(r.review ?? "").slice(0, 4000)}) ON CONFLICT DO NOTHING`);
   for (const r of (snap.imported ?? []).slice(0, 500))
     if (r && Number.isFinite(r.id) && r.title)
-      queries.push(q`INSERT INTO imported_recipes VALUES (${bakerId}, ${r.id}, ${JSON.stringify(r)}::jsonb) ON CONFLICT DO NOTHING`);
+      queries.push(q`INSERT INTO imported_recipes VALUES (${bakerId}, ${r.id}, ${JSON.stringify(decodeEntitiesDeep(r))}::jsonb) ON CONFLICT DO NOTHING`);
   for (const [id, urls] of Object.entries(snap.photos ?? {}).slice(0, 500))
     for (const url of (urls ?? []).slice(0, 20))
       if (typeof url === "string" && url.length < 2_000_000)

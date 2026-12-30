@@ -11,6 +11,8 @@
  *  - Nothing here invents recipe content: sanitizing only trims,
  *    caps, and nulls out "unknown" times/yields the model may emit. */
 
+import { decodeEntities } from "./import-sections.ts";
+
 export const MAX_PHOTOS = 6;
 /** Long-edge cap for the vision model. 2048 keeps small print legible
  *  without sending a 12MP phone photo whole. */
@@ -104,7 +106,8 @@ export type ExtractedRecipe = {
 };
 
 const cleanLine = (v: unknown, cap: number): string =>
-  typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, cap) : "";
+  typeof v === "string"
+    ? decodeEntities(v).replace(/\s+/g, " ").trim().slice(0, cap) : "";
 
 const cleanList = (v: unknown, maxItems: number, cap: number): string[] =>
   Array.isArray(v)
@@ -142,7 +145,7 @@ export function sanitizeExtractedRecipe(raw: unknown): ExtractedRecipe {
  *  misread a number, the draft shows it and the user fixes it against
  *  the photo preview. */
 export function cleanOcrText(text: string): string {
-  return text
+  return decodeEntities(text)
     .replace(/\r\n?/g, "\n")
     .replace(/[“”]/g, '"').replace(/[‘’]/g, "'")
     .replace(/^[•·▪◦*]+\s*/gm, "")

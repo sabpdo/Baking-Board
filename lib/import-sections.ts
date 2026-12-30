@@ -15,7 +15,7 @@
  *  heading it sits under. If most ingredients don't match the page
  *  text, the flat list is returned untouched rather than guessed. */
 
-const clean = (v: unknown) => String(v ?? "").replace(/\s+/g, " ").trim();
+const clean = (v: unknown) => decodeEntities(String(v ?? "")).replace(/\s+/g, " ").trim();
 
 /** Flatten recipeInstructions, segmenting HowToSections. */
 export function methodFromInstructions(v: unknown): string[] {
@@ -194,19 +194,105 @@ export function methodSectionNames(method: string[]): string[] {
     .filter(Boolean) as string[])];
 }
 
-/** Decode HTML entities left in JSON-LD strings ("don&#39;t",
- *  "butter &amp; sugar", "it&#8217;s"). */
-export function decodeEntities(v: string): string {
-  const named: Record<string, string> = {
-    amp: "&", quot: '"', apos: "'", lt: "<", gt: ">", nbsp: " ",
-    rsquo: "\u2019", lsquo: "\u2018", rdquo: "\u201d", ldquo: "\u201c",
-    hellip: "\u2026", mdash: "\u2014", ndash: "\u2013", deg: "\u00b0",
-    frac12: "\u00bd", frac14: "\u00bc", frac34: "\u00be", times: "\u00d7",
-  };
+/** Decode HTML entities left by recipe partners / JSON-LD / captions
+ *  ("don&#39;t", "butter &amp; sugar", "it&#8217;s", "&frac12; cup",
+ *  double-encoded "&amp;#8217;"). Unknown entities are left as-is;
+ *  invalid code points never throw. */
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: "&", quot: '"', apos: "'", lt: "<", gt: ">", nbsp: " ",
+  ensp: " ", emsp: " ", thinsp: "\u2009", shy: "",
+  rsquo: "\u2019", lsquo: "\u2018", rdquo: "\u201d", ldquo: "\u201c",
+  sbquo: "\u201a", bdquo: "\u201e", prime: "\u2032", Prime: "\u2033",
+  hellip: "\u2026", mdash: "\u2014", ndash: "\u2013", minus: "\u2212",
+  deg: "\u00b0", plusmn: "\u00b1", times: "\u00d7", divide: "\u00f7",
+  frac12: "\u00bd", frac13: "\u2153", frac14: "\u00bc",
+  frac15: "\u2155", frac16: "\u2159", frac18: "\u215b",
+  frac23: "\u2154", frac25: "\u2156", frac34: "\u00be",
+  frac35: "\u2157", frac38: "\u215c", frac45: "\u2158",
+  frac56: "\u215a", frac58: "\u215d", frac78: "\u215e",
+  sup1: "\u00b9", sup2: "\u00b2", sup3: "\u00b3",
+  copy: "\u00a9", reg: "\u00ae", trade: "\u2122",
+  cent: "\u00a2", pound: "\u00a3", euro: "\u20ac", yen: "\u00a5",
+  curren: "\u00a4", sect: "\u00a7", para: "\u00b6", middot: "\u00b7",
+  bull: "\u2022", dagger: "\u2020", Dagger: "\u2021", permil: "\u2030",
+  laquo: "\u00ab", raquo: "\u00bb", iexcl: "\u00a1", iquest: "\u00bf",
+  agrave: "\u00e0", aacute: "\u00e1", acirc: "\u00e2", atilde: "\u00e3",
+  auml: "\u00e4", aring: "\u00e5", aelig: "\u00e6", ccedil: "\u00e7",
+  egrave: "\u00e8", eacute: "\u00e9", ecirc: "\u00ea", euml: "\u00eb",
+  igrave: "\u00ec", iacute: "\u00ed", icirc: "\u00ee", iuml: "\u00ef",
+  ntilde: "\u00f1", ograve: "\u00f2", oacute: "\u00f3", ocirc: "\u00f4",
+  otilde: "\u00f5", ouml: "\u00f6", oslash: "\u00f8", ugrave: "\u00f9",
+  uacute: "\u00fa", ucirc: "\u00fb", uuml: "\u00fc", yacute: "\u00fd",
+  yuml: "\u00ff", Agrave: "\u00c0", Aacute: "\u00c1", Acirc: "\u00c2",
+  Atilde: "\u00c3", Auml: "\u00c4", Aring: "\u00c5", AElig: "\u00c6",
+  Ccedil: "\u00c7", Egrave: "\u00c8", Eacute: "\u00c9", Ecirc: "\u00ca",
+  Euml: "\u00cb", Igrave: "\u00cc", Iacute: "\u00cd", Icirc: "\u00ce",
+  Iuml: "\u00cf", Ntilde: "\u00d1", Ograve: "\u00d2", Oacute: "\u00d3",
+  Ocirc: "\u00d4", Otilde: "\u00d5", Ouml: "\u00d6", Oslash: "\u00d8",
+  Ugrave: "\u00d9", Uacute: "\u00da", Ucirc: "\u00db", Uuml: "\u00dc",
+  Yacute: "\u00dd", szlig: "\u00df", oelig: "\u0153", OElig: "\u0152",
+  scaron: "\u0161", Scaron: "\u0160", zcaron: "\u017e", Zcaron: "\u017d",
+  fnof: "\u0192", circ: "\u02c6", tilde: "\u02dc",
+  alpha: "\u03b1", beta: "\u03b2", gamma: "\u03b3", delta: "\u03b4",
+  epsilon: "\u03b5", theta: "\u03b8", lambda: "\u03bb", mu: "\u03bc",
+  pi: "\u03c0", sigma: "\u03c3", tau: "\u03c4", phi: "\u03c6",
+  omega: "\u03c9", Alpha: "\u0391", Beta: "\u0392", Gamma: "\u0393",
+  Delta: "\u0394", Theta: "\u0398", Lambda: "\u039b", Pi: "\u03a0",
+  Sigma: "\u03a3", Phi: "\u03a6", Omega: "\u03a9",
+  infin: "\u221e", ne: "\u2260", le: "\u2264", ge: "\u2265",
+  asymp: "\u2248", equiv: "\u2261", radic: "\u221a", sum: "\u2211",
+  prod: "\u220f", int: "\u222b", part: "\u2202", nabla: "\u2207",
+  larr: "\u2190", uarr: "\u2191", rarr: "\u2192", darr: "\u2193",
+  harr: "\u2194", hearts: "\u2665", star: "\u2605", check: "\u2713",
+};
+const fromCodePoint = (n: number, fallback: string) =>
+  Number.isInteger(n) && n > 0 && n <= 0x10ffff
+    && !(n >= 0xd800 && n <= 0xdfff)
+    ? String.fromCodePoint(n) : fallback;
+function decodeOnce(v: string): string {
   return v
-    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
-    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
-    .replace(/&([a-z]+);/gi, (m, name) => named[name.toLowerCase()] ?? m);
+    .replace(/&#x([0-9a-f]+);?/gi,
+      (m, h) => fromCodePoint(parseInt(h, 16), m))
+    .replace(/&#(\d+);?/g,
+      (m, d) => fromCodePoint(parseInt(d, 10), m))
+    .replace(/&([A-Za-z][A-Za-z0-9]+);/g,
+      (m, name) => NAMED_ENTITIES[name]
+        ?? NAMED_ENTITIES[name.toLowerCase()] ?? m)
+    // Semicolon-less forms partners emit ("fish &amp chips"); only
+    // known names, and only before a non-word character.
+    .replace(/&(amp|quot|apos|lt|gt|nbsp|copy|reg|deg)(?![A-Za-z0-9])/gi,
+      (_, name) => NAMED_ENTITIES[name.toLowerCase()]);
+}
+export function decodeEntities(v: string): string {
+  if (!v || !v.includes("&")) return v;
+  let out = v;
+  // Double-encoded partner text ("&amp;#8217;") needs a second pass;
+  // cap it so literal entity examples cannot loop.
+  for (let i = 0; i < 3; i++) {
+    const next = decodeOnce(out);
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+/** Decode entities in every string of an extracted/stored recipe
+ *  (title, summary, ingredients, detail, method, tools, tags…).
+ *  Data URLs are left untouched. Reprocessing on read fixes recipes
+ *  stored before decoding existed, without a migration. */
+export function decodeEntitiesDeep<T>(value: T): T {
+  if (typeof value === "string")
+    return (value.startsWith("data:") ? value
+      : decodeEntities(value)) as T;
+  if (Array.isArray(value))
+    return value.map((v) => decodeEntitiesDeep(v)) as T;
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>))
+      out[k] = decodeEntitiesDeep(v);
+    return out as T;
+  }
+  return value;
 }
 
 /** schema.org duration -> labelled card time. Handles full ISO

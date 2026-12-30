@@ -108,7 +108,7 @@ test("method boxes: plain steps stay one unlabelled group", () => {
   assert.equal(groups[0].rows.length, 3);
 });
 
-import { decodeEntities, labelledDuration, methodSectionNames } from "./import-sections.ts";
+import { decodeEntities, decodeEntitiesDeep, labelledDuration, methodSectionNames } from "./import-sections.ts";
 
 test("To make the cake headings segment like For the cake", () => {
   const groups = groupMethodSteps([
@@ -208,4 +208,21 @@ test("Japanese Strawberry Shortcake: split WPRM lines segment by component", () 
     "1 tsp Vanilla extract (for the Whipped Cream)",
     "370g Strawberries (13oz) (assembly)",
   ]);
+});
+
+test("partner entities: named, hex, double-encoded, deep", () => {
+  assert.equal(
+    decodeEntities("It&#8217;s &frac12; cup, spooned &amp; leveled &mdash; caf&eacute;"),
+    "It\u2019s \u00bd cup, spooned & leveled \u2014 caf\u00e9");
+  assert.equal(decodeEntities("&amp;#8217; &#x27; &unknown; &#99999999;"),
+    "\u2019 ' &unknown; &#99999999;");
+  assert.deepEqual(decodeEntitiesDeep({
+    title: "Mom&#8217;s &amp; Dad&#8217;s",
+    ingredientsDetail: [{ name: "flour (spooned &amp; leveled)" }],
+    imageUrl: "data:image/jpeg;base64,abc&amp;def",
+  }), {
+    title: "Mom\u2019s & Dad\u2019s",
+    ingredientsDetail: [{ name: "flour (spooned & leveled)" }],
+    imageUrl: "data:image/jpeg;base64,abc&amp;def",
+  });
 });

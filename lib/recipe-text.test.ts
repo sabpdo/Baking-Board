@@ -78,3 +78,12 @@ test("alt-measure parentheticals are amounts, not components", () => {
     componentOfIngredientLine("60g Whole milk (1/4 cup) (for the Sponge)"), "Sponge");
   assert.equal(componentOfIngredientLine("1 cup butter (for the frosting)"), "frosting");
 });
+
+test("pasted partner text entities decode", () => {
+  const r = parsePastedRecipe(
+    "Mom&#8217;s Cake\nIngredients\n&frac12; cup sugar &amp; spice\n" +
+    "Instructions\nMix. It&#8217;s ready when golden.");
+  assert.equal(r.title, "Mom\u2019s Cake");
+  assert.deepEqual(r.ingredients, ["\u00bd cup sugar & spice"]);
+  assert.deepEqual(r.method, ["Mix. It\u2019s ready when golden."]);
+});

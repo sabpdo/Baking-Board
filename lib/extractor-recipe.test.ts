@@ -125,3 +125,21 @@ test("prep-note parentheticals are not components; repeated ones are", () => {
   assert.deepEqual(groupMethodSteps(r.method).map((g) => g.label),
     [null, "For the brownie batter", "For the cream"]);
 });
+
+test("extractor entities decode in every field (Sally apple cake)", () => {
+  const r = normalizeExtractorRecipe({
+    title: "Apple &amp; Spice Cake",
+    summary: "It&#8217;s cozy.",
+    ingredients: ["2/3 cup flour (spooned &amp; leveled)"],
+    ingredientsDetail: [{ amount: "2/3 cup",
+      name: "flour (spooned &amp; leveled)" }],
+    method: ["Beat until creamy. (It&#8217;s ok if curdled.)"],
+    tools: ["9&times;13-inch pan"],
+  });
+  assert.equal(r.title, "Apple & Spice Cake");
+  assert.equal(r.summary, "It\u2019s cozy.");
+  assert.deepEqual(r.ingredients, ["2/3 cup flour (spooned & leveled)"]);
+  assert.equal(r.ingredientsDetail[0].name, "flour (spooned & leveled)");
+  assert.deepEqual(r.method, ["Beat until creamy. (It\u2019s ok if curdled.)"]);
+  assert.deepEqual(r.tools, ["9\u00d713-inch pan"]);
+});
