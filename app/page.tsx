@@ -2213,6 +2213,7 @@ type DiscoverReel = {
 
 const reelThemeOf = (r: DiscoverReel): string => {
   const t = `${r.searchQuery} ${r.title}`.toLowerCase();
+  if (/technique/.test(t)) return "Techniques";
   if (/cheesecake/.test(t)) return "Cheesecake";
   if (/tiramisu|panna cotta|mousse|no-bake|no bake|chilled/.test(t)) return "Chilled";
   if (/brookie|blondie|brownie/.test(t)) return "Brownies & bars";

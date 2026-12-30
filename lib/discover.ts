@@ -14,7 +14,7 @@ export interface DiscoverReel {
 
 export const SEED_REELS = seed as DiscoverReel[];
 
-const BAKING = /brookie|cookie|cake|cheesecake|tiramisu|brownie|blondie|croissant|banana bread|tart|muffin|baking|bake|pastry|bread|pavlova|meringue|macaron|scone|crumble|pie\b|frosting|icing|dough/i;
+const BAKING = /brookie|cookie|cake|cheesecake|tiramisu|brownie|blondie|croissant|banana bread|tart|muffin|baking|bake|pastry|bread|pavlova|meringue|macaron|scone|crumble|pie\b|frosting|icing|dough|technique|piping|buttercream|batter|macaronage|crumb coat|folding|sourdough/i;
 
 /** One plain line about the bake. Raw AI captions describing the
  *  creator, stopping mid-sentence, or running long become a line
@@ -57,6 +57,7 @@ export function cleanReel(input: any): DiscoverReel | null {
 /** Broad bake category for variety ordering (not shown as a label). */
 export function reelTheme(r: DiscoverReel): string {
   const t = `${r.searchQuery} ${r.title}`.toLowerCase();
+  if (/technique/.test(t)) return "techniques";
   if (/cheesecake/.test(t)) return "cheesecake";
   if (/tiramisu|panna cotta|mousse|no-bake|no bake|chilled/.test(t)) return "chilled";
   if (/brookie|blondie|brownie|bar\b/.test(t)) return "brownies & bars";
@@ -177,7 +178,7 @@ export async function insertReels(reels: DiscoverReel[]): Promise<number> {
  *  merged in memory behind the Neon rows instead of being re-inserted
  *  on every GET. Without a database the seed itself is served, clearly
  *  flagged configured:false. */
-export async function listReels(limit = 200): Promise<{ configured: boolean; reels: DiscoverReel[] }> {
+export async function listReels(limit = 240): Promise<{ configured: boolean; reels: DiscoverReel[] }> {
   if (!dbConfigured()) return { configured: false, reels: varietyOrder([...SEED_REELS].reverse()).slice(0, limit) };
   await ensureSchema();
   const q = sql();
