@@ -36,7 +36,7 @@ export function methodFromInstructions(v: unknown): string[] {
     // assembly/finishing keep the source's own heading.
     const label = /^(for|assembl|finish|decorat|to\s)/i.test(name)
       || /^(ingredients?|instructions?|method|directions?|steps?)$/i.test(name)
-      ? name : `For the ${name}`;
+      ? name : `For the ${name.replace(/^the\s+/i, "")}`;
     const first = inner[0];
     return [`${label}: ${first.charAt(0).toLowerCase()}${first.slice(1)}`,
       ...inner.slice(1)];
@@ -67,6 +67,13 @@ const isHeading = (line: string, known: Set<string>) => {
   // Bare component name on the page ("Cake", "Frosting") for a known
   // "For the cake" method section.
   if (known.has(norm(`for the ${t}`))) return `For the ${t}`;
+  // Ingredient heading plural vs method singular ("The Toppings"
+  // over "The Topping" steps): same component, canonical singular.
+  const singular = t.replace(/s$/i, "");
+  if (singular !== t && (known.has(norm(singular))
+      || known.has(norm(`for the ${singular}`))
+      || known.has(norm(`the ${singular.replace(/^the\s+/i, "")}`))))
+    return `For the ${singular.replace(/^the\s+/i, "")}`;
   if (/^for (the|a|an)\b/i.test(t) && t.split(/\s+/).length <= 7) return t;
   if (/^(to serve|for serving|to assemble|assembling\b.*)$/i.test(t)
       && t.split(/\s+/).length <= 7) return t;
@@ -92,7 +99,10 @@ export function segmentIngredients(
   const assigned: (string | null)[] = ingredients.map(() => null);
   let next = 0;
   let heading: string | null = null;
-  const cleanLines = lines.map((l) => l.trim()).filter(Boolean);
+  // Drop symbol-only lines (WPRM checkbox "▢" before each row):
+  // they break both heading lookahead and ingredient windows.
+  const cleanLines = lines.map((l) => l.trim())
+    .filter((l) => /[\p{L}\p{N}]/u.test(l));
   for (let i = 0; i < cleanLines.length; i++) {
     if (next >= ingredients.length) break;
     const line = cleanLines[i];
@@ -110,11 +120,14 @@ export function segmentIngredients(
     const wt = wanted[next];
     if (!wt.length) continue;
     // WP Recipe Maker splits amount / unit / name over separate
-    // lines ("60", "g", "Whole milk (1/4 cup)"), so match against a
-    // window of up to three consecutive lines joined. Page lines
-    // also add gram weights the JSON-LD omits, so match when the
-    // ingredient's tokens appear in order.
-    for (let span = 1; span <= 3 && i + span <= cleanLines.length; span++) {
+    // lines ("60", "g", "Whole milk (1/4 cup)"), and prep notes get
+    // their own line too ("55", "g", "unsalted butter", "melted"),
+    // so match against a window of up to five consecutive lines
+    // joined. Page lines also add gram weights the JSON-LD omits,
+    // so match when the ingredient's tokens appear in order. A
+    // too-narrow window stalls sequential matching on that row and
+    // every later ingredient goes unmatched (pineapple buns bug).
+    for (let span = 1; span <= 5 && i + span <= cleanLines.length; span++) {
       const nt = tokens(cleanLines.slice(i, i + span).join(" "));
       let wi = 0;
       for (const t of nt) if (t === wt[wi]) wi++;

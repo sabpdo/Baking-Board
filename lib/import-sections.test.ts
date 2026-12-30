@@ -226,3 +226,55 @@ test("partner entities: named, hex, double-encoded, deep", () => {
     imageUrl: "data:image/jpeg;base64,abc&amp;def",
   });
 });
+
+test("Pineapple Buns: checkbox lines, prep-note lines, The-headings segment", () => {
+  const instructions = [
+    { "@type": "HowToSection", name: "The Tangzhong", itemListElement: [
+      { text: "Whisk the flour and water." }] },
+    { "@type": "HowToSection", name: "The Dough", itemListElement: [
+      { text: "Heat the milk." }] },
+    { "@type": "HowToSection", name: "The Topping", itemListElement: [
+      { text: "Mix the topping." }] },
+  ];
+  const method = methodFromInstructions(instructions);
+  assert.deepEqual(method, [
+    "For the Tangzhong: whisk the flour and water.",
+    "For the Dough: heat the milk.",
+    "For the Topping: mix the topping.",
+  ]);
+  // Card lines as elasdenis.com serves them: checkbox, amount, unit,
+  // name, and prep notes each on their own line; ingredient heading
+  // is "The Toppings" (plural) and Egg Wash has no method section.
+  const lines = [
+    "Ingredients", "The Tangzhong",
+    "▢", "20", "g", "all-purpose flour",
+    "▢", "⅓", "cup", "water",
+    "The Dough",
+    "▢", "1/2", "cup", "milk",
+    "▢", "55", "g", "unsalted butter", "melted",
+    "The Toppings",
+    "▢", "135", "g", "sugar",
+    "▢", "55", "g", "unsalted butter", "at room temperature",
+    "The Egg Wash",
+    "▢", "1", "Tbsp.", "milk",
+    "▢", "1", "egg yolk",
+  ];
+  const ingredients = [
+    "20 g all-purpose flour", "⅓ cup water", "1/2 cup milk",
+    "55 g unsalted butter (melted)", "135 g sugar",
+    "55 g unsalted butter (at room temperature)",
+    "1 Tbsp. milk", "1 egg yolk",
+  ];
+  const out = segmentIngredients(lines, ingredients,
+    [...sectionNames(instructions), ...methodSectionNames(method)]);
+  assert.deepEqual(out, [
+    "20 g all-purpose flour (for the Tangzhong)",
+    "⅓ cup water (for the Tangzhong)",
+    "1/2 cup milk (for the Dough)",
+    "55 g unsalted butter (melted) (for the Dough)",
+    "135 g sugar (for the Topping)",
+    "55 g unsalted butter (at room temperature) (for the Topping)",
+    "1 Tbsp. milk (for the Egg Wash)",
+    "1 egg yolk (for the Egg Wash)",
+  ]);
+});
