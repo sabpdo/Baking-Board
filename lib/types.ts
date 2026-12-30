@@ -13,6 +13,10 @@ export interface Recipe {
   groupLabel: string | null; variantNote: string | null;
   extractionSource: string | null; sortOrder: number;
   imageUrl?: string | null; imported?: boolean;
+  /** Extractor-queue imports only: the queue row id and the baker who
+   *  submitted it. Set by /api/extractor, never stored in a profile;
+   *  ownerId is what makes the recipe deletable by its importer. */
+  extractorId?: string; ownerId?: string;
   /** Optional special tools & pans, only when the source names them. */
   tools?: string[];
 }

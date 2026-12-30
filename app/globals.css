@@ -2732,6 +2732,12 @@ input.field-missing::placeholder,textarea.field-missing::placeholder{color:#b455
 .uploaded-delete:hover{color:var(--tomato,#d93a2b);background:rgba(217,58,43,.08)}
 .uploaded-delete .ui-icon{width:18px;height:18px}
 .recipe-delete-btn:hover{border-color:var(--tomato,#d93a2b);color:var(--tomato,#d93a2b)}
+/* Trash on my own added recipe cards, under the Imported badge. */
+.card-delete-btn{position:absolute;left:12px;top:52px;z-index:4;display:grid;place-items:center;
+  width:36px;height:36px;border:2px solid var(--card-ink,#2b2118);border-radius:50%;
+  background:rgba(250,246,238,.94);color:var(--card-ink,#2b2118);cursor:pointer}
+.card-delete-btn:hover{color:var(--tomato,#d93a2b);border-color:var(--tomato,#d93a2b)}
+.card-delete-btn .ui-icon{width:17px;height:17px}
 .settings-subhead{font-size:1rem;margin:18px 0 8px}
 .account-settings .account-danger{margin-top:18px}
 @media(max-width:640px){

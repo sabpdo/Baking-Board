@@ -21,9 +21,11 @@ import { missingImportFields, type MissingField } from "@/lib/import-checks";
 import { componentOfIngredientLine, parsePastedRecipe as parsePasted } from "@/lib/recipe-text";
 import { groupVersions, sameItem, versionKey } from "@/lib/versions";
 import { groupMethodSteps } from "@/lib/import-sections";
-import { normalizeEmail, welcomeGreeting } from "@/lib/account";
+import { localCopyAddsData, normalizeEmail, sameBakerName,
+  welcomeGreeting } from "@/lib/account";
 import { toolsForRecipe } from "@/lib/recipe-tools";
 import { COMMON_TOOLS, toolStatus } from "@/lib/pantry-tools";
+import { deleteOwnRecipe, isOwnRecipe } from "@/lib/own-recipes";
 
 /** Missing-field highlights for import review / recipe editing.
  *  Derived from the current draft, so filling a field clears it.
@@ -227,21 +229,23 @@ function mergeProfile(server: Profile, local?: Profile): Profile {
     photos: withoutDeleted(photos), imported };
 }
 
-/** Delete one of my own uploaded recipes, with the favorite / made /
- *  rating / photos / ingredient ticks that belonged to it, and record
- *  a tombstone so no stale copy brings it back. Only ever applied to
- *  the logged-in baker's own profile (the state API saves nobody
- *  else's), and only for ids in that profile's own imported list. */
-function deleteOwnImported(p: Profile, id: number): Profile {
-  if (!(p.imported ?? []).some((x) => x.id === id)) return p;
-  const drop = <T,>(rec: Record<number, T> | undefined): Record<number, T> =>
-    Object.fromEntries(Object.entries(rec ?? {}).filter(([k]) => Number(k) !== id));
-  return { ...p,
-    imported: (p.imported ?? []).filter((x) => x.id !== id),
-    deletedImportedIds: [...new Set([...(p.deletedImportedIds ?? []), id])],
-    favs: p.favs.filter((f) => f !== id),
-    done: drop(p.done), ratings: drop(p.ratings), photos: drop(p.photos),
-    checkedIngredients: drop(p.checkedIngredients) };
+/** Delete one of my own added recipes (uploaded, or imported through
+ *  the extractor queue) from my profile, tombstone included. See
+ *  lib/own-recipes. Only ever applied to the logged-in baker's own
+ *  profile, and only after isOwnRecipe says the recipe is theirs. */
+const deleteOwnImported = deleteOwnRecipe;
+
+/** Server half of deleting an extractor-queue import: the queue row
+ *  becomes a tombstone so the recipe leaves everyone's book and no
+ *  stale feed brings it back. The API only honors the submitter.
+ *  Resolves true when the server confirmed the deletion. */
+async function deleteExtractorRecipe(r: Recipe): Promise<boolean> {
+  try {
+    const res = await fetch("/api/extractor", { method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ extractorId: r.extractorId, recipeId: r.id }) });
+    return res.ok;
+  } catch { return false; }
 }
 
 /** Rescue a split identity: the same baker can exist twice — a
@@ -251,23 +255,20 @@ function deleteOwnImported(p: Profile, id: number): Profile {
  *  0 bakes while 22 sat under the other profile, and the load-time
  *  merge then discarded the local copy. When a local profile's name
  *  matches the logged-in baker's (one is a prefix of the other) and
- *  it holds data, union-merge it into mine and drop the duplicate.
+ *  it holds data the server copy does not, union-merge it into mine
+ *  and drop the duplicate. A local copy that is only the sanitized
+ *  public echo of the server profile (the usual fresh-tab case:
+ *  one rating, no done/pantry) must NOT rescue: it merged nothing,
+ *  dropped the real other account from the UI, and hid the
+ *  merge-accounts offer, so the empty account looked like data loss.
  *  A differently-named baker on a shared device is never touched. */
-const nameKey = (n: string) => n.toLowerCase().replace(/[^a-z0-9]/g, "");
-const sameBakerName = (a: string, b: string) => {
-  const x = nameKey(a), y = nameKey(b);
-  return x.length >= 4 && y.length >= 4 && (x.startsWith(y) || y.startsWith(x));
-};
-const profileHasData = (p: Profile) =>
-  Object.keys(p.done ?? {}).length > 0 || (p.favs ?? []).length > 0 ||
-  (p.imported ?? []).length > 0 || Object.keys(p.ratings ?? {}).length > 0 ||
-  Object.keys(p.photos ?? {}).length > 0 || (p.pantry ?? []).length > 0;
 function rescueSplitIdentity(profiles: Profile[], mineId: string,
-    localProfiles: Profile[]): Profile[] {
+    localProfiles: Profile[], serverProfiles: Profile[] = profiles): Profile[] {
   const mine = profiles.find((p) => p.id === mineId);
   if (!mine) return profiles;
   const siblings = localProfiles.filter((p) =>
-    p.id !== mineId && sameBakerName(p.name, mine.name) && profileHasData(p));
+    p.id !== mineId && sameBakerName(p.name, mine.name) &&
+    localCopyAddsData(p, serverProfiles.find((sp) => sp.id === p.id)));
   if (!siblings.length) return profiles;
   let merged = mine;
   for (const sib of siblings) merged = mergeProfile(merged, sib);
@@ -309,6 +310,7 @@ export default function Home() {
   const [doneOnly, setDoneOnly] = useState(false);
   const [mineOnly, setMineOnly] = useState(false);
   const [openId, setOpenId] = useState<number | null>(null);
+  const [deleteCardTarget, setDeleteCardTarget] = useState<Recipe | null>(null);
   const [sheet, setSheet] = useState<null | "pantry" | "pantryGuest" | "profile">(null);
   // Back-button context: where a recipe was opened from, so its back
   // button returns there (profile/pantry/search) with a matching
@@ -413,7 +415,7 @@ export default function Home() {
               (p) => !serverProfiles.some((sp) => sp.id === p.id));
             const all = [...merged, ...localOnly];
             return { activeId: s.me?.id ?? prev.activeId,
-              profiles: s.me ? rescueSplitIdentity(all, s.me.id, prev.profiles) : all };
+              profiles: s.me ? rescueSplitIdentity(all, s.me.id, prev.profiles, serverProfiles) : all };
           });
           setMeId(s.me?.id ?? null);
           setLoggedIn(Boolean(s.me));
@@ -651,10 +653,26 @@ export default function Home() {
     setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) => (p.id === account?.id ? fn(p) : p)) }));
   };
 
+  // Delete one of my own added recipes from a card: extractor imports
+  // are tombstoned on the server first (so they leave everyone's book
+  // and cannot resurface), then my profile drops it with its marks.
+  const deleteOwnFromCard = async (r: Recipe) => {
+    setDeleteCardTarget(null);
+    if (!isOwnRecipe(r, me)) return;
+    if (r.extractorId && !(await deleteExtractorRecipe(r))) {
+      alert("Could not delete that recipe just now — try again in a little while.");
+      return;
+    }
+    setExtracted((prev) => prev.filter((x) => x.id !== r.id));
+    updateMe((p) => deleteOwnImported(p, r.id));
+  };
+
   // My uploads, minus anything I deleted (a stale local copy may
   // still list a deleted upload until the next merge).
-  const myUploadedIds = new Set((me?.imported ?? [])
-    .filter((r) => !(me?.deletedImportedIds ?? []).includes(r.id)).map((r) => r.id));
+  const myUploadedIds = new Set([
+    ...(me?.imported ?? []).map((r) => r.id),
+    ...extracted.filter((r) => loggedIn && r.ownerId === me?.id).map((r) => r.id),
+  ].filter((id) => !(me?.deletedImportedIds ?? []).includes(id)));
   const allRecipes = useMemo(() => {
     const seen = new Set<number>(); const out: Recipe[] = [];
     const mine = (me?.imported ?? [])
@@ -665,11 +683,19 @@ export default function Home() {
       .filter((p) => p.id !== me?.id)
       .flatMap((p) => (p.imported ?? [])
         .filter((r) => !(p.deletedImportedIds ?? []).includes(r.id)));
-    for (const r of [...(data?.recipes ?? []), ...mine, ...others, ...extracted])
+    // My deleted extractor imports stay hidden even if this tab's
+    // extractor feed predates the deletion.
+    const liveExtracted = extracted
+      .filter((r) => !(me?.deletedImportedIds ?? []).includes(r.id));
+    for (const r of [...(data?.recipes ?? []), ...mine, ...others, ...liveExtracted])
       if (!seen.has(r.id)) { seen.add(r.id); out.push(r); }
     return out;
   }, [data, db, me, extracted]);
-  const inMainGrid = (r: Recipe) => !r.imported || myUploadedIds.has(r.id);
+  // Extractor-queue imports are finished public recipes and belong in
+  // the grid (Imported badge and all); only another baker's direct
+  // uploads stay profile-only.
+  const inMainGrid = (r: Recipe) =>
+    !r.imported || Boolean(r.extractorId) || myUploadedIds.has(r.id);
   const recipesOnly = useMemo(() => allRecipes.filter((r) => !isTechnique(r) && inMainGrid(r)),
     [allRecipes]); // eslint-disable-line
   const techniques = useMemo(() => allRecipes.filter((r) => isTechnique(r) && inMainGrid(r)),
@@ -1005,14 +1031,16 @@ export default function Home() {
           <p className="count">{groups.length} technique{groups.length === 1 ? "" : "s"}</p>
           <section className="grid">
             {groups.map((g) => <RecipeCard key={g[0].id} group={g} me={me} pantry={pantry} db={db}
-              onOpen={() => openRecipe(g[0].id)} />)}
+              onOpen={() => openRecipe(g[0].id)}
+              onDeleteOwn={loggedIn ? setDeleteCardTarget : undefined} />)}
           </section>
           {!groups.length && <div className="empty-state"><BakingIcons variant="empty" /><p>No techniques match those filters.</p><button className="btn" onClick={clearFilters}>Clear all filters</button></div>}
         </>) : (<>
         <p className="count">{extractedReady ? groups.length : " "} recipe{groups.length === 1 ? "" : "s"}{favOnly ? " · favorites" : ""}{doneOnly ? " · made" : ""}{mineOnly ? " · your uploaded" : ""}</p>
         <section className="grid">
           {groups.map((g) => <RecipeCard key={g[0].id} group={g} me={me} pantry={pantry} db={db}
-            onOpen={() => openRecipe(g[0].id)} />)}
+            onOpen={() => openRecipe(g[0].id)}
+            onDeleteOwn={loggedIn ? setDeleteCardTarget : undefined} />)}
         </section>
         {!groups.length && <div className="empty-state"><BakingIcons variant="empty" /><p>Nothing matches those filters.</p><button className="btn" onClick={clearFilters}>Clear all filters</button></div>}
 
@@ -1042,6 +1070,12 @@ export default function Home() {
       <InstallPrompt />
       <footer><p>Baking Hub</p><button type="button" className="footer-how" onClick={() => setWelcomeOpen(true)}>How it works</button></footer>
 
+      {deleteCardTarget && isOwnRecipe(deleteCardTarget, me) && (
+        <ConfirmDialog title="Delete this recipe?"
+          body={`"${deleteCardTarget.title}" is a recipe you added. It will be removed from your book, along with your rating and bake photos for it. This cannot be undone.`}
+          confirmLabel="Delete recipe"
+          onConfirm={() => void deleteOwnFromCard(deleteCardTarget)}
+          onCancel={() => setDeleteCardTarget(null)} />)}
       {open && <RecipeModal key={open.id} recipe={open} variants={allRecipes.filter((r) => sameItem(r, open))}
         me={me} db={db} pantry={pantry} updateMe={updateMe} loggedIn={loggedIn} onRequireLogin={requireLogin}
         onSwitch={setOpenId} backLabel={recipeBackLabel} onClose={closeRecipe} />}
@@ -2219,7 +2253,7 @@ function avgRating(db: ProfileDB, id: number) {
   return rs.length ? { avg: rs.reduce((a, b) => a + b, 0) / rs.length, n: rs.length } : null;
 }
 
-function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Profile; pantry: Set<string>; db: ProfileDB; onOpen: () => void }) {
+function RecipeCard({ group, me, pantry, db, onOpen, onDeleteOwn }: { group: Recipe[]; me: Profile; pantry: Set<string>; db: ProfileDB; onOpen: () => void; onDeleteOwn?: (r: Recipe) => void }) {
   const r = group[0]; const miss = missingIngredients(r.ingredients, pantry);
   // Need-tools indicator, only once the baker tracks any tools —
   // before that every card would flag pans they may well own.
@@ -2250,6 +2284,11 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
         {(r.imported || r.category.toLowerCase() === "imported")
           ? <span className="badge imported-badge">Imported</span>
           : <span className="badge">{r.category}</span>}
+        {onDeleteOwn && isOwnRecipe(r, me) && (
+          <button type="button" className="card-delete-btn"
+            aria-label={`Delete ${r.title}`} title="Delete this recipe you added"
+            onClick={(e) => { e.stopPropagation(); onDeleteOwn(r); }}>
+            <Icon name="trash" /></button>)}
         <span className="badge-stack">
         {group.length > 1 && <span className="badge versions"
           title={`${group.length} takes on this bake, grouped into one card. Open it to switch between them.`}>
@@ -2354,6 +2393,10 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
   // only saves the session baker's own profile, so this cannot be
   // used to change anyone else's recipe.
   const ownImported = loggedIn && (me.imported ?? []).some((x) => x.id === r.id);
+  // Deleting covers both routes I added a recipe by: direct upload
+  // (in my imported list) and extractor-queue import (ownerId mine).
+  // Editing stays direct-upload only.
+  const ownDeletable = loggedIn && isOwnRecipe(r, me);
   const [recipeEdit, setRecipeEdit] = useState(false);
   const [editDraft, setEditDraft] = useState<null | {
     title: string; summary: string; ingredients: string; method: string;
@@ -2538,7 +2581,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
           {ownImported && (
             <button type="button" className="icon-btn" onClick={openRecipeEditor}>
               <Icon name="pencil" /> Edit</button>)}
-          {ownImported && (
+          {ownDeletable && (
             <button type="button" className="icon-btn recipe-delete-btn"
               onClick={() => setConfirm({ kind: "recipe" })}>
               <Icon name="trash" /> Delete</button>)}
@@ -2968,12 +3011,16 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
               </div>)}
           </div>
         </div>, document.body)}
-      {confirm?.kind === "recipe" && ownImported && (
+      {confirm?.kind === "recipe" && ownDeletable && (
         <ConfirmDialog title="Delete this recipe?"
-          body={`"${r.title}" is your upload. It will be removed from your book, along with your rating and bake photos for it. This cannot be undone.`}
+          body={`"${r.title}" is a recipe you added. It will be removed from your book, along with your rating and bake photos for it. This cannot be undone.`}
           confirmLabel="Delete recipe"
-          onConfirm={() => { setConfirm(null);
-            updateMe((p) => deleteOwnImported(p, r.id)); onClose(); }}
+          onConfirm={() => { setConfirm(null); void (async () => {
+            if (r.extractorId && !(await deleteExtractorRecipe(r))) {
+              alert("Could not delete that recipe just now — try again in a little while.");
+              return;
+            }
+            updateMe((p) => deleteOwnImported(p, r.id)); onClose(); })(); }}
           onCancel={() => setConfirm(null)} />)}
       {confirm?.kind === "review" && (
         <ConfirmDialog title="Delete your review?"
@@ -4498,7 +4545,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
   const [bakeSort, setBakeSort] = useState<"recent" | "rating">("recent");
   const [profileTab, setProfileTab] = useState<"bakes" | "uploaded" | "photos" | "following">("bakes");
   const [showAllPhotos, setShowAllPhotos] = useState(false);
-  const [deleteTarget, setDeleteTarget] = useState<null | { id: number; title: string }>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Recipe | null>(null);
   const [favOnly, setFavOnly] = useState(false);
   const [showAllBakes, setShowAllBakes] = useState(false);
   const allBakes = Object.entries(me.done)
@@ -4515,7 +4562,12 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
   const favorites = me.favs
     .map((id) => recipes.find((x) => x.id === id) ?? data.recipes.find((x) => x.id === id))
     .filter((r): r is Recipe => Boolean(r));
-  const uploaded = (me.imported ?? [])
+  // Uploaded = everything I added: direct uploads in my profile plus
+  // my extractor-queue imports (which live in the queue, not in
+  // me.imported, and used to be missing here with no way to delete).
+  const uploaded = [...(me.imported ?? []),
+      ...recipes.filter((r) => r.extractorId && r.ownerId === me.id
+        && !(me.imported ?? []).some((x) => x.id === r.id))]
     .filter((r) => !(me.deletedImportedIds ?? []).includes(r.id))
     .slice().sort((a, b) => b.id - a.id);
   const statLine = [
@@ -4778,13 +4830,13 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                   </button>
                   <button type="button" className="uploaded-delete"
                     aria-label={`Delete ${recipe.title}`}
-                    onClick={() => setDeleteTarget({ id: recipe.id, title: recipe.title })}>
+                    onClick={() => setDeleteTarget(recipe)}>
                     <Icon name="trash" /></button>
                 </li>))}
             </ul>
           ) : (
             <p className="account-empty">No uploads yet. Recipes you add with
-              Add will show here, and you can delete your own uploads any time.</p>
+              Add will show here, and you can delete your own added recipes any time.</p>
           )}
         </section>)}
 
@@ -4948,11 +5000,16 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
       </details>)}
       {deleteTarget && (
         <ConfirmDialog title="Delete this recipe?"
-          body={`"${deleteTarget.title}" is your upload. It will be removed from your book, along with your rating and bake photos for it. This cannot be undone.`}
+          body={`"${deleteTarget.title}" is a recipe you added. It will be removed from your book, along with your rating and bake photos for it. This cannot be undone.`}
           confirmLabel="Delete recipe"
-          onConfirm={() => { const id = deleteTarget.id; setDeleteTarget(null);
-            setDb({ ...db, profiles: db.profiles.map((p) =>
-              p.id === me.id ? deleteOwnImported(p, id) : p) }); }}
+          onConfirm={() => { const target = deleteTarget; setDeleteTarget(null);
+            void (async () => {
+              if (target.extractorId && !(await deleteExtractorRecipe(target))) {
+                alert("Could not delete that recipe just now — try again in a little while.");
+                return;
+              }
+              setDb({ ...db, profiles: db.profiles.map((p) =>
+                p.id === me.id ? deleteOwnImported(p, target.id) : p) }); })(); }}
           onCancel={() => setDeleteTarget(null)} />)}
     </div></Backdrop>
   );

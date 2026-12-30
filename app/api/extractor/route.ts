@@ -20,6 +20,11 @@ export const dynamic = "force-dynamic";
  *      photoUrl?, notes? }. Login required (session cookie); the
  *      submitter is taken from the session, never from the body.
  *      URLs validated http(s), 10 submissions/hour/IP.
+ * DELETE /api/extractor          -> delete my own finished import.
+ *      Body: { extractorId } or { recipeId }. Login required; only
+ *      the baker who submitted it can delete it. The row stays as a
+ *      'deleted' tombstone with its recipe cleared, so no stale feed
+ *      or late cron update can bring it back.
  * PATCH /api/extractor           -> cron processing update. Requires
  *      header x-extractor-token === EXTRACTOR_ADMIN_TOKEN (Vercel env).
  *      Body: { id, status, resultRecipe?, error? }.
@@ -28,7 +33,7 @@ export const dynamic = "force-dynamic";
  */
 
 const STATUSES = ["pending", "processing", "done", "failed"] as const;
-type Status = (typeof STATUSES)[number];
+type Status = (typeof STATUSES)[number] | "deleted";
 
 // Best-effort per-instance rate limit (serverless instances are ephemeral;
 // this blunts casual abuse, it is not a hard guarantee).
@@ -100,8 +105,12 @@ export async function GET(req: Request) {
     const me = await sessionBaker(req);
     return NextResponse.json({
       configured: true,
-      items: me ? items.filter((i) => i.submittedById === me.id) : [],
-      recipes: items.filter((i) => i.status === "done" && i.resultRecipe).map((i) => i.resultRecipe),
+      items: me ? items.filter((i) => i.submittedById === me.id && i.status !== "deleted") : [],
+      // Finished recipes are public; each carries its queue id and
+      // submitter so the importer (and only the importer) gets a
+      // Delete button for it.
+      recipes: items.filter((i) => i.status === "done" && i.resultRecipe)
+        .map((i) => ({ ...i.resultRecipe, extractorId: i.id, ownerId: i.submittedById })),
     });
   } catch (e) {
     return NextResponse.json({ configured: true, error: String(e), items: [], recipes: [] }, { status: 500 });
@@ -174,8 +183,41 @@ export async function PATCH(req: Request) {
         result_recipe = ${resultRecipe ? JSON.stringify(resultRecipe) : null}::jsonb,
         error = ${clip(body.error, 2000)},
         updated_at = now()
-    WHERE id = ${id}
+    WHERE id = ${id} AND status <> 'deleted'
     RETURNING id, status`;
-  if (!rows.length) return NextResponse.json({ error: "Queue item not found." }, { status: 404 });
+  if (!rows.length) return NextResponse.json({ error: "Queue item not found (or deleted by its importer)." }, { status: 404 });
   return NextResponse.json({ configured: true, item: rows[0] });
+}
+
+export async function DELETE(req: Request) {
+  if (!dbConfigured())
+    return NextResponse.json({ configured: false, error: "Deleting is unavailable right now — try again in a little while." }, { status: 503 });
+  const me = await sessionBaker(req);
+  if (!me)
+    return NextResponse.json({ error: "Log in to delete your imported recipes." }, { status: 401 });
+  const body = await req.json().catch(() => ({}));
+  const extractorId = clip(body.extractorId, 120);
+  const recipeId = Number.isFinite(body.recipeId) ? String(Math.trunc(body.recipeId)) : null;
+  if (!extractorId && !recipeId)
+    return NextResponse.json({ error: "extractorId or recipeId is required." }, { status: 400 });
+  await ensureSchema();
+  const q = sql();
+  // Owner-only, enforced in the WHERE clause: another baker's import
+  // matches no row here. The row is kept as a tombstone (recipe
+  // cleared) so the deletion sticks everywhere.
+  const rows = extractorId
+    ? await q`
+        UPDATE extractor_queue
+        SET status = 'deleted', result_recipe = NULL, error = NULL, updated_at = now()
+        WHERE id = ${extractorId} AND submitted_by_id = ${me.id} AND status <> 'deleted'
+        RETURNING id`
+    : await q`
+        UPDATE extractor_queue
+        SET status = 'deleted', result_recipe = NULL, error = NULL, updated_at = now()
+        WHERE submitted_by_id = ${me.id} AND status <> 'deleted'
+          AND result_recipe ->> 'id' = ${recipeId}
+        RETURNING id`;
+  if (!rows.length)
+    return NextResponse.json({ error: "That imported recipe is not yours to delete." }, { status: 404 });
+  return NextResponse.json({ configured: true, deleted: rows.map((r: any) => r.id) });
 }

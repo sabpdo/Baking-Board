@@ -51,6 +51,9 @@ CREATE TABLE IF NOT EXISTS extractor_queue (
   created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS extractor_queue_status_created_idx
   ON extractor_queue (status, created_at);
+ALTER TABLE extractor_queue DROP CONSTRAINT IF EXISTS extractor_queue_status_check;
+ALTER TABLE extractor_queue ADD CONSTRAINT extractor_queue_status_check
+  CHECK (status IN ('pending','processing','done','failed','deleted'));
 CREATE TABLE IF NOT EXISTS discover_reels (
   shortcode TEXT PRIMARY KEY,
   url TEXT NOT NULL UNIQUE,
