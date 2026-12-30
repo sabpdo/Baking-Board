@@ -340,6 +340,39 @@ export default function Home() {
   const refreshRef = useRef<(() => void) | null>(null);
   const feedRefreshRef = useRef<(() => void) | null>(null);
   const lastRefreshRef = useRef(0);
+  // Phone tab row: the five view tabs scroll sideways in one row, so
+  // track which edges still hide tabs and show a fade + arrow there.
+  // Without it Discover/Techniques sit off-screen with no hint.
+  const tabsRef = useRef<HTMLElement>(null);
+  const [tabsHint, setTabsHint] = useState({ left: false, right: false });
+  const updateTabsHint = () => {
+    const el = tabsRef.current;
+    if (!el) return;
+    const max = el.scrollWidth - el.clientWidth;
+    const next = { left: el.scrollLeft > 4, right: max - el.scrollLeft > 4 };
+    setTabsHint((prev) => prev.left === next.left && prev.right === next.right ? prev : next);
+  };
+  useEffect(() => {
+    updateTabsHint();
+    const el = tabsRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(updateTabsHint);
+    ro.observe(el);
+    window.addEventListener("resize", updateTabsHint);
+    document.fonts?.ready.then(updateTabsHint).catch(() => {});
+    return () => { ro.disconnect(); window.removeEventListener("resize", updateTabsHint); };
+  }, [view, loggedIn, data]); // eslint-disable-line
+  // Keep the active tab visible in the scrolling row (e.g. landing on
+  // Techniques from search while the row is scrolled to Recipes).
+  useEffect(() => {
+    const el = tabsRef.current;
+    const on = el?.querySelector<HTMLElement>("button.on");
+    if (!el || !on) return;
+    const left = on.offsetLeft, right = left + on.offsetWidth;
+    if (left < el.scrollLeft + 8 || right > el.scrollLeft + el.clientWidth - 44)
+      el.scrollTo({ left: Math.max(0, left - 12),
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  }, [view]);
 
   useEffect(() => {
     Promise.all(["/data-a.json", "/data-b.json"].map((u) => fetch(u).then((r) => r.json())))
@@ -788,13 +821,21 @@ export default function Home() {
 
       <div className="toolbar"><div className="toolbar-inner">
         <div className="nav-primary">
-          <nav aria-label="View" className="view-tabs">
+          <div className={`view-tabs-wrap${tabsHint.left ? " can-left" : ""}${tabsHint.right ? " can-right" : ""}`}>
+          <nav aria-label="View" className="view-tabs" ref={tabsRef} onScroll={updateTabsHint}>
             <button className={view === "recipes" ? "on" : ""} aria-current={view === "recipes" ? "page" : undefined} onClick={() => goView("recipes")}>Recipes</button>
             <button className={view === "today" ? "on" : ""} aria-current={view === "today" ? "page" : undefined} onClick={() => goView("today")}>Bake today</button>
             <button className={view === "watch" ? "on" : ""} aria-current={view === "watch" ? "page" : undefined} onClick={() => goView("watch")}>Watch</button>
             <button className={view === "discover" ? "on" : ""} aria-current={view === "discover" ? "page" : undefined} onClick={() => goView("discover")}>Discover</button>
             <button className={view === "techniques" ? "on" : ""} aria-current={view === "techniques" ? "page" : undefined} onClick={() => goView("techniques")}>Techniques</button>
           </nav>
+          {tabsHint.right && (
+            <button type="button" className="view-tabs-more" aria-label="Show more tabs"
+              onClick={() => tabsRef.current?.scrollBy({ left: 180,
+                behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" })}>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7" /></svg>
+            </button>)}
+          </div>
           <div className="nav-primary-right">
             <button className={`btn btn-primary nav-add${view === "add" ? " on" : ""}`}
               aria-current={view === "add" ? "page" : undefined} onClick={() => goView("add")}>

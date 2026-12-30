@@ -2802,3 +2802,35 @@ input.field-missing::placeholder,textarea.field-missing::placeholder{color:#b455
 .tools-box li{display:grid;grid-template-columns:auto 1fr;align-items:start;column-gap:8px}
 .tools-box li .tool-mark{margin-top:3px}
 .tools-box li .tool-add{grid-column:2;justify-self:start;margin-top:4px}
+
+/* ===== phone tab row scroll hint (Dec 29, 2026) =====
+   On phones the five view tabs share one sideways-scrolling row
+   with Add / Log in, so Discover and Techniques start off-screen.
+   A cream fade plus a chevron button on the edge that still hides
+   tabs says the row scrolls; both clear once scrolled to the end.
+   The row keeps end padding so the last tab scrolls clear of the
+   chevron instead of stopping underneath it. */
+.view-tabs-wrap{position:relative;flex:none;min-width:0}
+.view-tabs-more{display:none}
+@media(max-width:760px){
+  .view-tabs-wrap{flex:1 1 auto}
+  .nav-primary .view-tabs{padding-right:40px;scroll-padding-right:48px;
+    -webkit-overflow-scrolling:touch}
+  .view-tabs-wrap::before,.view-tabs-wrap::after{content:"";position:absolute;
+    top:0;bottom:0;width:46px;z-index:2;pointer-events:none;opacity:0;
+    transition:opacity .2s ease}
+  .view-tabs-wrap::before{left:0;
+    background:linear-gradient(to right,var(--cream,#fdf6ec),transparent)}
+  .view-tabs-wrap::after{right:0;
+    background:linear-gradient(to left,var(--cream,#fdf6ec) 55%,transparent)}
+  .view-tabs-wrap.can-left::before,.view-tabs-wrap.can-right::after{opacity:1}
+  .view-tabs-more{position:absolute;right:2px;top:50%;transform:translateY(-50%);
+    z-index:3;display:grid;place-items:center;width:30px;height:30px;padding:0;
+    border:1.5px solid var(--line);border-radius:999px;background:var(--paper,#fffdf8);
+    color:var(--caramel-dark,#9c4a18);box-shadow:var(--shadow);cursor:pointer}
+  .view-tabs-more svg{width:16px;height:16px;fill:none;stroke:currentColor;
+    stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
+}
+@media(prefers-reduced-motion:reduce){
+  .view-tabs-wrap::before,.view-tabs-wrap::after{transition:none}
+}
