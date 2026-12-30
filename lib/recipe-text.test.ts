@@ -67,3 +67,14 @@ test("no section headings: amounts are ingredients, long lines are steps", () =>
   assert.deepEqual(r.ingredients, ["1 cup flour", "2 eggs"]);
   assert.equal(r.method.length, 1);
 });
+
+import { componentOfIngredientLine } from "./recipe-text.ts";
+
+test("alt-measure parentheticals are amounts, not components", () => {
+  assert.equal(componentOfIngredientLine("60g Whole milk (1/4 cup)"), null);
+  assert.equal(componentOfIngredientLine("370g Strawberries (13oz)"), null);
+  assert.equal(componentOfIngredientLine("55g Cornstarch (1/3 cup 2 tbsp)"), null);
+  assert.equal(
+    componentOfIngredientLine("60g Whole milk (1/4 cup) (for the Sponge)"), "Sponge");
+  assert.equal(componentOfIngredientLine("1 cup butter (for the frosting)"), "frosting");
+});

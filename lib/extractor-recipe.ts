@@ -80,7 +80,9 @@ const bareParen = (name: string): string | null => {
   const m = name.match(/\(([^)]+)\)\s*$/);
   if (!m || /^for\b/i.test(m[1])) return null;
   const c = m[1].trim();
-  if (!c || c.split(/\s+/).length > 5 || /[,;]/.test(c)
+  // Alt measures ("(1/3 cup)", "(13oz)") repeat across rows too, but
+  // they are amounts, not components.
+  if (!c || c.split(/\s+/).length > 5 || /[,;]/.test(c) || /\d/.test(c)
       || /optional|room|temperature|prepared|divided|plus|more|taste|notes|sifted|softened|beaten|such as|about|any\b/i.test(c))
     return null;
   return c;

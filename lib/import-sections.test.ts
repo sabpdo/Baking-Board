@@ -142,8 +142,8 @@ test("bare page headings match known method sections", () => {
      "2 cups powdered sugar"],
     ["2 cups flour", "3 eggs", "1 cup butter", "2 cups powdered sugar"],
     ["For the cake", "For the frosting"]);
-  assert.equal(inOrder[0], "2 cups flour (for the cake)");
-  assert.equal(inOrder[3], "2 cups powdered sugar (for the frosting)");
+  assert.equal(inOrder[0], "2 cups flour (for the Cake)");
+  assert.equal(inOrder[3], "2 cups powdered sugar (for the Frosting)");
 });
 
 test("entities and ISO durations decode", () => {
@@ -154,4 +154,58 @@ test("entities and ISO durations decode", () => {
   assert.equal(labelledDuration("PT38M", "bake"), "38 min bake");
   assert.equal(labelledDuration("P1DT2H", "total"), "26 hr total");
   assert.equal(labelledDuration(null, "total"), null);
+});
+
+test("Japanese Strawberry Shortcake: split WPRM lines segment by component", () => {
+  const instructions = [
+    { "@type": "HowToSection", name: "Sponge", itemListElement: [
+      { text: "Preheat the oven to 140°C." }, { text: "Bake for 70 minutes." }] },
+    { "@type": "HowToSection", name: "Whipped Cream", itemListElement: [
+      { text: "Whip the cream." }, { text: "Beat until stiff peaks" }] },
+    { "@type": "HowToSection", name: "Assembly", itemListElement: [
+      { text: "Combine the sugar and water." }, { text: "Slice the strawberries." }] },
+  ];
+  const method = methodFromInstructions(instructions);
+  assert.equal(method[0], "For the Sponge: preheat the oven to 140°C.");
+  assert.equal(method[2], "For the Whipped Cream: whip the cream.");
+  assert.equal(method[4], "Assembly: combine the sugar and water.");
+  assert.deepEqual(groupMethodSteps(method).map((g) => g.label),
+    ["For the Sponge", "For the Whipped Cream", "Assembly"]);
+
+  // Card lines as the page serves them: amount / unit / name split.
+  const lines = [
+    "Sponge", "4", "large eggs", "60", "g", "Whole milk (1/4 cup)",
+    "45", "ml", "Vegetable oil (3 tbsp)", "55", "g", "Cornstarch (1/3 cup 2 tbsp)",
+    "55", "g", "All-purpose flour (1/3 cup 2 tbsp)",
+    "90", "g", "Granulated sugar (1/3 cup 2 tbsp)",
+    "Simple syrup", "65", "g", "Granulated sugar (1/3 cup)",
+    "80", "ml", "Water (1/3 cup)",
+    "Whipped Cream", "600", "ml", "Whipped Cream (2 1/2 cups)",
+    "100", "g", "Granulated sugar (1/2 cup)", "1 tsp", "Vanilla extract",
+    "Assembly", "370", "g", "Strawberries (13oz)",
+  ];
+  const ingredients = [
+    "4 large eggs", "60g Whole milk (1/4 cup)", "45ml Vegetable oil (3 tbsp)",
+    "55g Cornstarch (1/3 cup 2 tbsp)", "55g All-purpose flour (1/3 cup 2 tbsp)",
+    "90g Granulated sugar (1/3 cup 2 tbsp)", "65g Granulated sugar (1/3 cup)",
+    "80ml Water (1/3 cup)", "600ml Whipped Cream (2 1/2 cups)",
+    "100g Granulated sugar (1/2 cup)", "1 tsp Vanilla extract",
+    "370g Strawberries (13oz)",
+  ];
+  const out = segmentIngredients(lines, ingredients,
+    [...sectionNames(instructions), ...methodSectionNames(method)]);
+  assert.deepEqual(out, [
+    "4 large eggs (for the Sponge)",
+    "60g Whole milk (1/4 cup) (for the Sponge)",
+    "45ml Vegetable oil (3 tbsp) (for the Sponge)",
+    "55g Cornstarch (1/3 cup 2 tbsp) (for the Sponge)",
+    "55g All-purpose flour (1/3 cup 2 tbsp) (for the Sponge)",
+    "90g Granulated sugar (1/3 cup 2 tbsp) (for the Sponge)",
+    "65g Granulated sugar (1/3 cup) (for the Simple syrup)",
+    "80ml Water (1/3 cup) (for the Simple syrup)",
+    "600ml Whipped Cream (2 1/2 cups) (for the Whipped Cream)",
+    "100g Granulated sugar (1/2 cup) (for the Whipped Cream)",
+    "1 tsp Vanilla extract (for the Whipped Cream)",
+    "370g Strawberries (13oz) (assembly)",
+  ]);
 });

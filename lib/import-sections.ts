@@ -27,12 +27,18 @@ export function methodFromInstructions(v: unknown): string[] {
   const steps = o.itemListElement;
   if (steps !== undefined) {
     const inner = methodFromInstructions(steps);
-    const name = clean(o.name);
+    const name = clean(o.name).replace(/:$/, "");
     if (!name || !inner.length) return inner;
     // Section heading prefixes its first step: "For the Earl Grey
     // Cake: preheat the oven…" — segmented, never a step of its own.
+    // Bare component names ("Sponge", "Whipped Cream") get the
+    // canonical "For the …" form the method boxes group by;
+    // assembly/finishing keep the source's own heading.
+    const label = /^(for|assembl|finish|decorat|to\s)/i.test(name)
+      || /^(ingredients?|instructions?|method|directions?|steps?)$/i.test(name)
+      ? name : `For the ${name}`;
     const first = inner[0];
-    return [`${name.replace(/:$/, "")}: ${first.charAt(0).toLowerCase()}${first.slice(1)}`,
+    return [`${label}: ${first.charAt(0).toLowerCase()}${first.slice(1)}`,
       ...inner.slice(1)];
   }
   const text = clean(o.text ?? o.name);
@@ -60,8 +66,7 @@ const isHeading = (line: string, known: Set<string>) => {
   if (known.has(norm(t))) return t;
   // Bare component name on the page ("Cake", "Frosting") for a known
   // "For the cake" method section.
-  if (known.has(norm(`for the ${t}`)))
-    return `For the ${t.split(/\s+/).length === 1 ? t.toLowerCase() : t}`;
+  if (known.has(norm(`for the ${t}`))) return `For the ${t}`;
   if (/^for (the|a|an)\b/i.test(t) && t.split(/\s+/).length <= 7) return t;
   if (/^(to serve|for serving|to assemble|assembling\b.*)$/i.test(t)
       && t.split(/\s+/).length <= 7) return t;
@@ -78,32 +83,49 @@ export function segmentIngredients(
 ): string[] {
   if (ingredients.length < 2 || !lines.length) return ingredients;
   const known = new Set(knownSections.map(norm));
-  const wanted = ingredients.map(norm);
+  // "60g" (JSON-LD) vs "60" + "g" (page): split digit/letter joins
+  // so both tokenize the same.
+  const tokens = (s: string) => norm(s)
+    .replace(/(\d)([a-z])/g, "$1 $2").replace(/([a-z])(\d)/g, "$1 $2")
+    .split(" ").filter(Boolean);
+  const wanted = ingredients.map(tokens);
   const assigned: (string | null)[] = ingredients.map(() => null);
   let next = 0;
   let heading: string | null = null;
-  for (const raw of lines) {
+  const cleanLines = lines.map((l) => l.trim()).filter(Boolean);
+  for (let i = 0; i < cleanLines.length; i++) {
     if (next >= ingredients.length) break;
-    const line = raw.trim();
-    if (!line) continue;
-    const head = isHeading(line, known);
+    const line = cleanLines[i];
+    let head = isHeading(line, known);
+    // Bare component heading with no method section ("Simple syrup"
+    // between Sponge and Whipped Cream): short title-case line
+    // directly followed by an amount line, only once the card has
+    // already shown a known section heading.
+    if (!head && heading && known.size
+        && line.split(/\s+/).length <= 4 && line.length <= 40
+        && /^[A-Z][\p{L}\s&'-]*$/u.test(line)
+        && /^[\d½⅓⅔¼¾⅛]/.test(cleanLines[i + 1] ?? ""))
+      head = line;
     if (head) { heading = head; continue; }
-    const n = norm(line);
-    const w = wanted[next];
-    // Page lines often add gram weights the JSON-LD omits
-    // ("3 tbsp (12 g) Earl Grey tea" vs "3 tbsp Earl Grey tea"),
-    // so match when the ingredient's tokens appear in order.
-    const wt = w ? w.split(" ") : [];
-    const nt = n ? n.split(" ") : [];
-    let wi = 0;
-    for (const t of nt) if (t === wt[wi]) wi++;
-    const tokenMatch = wt.length >= 2 && wi === wt.length &&
-      nt.length <= wt.length + 5;
-    if (n && w && (n === w || tokenMatch ||
-        (n.length >= 8 && w.startsWith(n)) ||
-        (w.length >= 8 && n.startsWith(w)))) {
-      assigned[next] = heading;
-      next++;
+    const wt = wanted[next];
+    if (!wt.length) continue;
+    // WP Recipe Maker splits amount / unit / name over separate
+    // lines ("60", "g", "Whole milk (1/4 cup)"), so match against a
+    // window of up to three consecutive lines joined. Page lines
+    // also add gram weights the JSON-LD omits, so match when the
+    // ingredient's tokens appear in order.
+    for (let span = 1; span <= 3 && i + span <= cleanLines.length; span++) {
+      const nt = tokens(cleanLines.slice(i, i + span).join(" "));
+      let wi = 0;
+      for (const t of nt) if (t === wt[wi]) wi++;
+      if (wi === wt.length && nt.length <= wt.length + 5) {
+        assigned[next] = heading;
+        next++;
+        i += span - 1;
+        break;
+      }
+      // A longer window only helps while tokens are still matching.
+      if (wi === 0) break;
     }
   }
   const matched = next;
@@ -112,9 +134,16 @@ export function segmentIngredients(
     return ingredients;
   return ingredients.map((ing, i) => {
     const h = assigned[i];
-    if (!h || ing.toLowerCase().includes(h.toLowerCase())) return ing;
+    // Already tagged only if the qualifier itself is present — an
+    // ingredient named like its component ("600ml Whipped Cream")
+    // still needs its tag.
+    if (!h || ing.toLowerCase().includes(`(${h.toLowerCase()})`)
+        || ing.toLowerCase().includes(`(for the ${h.replace(/^for the /i, "").toLowerCase()})`))
+      return ing;
     const label = h.charAt(0).toLowerCase() + h.slice(1);
-    return `${ing} (${label.startsWith("for ") ? label : `for the ${label.replace(/^the\s+/i, "")}`})`;
+    if (/^(assembly|assembling|finishing|decorating)\b/.test(label))
+      return `${ing} (${label})`;
+    return `${ing} (${label.startsWith("for ") ? label : `for the ${h.replace(/^the\s+/i, "")}`})`;
   });
 }
 

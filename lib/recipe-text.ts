@@ -42,7 +42,12 @@ export function componentOfIngredientLine(line: string): string | null {
   const m = line.match(/\((?:for\s+)?(?:the\s+)?([^)]+)\)\s*$/i);
   if (!m) return null;
   const c = m[1].trim();
-  if (!c || c.split(/\s+/).length > 4 ||
+  // Alt-measure parentheticals ("(1/4 cup)", "(13oz)", "(250g)") are
+  // amounts, never components — treating them as boxes split every
+  // ingredient into its own "For the 1/4 cup" group (Strawberry
+  // Shortcake). Component names are words only.
+  if (!c || c.split(/\s+/).length > 4 || /\d/.test(c) ||
+    !/^[\p{L}][\p{L}\s&'-]*$/u.test(c) ||
     /optional|room|temperature|prepared|divided|plus|more|taste/i.test(c)) return null;
   return c;
 }
