@@ -90,3 +90,10 @@ test("egg plurals agree in amounts and method", () => {
   assert.equal(scaleMethodText("Whisk 1 egg with 1 teaspoon vanilla.", 2),
     "Whisk 2 eggs with 2 teaspoons vanilla.");
 });
+
+import { cleanAmount, missingIngredients } from "./ingredients.ts";
+test("amount spacing and pantry word match", () => {
+  assert.equal(cleanAmount("200g"), "200 g");
+  assert.equal(scaleAmount("1cup", 2), "2 cups");
+  assert.deepEqual(missingIngredients(["eggplant", "buttermilk", "egg"], new Set(["egg", "milk"])), ["eggplant", "buttermilk"]);
+});

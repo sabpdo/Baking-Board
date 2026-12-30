@@ -337,8 +337,7 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
       {children}
 
       {showOverlay && ui.minimized && (
-        <div className="timer-overlay-pill" role="group" aria-label="Timers minimized"
-          style={ui.x >= 0 ? { left: ui.x, top: ui.y, right: "auto", bottom: "auto" } : undefined}>
+        <div className="timer-overlay-pill" role="group" aria-label="Timers minimized">
           <button type="button" className="timer-pill-main"
             onClick={() => setUi((prev) => ({ ...prev, minimized: false }))}
             aria-label={nearest ? `Expand timers. ${nearest.label}, ${nearest.done ? "done" : `${fmtClock(leftOf(nearest))} left`}` : "Expand timer"}>

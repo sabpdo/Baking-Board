@@ -2,14 +2,18 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { BoardData, Profile, ProfileDB, Recipe } from "@/lib/types";
-import BakingIcons from "./BakingIcons";
+import dynamic from "next/dynamic";
+/* Decorative Three.js icons load after the recipe grid is interactive,
+   keeping three (~140KB gz) out of the initial bundle. */
+const BakingIcons = dynamic(() => import("./BakingIcons"), { ssr: false,
+  loading: () => <div className="baking-icons baking-icons-hero" aria-hidden="true" /> });
 import { useTimers } from "./TimerSystem";
 import { useKeepAwake } from "./keepAwake";
 import BakingLoader, { BakingTraceInline } from "./BakingLoader";
 import { DEFAULT_RATE, loadVoices, pauseSpeaking, previewVoice, resumeSpeaking,
   savedVoiceURI, saveVoiceURI, speakText, stopSpeaking } from "./voice";
 import { downloadPdf } from "@/lib/pdf";
-import { cleanIngredient, displayIngredient, missingIngredients, scaleAmount, scaleMethodText, scaleYield } from "@/lib/ingredients";
+import { cleanIngredient, displayIngredient, missingIngredients, pantryHas, scaleAmount, scaleMethodText, scaleYield } from "@/lib/ingredients";
 import { cardTime, durationAdjective } from "@/lib/recipe-time";
 import { ingredientsForSteps } from "@/lib/step-ingredients";
 import { MAX_PHOTOS, REQUEST_BUDGET_CHARS, VISION_STEPS, cleanOcrText,
@@ -147,6 +151,12 @@ function SafeImage({ src, alt = "", className, label, loading }: {
   loading?: "lazy" | "eager";
 }) {
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const [useOriginal, setUseOriginal] = useState(false);
+  /* Card photos are served resized (WebP/AVIF) by the Next image
+     optimizer instead of full-size originals; any optimizer failure
+     falls back to the original URL before the placeholder. */
+  const optimizable = !useOriginal && /^https?:\/\//.test(src);
+  const opt = (w: number) => `/_next/image?url=${encodeURIComponent(src)}&w=${w}&q=75`;
   if (failedSrc === src) {
     return (
       <span className={`img-fallback${className ? ` ${className}` : ""}`}
@@ -163,8 +173,12 @@ function SafeImage({ src, alt = "", className, label, loading }: {
   }
   return (
     /* eslint-disable-next-line @next/next/no-img-element */
-    <img src={src} alt={alt} className={className} loading={loading}
-      onError={() => setFailedSrc(src)} />);
+    <img src={optimizable ? opt(640) : src}
+      srcSet={optimizable ? `${opt(384)} 384w, ${opt(640)} 640w, ${opt(828)} 828w` : undefined}
+      sizes={optimizable ? "(max-width: 700px) 50vw, 420px" : undefined}
+      alt={alt} className={className} loading={loading ?? "lazy"} decoding="async"
+      fetchPriority={loading === "eager" ? "high" : undefined}
+      onError={() => { if (optimizable) setUseOriginal(true); else setFailedSrc(src); }} />);
 }
 
 
@@ -332,7 +346,7 @@ function useItUp(recipes: Recipe[], me: Profile, limit = 6) {
     if (!exp) return null;
     return Math.ceil((new Date(exp + "T12:00:00").getTime() - Date.now()) / 86400000);
   };
-  const has = (clean: string) => pantryClean.some((pc) => clean.includes(pc) || pc.includes(clean));
+  const has = (clean: string) => pantryHas(clean, pantryClean);
   return recipes.filter((r) => !isTechnique(r)).map((r) => {
     const ings = [...new Set(r.ingredients.map(cleanIngredient).filter(Boolean))];
     const matched = ings.filter(has);
@@ -449,6 +463,10 @@ export default function Home() {
   }, [view]);
 
   useEffect(() => {
+    /* Start the account-state request alongside the recipe data instead
+       of after it: the merge below is unchanged, only the waterfall goes. */
+    const stateP = fetch("/api/state", { cache: "no-store" })
+      .then((r) => r.json()).catch(() => null);
     Promise.all(["/data-a.json", "/data-b.json"].map((u) => fetch(u).then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })))
       .then(([a, b]) => {
         const d: BoardData = { recipes: [...a.recipes, ...b.recipes], ideas: b.ideas, pantry: b.pantry };
@@ -457,7 +475,8 @@ export default function Home() {
         setDb(loaded);
         // Accounts: the session cookie decides who is logged in. Guests
         // browse freely; pantry/favorites/reviews belong to the account.
-        fetch("/api/state", { cache: "no-store" }).then((r) => r.json()).then((s) => {
+        stateP.then((s) => {
+          if (!s) { setAuthReady(true); return; }
           if (!s.configured) {
             // No database (local dev): fall back to named local profiles.
             try {
@@ -500,13 +519,13 @@ export default function Home() {
           setMeId(s.me?.id ?? null);
           setLoggedIn(Boolean(s.me));
           setAuthReady(true);
-        }).catch(() => setAuthReady(true));
+        });
       }).catch(() => { setLoadFailed(true); setAuthReady(true); });
   }, []);
   // Done extractor-queue recipes join the grid. Refreshed on
   // navigation and on a timer too — a long-lived tab used to show
   // yesterday's queue until a manual reload.
-  const refreshFeeds = () => {
+  const refreshFeeds = (deferDiscover = false) => {
     fetch("/api/extractor", { cache: "no-store" }).then(r => r.json())
       .then(d => {
         if (!d.configured) return;
@@ -529,11 +548,14 @@ export default function Home() {
         } catch { /* storage unavailable: grid still updates */ }
       })
       .catch(() => {}).finally(() => setExtractedReady(true));
-    fetch("/api/discover", { cache: "no-store" }).then(r => r.json())
+    const loadDiscover = () => fetch("/api/discover", { cache: "no-store" }).then(r => r.json())
       .then(d => { if (d.queue) setQueueStatus(d.queue); }).catch(() => {});
+    /* On first load the Watch queue map must not compete with the
+       recipe data / account state; later refreshes stay immediate. */
+    if (deferDiscover) setTimeout(loadDiscover, 1500); else loadDiscover();
   };
   feedRefreshRef.current = refreshFeeds;
-  useEffect(() => { refreshFeeds(); }, []); // eslint-disable-line
+  useEffect(() => { refreshFeeds(true); }, []); // eslint-disable-line
 
   /* Deep link: /?queue=<encoded reel/recipe URL>&source=sabjen
    * queues that link once, as soon as the baker is logged in. The
@@ -682,7 +704,7 @@ export default function Home() {
     // with its sanitized echo before the server merge runs.
     if (db && authReady) try { const raw = JSON.stringify(db);
       lastLocalWriteRef.current = raw; localStorage.setItem(KEY, raw);
-    } catch { alert("Storage full — delete some bake photos."); } }, [db, authReady]);
+    } catch { setQueueToast({ msg: "Storage full — delete some bake photos." }); } }, [db, authReady]);
   useEffect(() => { authRef.current = { cloud, loggedIn, meId }; }, [cloud, loggedIn, meId]);
   // Save only my own profile, only while logged in. Guests and other
   // bakers' profiles are never written from this device.
@@ -948,7 +970,7 @@ export default function Home() {
         else if (welcomeOpen) closeWelcome();
         else if (searchOpen) setSearchOpen(false);
         else if (sheet) closeSheet();
-        else if (openId !== null) closeRecipe();
+        else if (openId !== null) closeRecipeViaBack();
         else setAccountOpen(false);
       } };
     const onDown = (e: PointerEvent) => {
@@ -1018,6 +1040,23 @@ export default function Home() {
     if (recipeReturn === "search") setSearchOpen(true);
     else if (recipeReturn) setSheet(recipeReturn);
     setRecipeReturn(null); };
+  // Browser Back closes an open recipe instead of leaving the site.
+  const recipeHistoryRef = useRef(false);
+  useEffect(() => {
+    if (openId === null) return;
+    if (!recipeHistoryRef.current) {
+      window.history.pushState({ bakingRecipe: openId }, "");
+      recipeHistoryRef.current = true;
+    }
+    const onPop = () => { recipeHistoryRef.current = false; closeRecipe(); };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openId !== null]);
+  const closeRecipeViaBack = () => {
+    if (recipeHistoryRef.current) window.history.back();
+    else closeRecipe();
+  };
   const closeSheet = () => {
     const back = sheet === "profile" ? profileReturn : null;
     setSheet(back); setProfileReturn(null); };
@@ -1041,7 +1080,7 @@ export default function Home() {
     setDeleteCardTarget(null);
     if (!isOwnRecipe(r, me)) return;
     if (r.extractorId && !(await deleteExtractorRecipe(r))) {
-      alert("Could not delete that recipe just now — try again in a little while.");
+      setQueueToast({ msg: "Could not delete that recipe just now — try again in a little while." });
       return;
     }
     setExtracted((prev) => prev.filter((x) => x.id !== r.id));
@@ -1554,7 +1593,8 @@ export default function Home() {
           onCancel={() => setDeleteCardTarget(null)} />)}
       {open && <RecipeModal key={open.id} recipe={open} variants={allRecipes.filter((r) => sameItem(r, open))}
         me={me} db={db} pantry={pantry} updateMe={updateMe} loggedIn={loggedIn} onRequireLogin={requireLogin}
-        onSwitch={setOpenId} backLabel={recipeBackLabel} onClose={closeRecipe} />}
+        onSwitch={setOpenId} backLabel={recipeBackLabel} onClose={closeRecipeViaBack}
+        onNotify={(msg) => setQueueToast({ msg })} />}
       {sheet === "pantry" && <PantrySheet data={data} me={me} recipes={allRecipes} updateMe={updateMe}
         backLabel={sheetBackLabel}
         onClose={closeSheet} onOpen={openRecipeFrom("pantry")} />}
@@ -1564,7 +1604,8 @@ export default function Home() {
       {sheet === "profile" && <ProfileSheet db={db} setDb={setDb} data={data} recipes={allRecipes} loggedIn={loggedIn}
         cloud={cloud} meId={meId} onAuth={onAuth} onLogInLocal={logInLocal} onLogOut={logOut}
         backLabel={sheetBackLabel}
-        onClose={closeSheet} onOpen={openRecipeFrom("profile")} />}
+        onClose={closeSheet} onOpen={openRecipeFrom("profile")}
+        onNotify={(msg) => setQueueToast({ msg })} />}
       {searchOpen && <GlobalSearch recipes={recipesOnly} techniques={techniques} ideas={data.ideas}
         onClose={() => setSearchOpen(false)}
         onOpenRecipe={openRecipeFrom("search")}
@@ -1794,7 +1835,11 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
 }) {
   const [openCookbookId, setOpenCookbookId] = useState<string | null>(null);
   const [bakerTab, setBakerTab] = useState<"bakes" | "favorites" | "uploads">("bakes");
-  const openBaker = (id: string) => { setBakerTab("bakes"); setOpenCookbookId(id); };
+  const openBaker = (id: string) => {
+    const c = cookbooks.find((x) => x.owner.id === id);
+    setBakerTab(c && !c.entries.length ? (c.favorites.length ? "favorites" : "uploads") : "bakes");
+    setOpenCookbookId(id);
+  };
   const discoverQ = query;
   const [counts, setCounts] = useState<Record<string, { followers: number; likes: number }>>({});
   const [toast, setToast] = useState("");
@@ -2097,7 +2142,10 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
                 {bakerAvatar(owner)}
                 <span className="baker-card-id">
                   <strong>{owner.name}</strong>
-                  <span>{entries.length} {entries.length === 1 ? "bake" : "bakes"} · {favorites.length} {favorites.length === 1 ? "favorite" : "favorites"} · {uploads.length} {uploads.length === 1 ? "upload" : "uploads"}</span>
+                  <span>{[entries.length ? `${entries.length} bake${entries.length === 1 ? "" : "s"}` : "",
+                    favorites.length ? `${favorites.length} favorite${favorites.length === 1 ? "" : "s"}` : "",
+                    uploads.length ? `${uploads.length} upload${uploads.length === 1 ? "" : "s"}` : ""]
+                    .filter(Boolean).join(" · ")}</span>
                 </span>
                 <span className="baker-card-open" aria-hidden="true">→</span>
               </button>
@@ -2302,7 +2350,7 @@ function WatchFeed({ query, saved, onOpen, addState, onAdd, onOpenSaved, loggedI
     if (!root) return;
     const io = new IntersectionObserver(
       (entries) => entries.forEach((e) => {
-        if (e.isIntersecting) setActive(Number((e.target as HTMLElement).dataset.i));
+        if (e.isIntersecting) { const idx = Number((e.target as HTMLElement).dataset.i); if (Number.isFinite(idx)) setActive(idx); }
       }), { root, threshold: 0.6 });
     root.querySelectorAll(".reel").forEach((el) => io.observe(el));
     return () => io.disconnect();
@@ -2563,7 +2611,7 @@ function WatchFeed({ query, saved, onOpen, addState, onAdd, onOpenSaved, loggedI
                     <Icon name={state === "add" ? "bookmark" : "check"} filled={state !== "add"} /></button>
                   {tab === "saved" && (
                     <button type="button" className="rail-btn" aria-label="Open recipe" title="Open recipe"
-                      onClick={() => onOpen(Number(r.shortcode))}><Icon name="book" /></button>)}
+                      onClick={() => { const id = Number(r.shortcode); if (Number.isFinite(id)) onOpen(id); else onOpenSaved(r.url); }}><Icon name="book" /></button>)}
                   <a className="rail-btn" href={r.url} target="_blank" rel="noreferrer"
                     aria-label="Open in Instagram" title="Open in Instagram"><Icon name="external" /></a>
                 </div>
@@ -2594,7 +2642,9 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
   const [busy, setBusy] = useState(false);
   const [searched, setSearched] = useState("");
 
+  const loadSeq = useRef(0);
   const load = async (query: string) => {
+    const seq = ++loadSeq.current;
     setBusy(true);
     const params = new URLSearchParams({ q: query });
     // Interests from her book: favorite categories/tags + pantry staples.
@@ -2603,9 +2653,10 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
     if (interests.length) params.set("interests", interests.join(","));
     try {
       const d = await (await fetch(`/api/bake-today?${params}`)).json();
+      if (seq !== loadSeq.current) return; // stale response, newer search wins
       setResults(d.results ?? []); setLinks(d.searchLinks ?? []); setSearched(query);
-    } catch { setResults([]); }
-    setBusy(false);
+    } catch { if (seq === loadSeq.current) setResults([]); }
+    if (seq === loadSeq.current) setBusy(false);
   };
   useEffect(() => { const t = setTimeout(() => load(q.trim()), 350); return () => clearTimeout(t); }, [q]); // eslint-disable-line
 
@@ -2697,15 +2748,15 @@ function ConfirmDialog({ title, body, confirmLabel, onConfirm, onCancel }: {
   onConfirm: () => void; onCancel: () => void;
 }) {
   const confirmRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => { confirmRef.current?.focus(); }, []);
+  useEffect(() => { confirmRef.current?.focus(); }, []); // Cancel is first focus target below
   return (
     <div className="dialog-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onCancel(); }}>
       <div className="dialog" role="alertdialog" aria-modal="true" aria-label={title}
-        onKeyDown={(e) => { if (e.key === "Escape") onCancel(); }}>
+        onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); onCancel(); } trapTab(e, e.currentTarget); }}>
         <h3>{title}</h3><p>{body}</p>
         <div className="dialog-actions">
-          <button type="button" className="btn" onClick={onCancel}>Cancel</button>
-          <button type="button" ref={confirmRef} className="btn btn-danger" onClick={onConfirm}>
+          <button type="button" ref={confirmRef} className="btn" onClick={onCancel}>Cancel</button>
+          <button type="button" className="btn btn-danger" onClick={onConfirm}>
             <Icon name="trash" /> {confirmLabel}</button>
         </div>
       </div>
@@ -2736,6 +2787,12 @@ function HeartIcon({ filled = false }: { filled?: boolean }) {
     </svg>);
 }
 
+function fmtDate(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(`${String(iso).slice(0, 10)}T12:00:00`);
+  return Number.isNaN(d.getTime()) ? String(iso)
+    : d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+}
 function avgRating(db: ProfileDB, id: number) {
   const rs = db.profiles.map((p) => p.ratings[id]?.stars).filter(Boolean) as number[];
   return rs.length ? { avg: rs.reduce((a, b) => a + b, 0) / rs.length, n: rs.length } : null;
@@ -2749,17 +2806,10 @@ function RecipeCard({ group, me, pantry, db, onOpen, onDeleteOwn }: { group: Rec
     ? toolStatus(toolsForRecipe(r), me.tools).missing : [];
   const rating = avgRating(db, r.id);
   const time = isTechnique(r) ? null : cardTime(r.timeText);
-  const [revealed, setRevealed] = useState(false);
+  const [revealed] = useState(false);
   return (
     <article className={`card${revealed ? " revealed" : ""}`} tabIndex={0} role="button"
-      aria-label={r.title} aria-expanded={revealed}
-      onClick={() => {
-        // Touch: first tap (or long-press) reveals time/difficulty/source,
-        // second tap opens.
-        if (window.matchMedia("(hover: none)").matches && !revealed) { setRevealed(true); return; }
-        onOpen();
-      }}
-      onContextMenu={(e) => { if (window.matchMedia("(hover: none)").matches) { e.preventDefault(); setRevealed(true); } }}
+      aria-label={r.title} onClick={onOpen}
       onKeyDown={(e) => { if (e.key === "Enter") onOpen(); }}>
       <div className={`media${r.embedUrl || r.imageUrl ? "" : " noembed"}`}>
         {r.imageUrl
@@ -2799,7 +2849,7 @@ function RecipeCard({ group, me, pantry, db, onOpen, onDeleteOwn }: { group: Rec
           <span className={`card-hover-need${miss.length ? "" : " ok"}`}>{miss.length
             ? `Need: ${miss.slice(0, 4).join(", ")}${miss.length > 4 ? ` +${miss.length - 4} more` : ""}`
             : "Can make now"}</span>
-          <span className="card-hover-open">{revealed ? "Tap again to open" : "Open recipe"}</span>
+          <span className="card-hover-open">{"Open recipe"}</span>
         </span>
       </div>
       <div className="body card-body-slim">
@@ -2812,8 +2862,30 @@ function RecipeCard({ group, me, pantry, db, onOpen, onDeleteOwn }: { group: Rec
   );
 }
 
+function trapTab(e: React.KeyboardEvent, root: HTMLElement | null) {
+  if (e.key !== "Tab" || !root) return;
+  const els = [...root.querySelectorAll<HTMLElement>(
+    'button:not([disabled]),a[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])')]
+    .filter((el) => el.offsetParent !== null);
+  if (!els.length) return;
+  const first = els[0], last = els[els.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+}
 function Backdrop({ onClose, children }: { onClose: () => void; children: React.ReactNode }) {
-  return <div className="sheet-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>{children}</div>;
+  const ref = useRef<HTMLDivElement>(null);
+  const prevFocus = useRef<Element | null>(null);
+  useEffect(() => {
+    prevFocus.current = document.activeElement;
+    const sheet = ref.current?.querySelector<HTMLElement>(".sheet");
+    if (sheet && !sheet.contains(document.activeElement)) {
+      sheet.tabIndex = -1; sheet.focus({ preventScroll: true });
+    }
+    return () => { (prevFocus.current as HTMLElement | null)?.focus?.({ preventScroll: true }); };
+  }, []);
+  return <div ref={ref} className="sheet-backdrop" role="dialog" aria-modal="true"
+    onKeyDown={(e) => trapTab(e, ref.current)}
+    onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>{children}</div>;
 }
 
 /** Rough US->metric for amounts that don't already carry metric: cups/tbsp/tsp/oz. */
@@ -2835,11 +2907,11 @@ function toMetric(amount: string): string {
     .replace(new RegExp(`${NUM}\\s*oz\\b`, "gi"), (_, n) => `${Math.round(val(n) * 28)} g`);
 }
 
-function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, onRequireLogin, onSwitch, onClose, backLabel }: {
+function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, onRequireLogin, onSwitch, onClose, backLabel, onNotify }: {
   recipe: Recipe; variants: Recipe[]; me: Profile; db: ProfileDB; pantry: Set<string>;
   updateMe: (fn: (p: Profile) => Profile) => void; loggedIn: boolean;
   onRequireLogin: () => void; onSwitch: (id: number) => void; onClose: () => void;
-  backLabel: string;
+  backLabel: string; onNotify: (msg: string) => void;
 }) {
   const [scale, setScale] = useState(1);
   // Checked = "I have it", unchecked = on the grocery list. Starts from
@@ -2867,7 +2939,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
     // fell through as checked: Salted Egg Yolk Cookies opened 11/12.)
     const pantryClean = [...pantry].map(cleanIngredient).filter(Boolean);
     return new Set(detail0.map((d, i) => ({ k: ingKey(d, i), n: cleanIngredient(d.name) }))
-      .filter(({ n }) => n && pantryClean.some((pc) => n.includes(pc) || pc.includes(n)))
+      .filter(({ n }) => n && pantryHas(n, pantryClean))
       .map(({ k }) => k));
   });
   const { openTimer } = useTimers();
@@ -3104,7 +3176,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
 
       <div className={`recipe-hero${r.embedUrl || r.imageUrl ? "" : " noembed"}`}>
         {r.imageUrl
-          ? <SafeImage src={r.imageUrl} alt={r.title} className="hero-img" label={r.title} />
+          ? <SafeImage src={r.imageUrl} alt={r.title} className="hero-img" label={r.title} loading="eager" />
           : r.embedUrl
           ? <iframe src={r.embedUrl} title={r.title} loading="lazy" scrolling="no" />
           : <span className="media-initial">{r.title.charAt(0)}</span>}
@@ -3131,7 +3203,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
         <ListenButton recipe={r} />
         <label className={`done-pill${me.done[r.id] ? " on" : ""}`}>
           <input type="checkbox" checked={Boolean(me.done[r.id])} onChange={toggleDone} />
-          Made it{me.done[r.id] ? ` (${me.done[r.id]})` : ""}
+          Made it{me.done[r.id] ? ` (${fmtDate(me.done[r.id])})` : ""}
         </label>
       </div>
 
@@ -3370,7 +3442,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
         <div className="dialog-backdrop review-backdrop" onClick={(e) => { if (e.target === e.currentTarget) setReviewEdit(false); }}>
           <div className="dialog review-dialog" role="dialog" aria-modal="true"
             aria-label={ownReview ? "Edit your review" : "Write a review"}
-            onKeyDown={(e) => { if (e.key === "Escape") setReviewEdit(false); }}>
+            onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setReviewEdit(false); } trapTab(e, e.currentTarget); }}>
             <span className="sheet-handle" aria-hidden="true" />
             <div className="review-dialog-head">
               <h3>{ownReview ? "Edit your review" : "Write a review"}</h3>
@@ -3423,7 +3495,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
           onClick={(e) => { if (e.target === e.currentTarget) setRecipeEdit(false); }}>
           <div className="dialog review-dialog recipe-edit-dialog" role="dialog" aria-modal="true"
             aria-label="Edit your imported recipe"
-            onKeyDown={(e) => { if (e.key === "Escape") setRecipeEdit(false); }}>
+            onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setRecipeEdit(false); } trapTab(e, e.currentTarget); }}>
             <span className="sheet-handle" aria-hidden="true" />
             <div className="review-dialog-head">
               <h3>Edit recipe</h3>
@@ -3507,7 +3579,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
           confirmLabel="Delete recipe"
           onConfirm={() => { setConfirm(null); void (async () => {
             if (r.extractorId && !(await deleteExtractorRecipe(r))) {
-              alert("Could not delete that recipe just now — try again in a little while.");
+              onNotify("Could not delete that recipe just now — try again in a little while.");
               return;
             }
             updateMe((p) => deleteOwnImported(p, r.id)); onClose(); })(); }}
@@ -3528,7 +3600,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
       {photoView && (
         <div className="dialog-backdrop photo-view-backdrop" onClick={(e) => { if (e.target === e.currentTarget) setPhotoView(null); }}>
           <div className="photo-view" role="dialog" aria-modal="true" aria-label={`${photoView.name}'s bake photo`}
-            onKeyDown={(e) => { if (e.key === "Escape") setPhotoView(null); }}>
+            onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setPhotoView(null); } trapTab(e, e.currentTarget); }}>
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img src={photoView.src} alt={`${photoView.name}'s bake`} />
             <div className="photo-view-meta">
@@ -3969,31 +4041,32 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
     timeText: string | null; yieldText: string | null; tools?: string }>(null);
   // A guest's draft survives the login prompt (and a refresh): it is kept
   // on this device until it is saved to an account or replaced.
-  const draftRestored = useRef(false);
+  const [draftRestored, setDraftRestored] = useState(false);
   useEffect(() => {
     try {
       const raw = localStorage.getItem(IMPORT_DRAFT_KEY);
       if (raw) {
-        const saved = JSON.parse(raw) as { url?: string; paste?: string; draft?: typeof draft; importStars?: number };
+        const saved = JSON.parse(raw) as { url?: string; paste?: string; draft?: typeof draft; importStars?: number; personalPhotos?: string[] };
         if (saved.url) setUrl(saved.url);
         if (saved.paste) setPaste(saved.paste);
         if (saved.importStars) setImportStars(Math.min(5, Math.max(0, saved.importStars)));
+        if (saved.personalPhotos?.length) setPersonalPhotos(saved.personalPhotos.slice(0, 12));
         if (saved.draft) {
           setDraft(saved.draft);
           setStatus("Your unsaved draft is still here — log in, then save it to your book.");
         }
       }
     } catch { /* no saved draft */ }
-    draftRestored.current = true;
+    setDraftRestored(true);
   }, []);
   useEffect(() => {
-    if (!draftRestored.current) return;
+    if (!draftRestored) return;
     try {
-      if (draft || url || paste)
-        localStorage.setItem(IMPORT_DRAFT_KEY, JSON.stringify({ url, paste, draft, importStars }));
+      if (draft || url || paste || personalPhotos.length)
+        localStorage.setItem(IMPORT_DRAFT_KEY, JSON.stringify({ url, paste, draft, importStars, personalPhotos }));
       else localStorage.removeItem(IMPORT_DRAFT_KEY);
     } catch { /* storage full/blocked: draft still lives in state */ }
-  }, [url, paste, draft, importStars]);
+  }, [url, paste, draft, importStars, personalPhotos, draftRestored]);
   // Revoke preview URLs when the panel unmounts.
   const photosRef = useRef<PhotoItem[]>([]);
   photosRef.current = photos;
@@ -4412,6 +4485,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
         </>)}
       <div className="import-row">
         <input type="url" value={url} onChange={(e) => setUrl(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && url.trim() && !busy) { e.preventDefault(); void fromUrl(); } }}
           placeholder="Paste a recipe, reel, or TikTok link…" aria-label="Recipe link" />
         <button className="btn btn-primary" onClick={fromUrl} disabled={busy || !url.trim()}>{busy ? <><BakingTraceInline label="Fetching recipe" /> Fetching</> : "Import from link"}</button>
       </div>
@@ -4718,8 +4792,10 @@ function PantrySheet({ data, me, recipes, updateMe, onClose, onOpen, backLabel }
 
       <h3 className="pantry-subhead">What you have</h3>
       <div className="variant-row">{all.map(([ing, n]) => (
-        <button key={ing} className={mine.includes(ing) ? "on" : ""} onClick={() => toggle(ing)}>
-          {ing} <span style={{ opacity: .65 }}>{n}</span></button>))}</div>
+        <button key={ing} type="button" aria-pressed={mine.includes(ing)}
+          aria-label={`${mine.includes(ing) ? "Remove" : "Add"} ${ing} ${mine.includes(ing) ? "from" : "to"} pantry`}
+          className={`pantry-chip${mine.includes(ing) ? " on owned" : ""}`} onClick={() => toggle(ing)}>
+          {mine.includes(ing) && <Icon name="check" />}{ing} <span className="pantry-chip-n">{n}</span></button>))}</div>
       <form onSubmit={(e) => { e.preventDefault(); const ing = cleanIngredient(custom); if (ing && !mine.includes(ing)) toggle(ing); setCustom(""); }}
         className="pantry-add">
         <input type="text" value={custom} onChange={(e) => setCustom(e.target.value)} placeholder="Add ingredient…"
@@ -4850,12 +4926,12 @@ function PantryGuestSheet({ onClose, onLogin, backLabel }: { onClose: () => void
 }
 
 /* ---------- accounts: claim, log in, settings ---------- */
-function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth, onLogInLocal, onLogOut, onClose, onOpen, backLabel }: {
+function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth, onLogInLocal, onLogOut, onClose, onOpen, backLabel, onNotify }: {
   db: ProfileDB; setDb: React.Dispatch<React.SetStateAction<ProfileDB | null>>; data: BoardData; recipes: Recipe[];
   loggedIn: boolean; cloud: boolean; meId: string | null;
   onAuth: (id: string) => void; onLogInLocal: (id: string) => void;
   onLogOut: () => void; onClose: () => void; onOpen: (id: number) => void;
-  backLabel: string;
+  backLabel: string; onNotify: (msg: string) => void;
 }) {
   const [username, setUsername] = useState("");
   const [mode, setMode] = useState<"login" | "register" | "claim" | "forgot">("login");
@@ -5071,9 +5147,9 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
     .slice().sort((a, b) => b.id - a.id);
   const statLine = [
     `${doneCount} made`,
-    me.favs.length ? `${me.favs.length} favorites` : "",
+    me.favs.length ? `${me.favs.length} favorite${me.favs.length === 1 ? "" : "s"}` : "",
     rated.length ? `${avgRating} avg rating (${rated.length})` : "",
-    photoCount ? `${photoCount} photos` : "",
+    photoCount ? `${photoCount} photo${photoCount === 1 ? "" : "s"}` : "",
     uploaded.length ? `${uploaded.length} uploaded` : "",
   ].filter(Boolean).join(" · ");
   return (
@@ -5271,13 +5347,13 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                         {favorite && <span className="kind-chip kind-fav">Favorite</span>}
                         {stars ? <span className="discover-stars" aria-label={`${stars} out of 5 stars`}>
                           {"★".repeat(stars)}{"☆".repeat(5 - stars)}</span> : null}
-                        {stars ? ` ${stars} / 5 · ` : ""}{date}
+                        {stars ? ` ${stars} / 5 · ` : ""}{fmtDate(date)}
                       </span>
                     </button>
                   ) : (
                     <span className="account-bake-gone">
                       <span className="account-bake-title">A recipe no longer in the book</span>
-                      <span className="account-bake-meta">{date}</span>
+                      <span className="account-bake-meta">{fmtDate(date)}</span>
                     </span>
                   )}
                 </li>
@@ -5515,7 +5591,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
           onConfirm={() => { const target = deleteTarget; setDeleteTarget(null);
             void (async () => {
               if (target.extractorId && !(await deleteExtractorRecipe(target))) {
-                alert("Could not delete that recipe just now — try again in a little while.");
+                onNotify("Could not delete that recipe just now — try again in a little while.");
                 return;
               }
               setDb({ ...db, profiles: db.profiles.map((p) =>
@@ -5648,7 +5724,7 @@ function GlobalSearch({ recipes, techniques, ideas, onClose, onOpenRecipe, onWat
   useEffect(() => { setCursor(0); }, [q]);
   return (
     <div className="dialog-backdrop search-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="global-search" role="dialog" aria-modal="true" aria-label="Search everything">
+      <div className="global-search" role="dialog" aria-modal="true" aria-label="Search everything" onKeyDown={(e) => trapTab(e, e.currentTarget)}>
         <label className="global-search-box">
           <Icon name="search" />
           <input ref={inputRef} type="search" value={q} onChange={(e) => setQ(e.target.value)}
@@ -5658,7 +5734,7 @@ function GlobalSearch({ recipes, techniques, ideas, onClose, onOpenRecipe, onWat
               if (e.key === "ArrowDown") { e.preventDefault(); setCursor((c) => Math.min(flat.length - 1, c + 1)); }
               if (e.key === "ArrowUp") { e.preventDefault(); setCursor((c) => Math.max(0, c - 1)); }
               if (e.key === "Enter" && flat[cursor]) { e.preventDefault(); flat[cursor].act(); }
-              if (e.key === "Escape") onClose();
+              if (e.key === "Escape") { e.stopPropagation(); onClose(); }
             }} />
           <button type="button" className="mini-btn" onClick={onClose}>Close</button>
         </label>

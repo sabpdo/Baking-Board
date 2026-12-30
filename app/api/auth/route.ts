@@ -213,16 +213,15 @@ export async function POST(req: Request) {
       : await q`SELECT id, name, email, password_hash FROM bakers WHERE id = ${profileId}`;
     if (!rows.length) {
       await recordLoginFailure(req, rateKey);
-      return json({ error: byEmail
-        ? "That email and password did not match. Try again, or use your username."
-        : "No account with that username — check the spelling, or create an account." }, 401);
+      // Same reply as a wrong password: no account enumeration.
+      return json({ error: "That username or email and password did not match. Try again, or create an account." }, 401);
     }
     if (!rows[0].password_hash)
       return json({ code: "unclaimed",
         error: "That account has no password yet — set one to claim it." }, 409);
     if (!(await verifyPassword(body.password, rows[0].password_hash))) {
       await recordLoginFailure(req, rateKey);
-      return json({ error: "That password did not match. Try again." }, 401);
+      return json({ error: "That username or email and password did not match. Try again, or create an account." }, 401);
     }
     await clearLoginFailures(req, rateKey);
     return json({ ok: true,
@@ -283,7 +282,7 @@ export async function POST(req: Request) {
         ? "If an account matches and has an email on file, a reset link is on its way. "
           + `It works once and expires in ${RESET_TOKEN_MINUTES} minutes.`
         : "Password reset email is not set up yet, so nothing was sent. "
-          + "Log in and add an email in settings, or ask the site owner to set RESEND_API_KEY." });
+          + "If you can still log in, add an email in settings for next time." });
     const identifier = clip(body.identifier, 254) ?? clip(body.username, 254)
       ?? clip(body.email, 254);
     if (!identifier) return generic();

@@ -32,16 +32,19 @@ export function displayIngredient(raw: string): { name: string; note: string | n
     return { name: parts[0], note: parts.slice(1).join(", ") };
   return { name: cleaned, note: null };
 }
+export function pantryHas(clean: string, pantryClean: string[]): boolean {
+  const words = (x: string) => ` ${x.replace(/[^a-z0-9]+/g, " ").trim()} `;
+  return pantryClean.some((pc) => pc && (words(clean).includes(words(pc)) || words(pc).includes(words(clean))));
+}
 export function missingIngredients(ingredients: string[], pantry: Set<string>): string[] {
   const seen = new Set<string>(); const out: string[] = [];
   for (const raw of ingredients) {
     const clean = cleanIngredient(raw);
     if (!clean || seen.has(clean)) continue;
     seen.add(clean);
-    const have = [...pantry].some((p) => {
-      const pc = cleanIngredient(p);
-      return clean.includes(pc) || pc.includes(clean);
-    });
+    // Whole-word phrase match only: pantry "egg" must not cover
+    // "eggplant", and "milk" must not cover "buttermilk".
+    const have = pantryHas(clean, [...pantry].map(cleanIngredient));
     if (!have) out.push(clean);
   }
   return out;
@@ -87,7 +90,11 @@ export function cleanAmount(amount: string | null): string {
   const s = stripEditorial(amount);
   const tiny = s.match(/^(\d+)\s*\/\s*(\d+)\s*(tsp|teaspoons?)\b\.?$/i);
   if (tiny && Number(tiny[1]) / Number(tiny[2]) <= 1 / 16) return "a pinch";
-  return s.replace(/\d+\.\d+/g, (m) => {
+  const spaced = s
+    .replace(/(\d)([a-zA-Z])/g, "$1 $2")
+    .replace(/([½⅓⅔¼¾⅛⅜⅝⅞])([a-zA-Z])/g, "$1 $2")
+    .replace(/\s{2,}/g, " ");
+  return spaced.replace(/\d+\.\d+/g, (m) => {
     const n = parseFloat(m);
     const rest = n - Math.floor(n);
     return FRACTIONS.some(([v]) => Math.abs(rest - v) < 0.01)

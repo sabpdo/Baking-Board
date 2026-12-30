@@ -11,12 +11,12 @@ test("reported preview cleans up: double parens, notes, superscript", () => {
     { amount: null, name: "unsalted butter (very cold (85g), unsalted european butter is ideal, but not required)" },
     { amount: null, name: "whole milk¹ ((177ml) buttermilk or 2% milk will also work)" },
   ]), [
-    "250g all-purpose flour",
+    "250 g all-purpose flour",
     "baking powder",
     "granulated sugar",
     "salt",
-    "85g unsalted butter",
-    "177ml whole milk",
+    "85 g unsalted butter",
+    "177 ml whole milk",
   ]);
 });
 
@@ -32,7 +32,7 @@ test("repeated items group into one line", () => {
     { amount: "100g", name: "granulated sugar" },
     { amount: "50g", name: "granulated sugar, divided" },
     { amount: "100g", name: "granulated sugar" },
-  ]), ["250g granulated sugar"]);
+  ]), ["250 g granulated sugar"]);
 });
 
 test("names drop prep clauses and footnotes", () => {
