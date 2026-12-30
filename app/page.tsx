@@ -191,16 +191,26 @@ function mergeProfile(server: Profile, local?: Profile): Profile {
   // an on-device copy (Sabrina, recipe 5, exact stored length).
   if (server.id === "p1" && photos[5])
     photos[5] = photos[5].filter((u) => u.length !== 139571);
-  const imported = [...(local.imported ?? [])];
+  // Deleted own uploads stay deleted: tombstones union from both
+  // copies and win over a stale on-device imported list (and over
+  // the orphan favorite/done/rating/photos that went with it).
+  const deletedImportedIds = [...new Set([
+    ...(local.deletedImportedIds ?? []), ...(server.deletedImportedIds ?? [])])];
+  const deleted = new Set(deletedImportedIds);
+  const imported = [...(local.imported ?? [])].filter((r) => !deleted.has(r.id));
   for (const r of server.imported ?? [])
-    if (!imported.some((x) => x.id === r.id)) imported.push(r);
+    if (!deleted.has(r.id) && !imported.some((x) => x.id === r.id)) imported.push(r);
+  const withoutDeleted = <T,>(rec: Record<number, T>): Record<number, T> =>
+    Object.fromEntries(Object.entries(rec).filter(([id]) => !deleted.has(Number(id))));
   return { ...server,
     pantry: [...new Set([...local.pantry, ...server.pantry])],
     pantryMeta: { ...(local.pantryMeta ?? {}), ...(server.pantryMeta ?? {}) },
-    favs: [...new Set([...local.favs, ...server.favs])],
-    done: { ...local.done, ...server.done },
-    ratings: { ...local.ratings, ...server.ratings },
-    checkedIngredients: { ...(local.checkedIngredients ?? {}), ...(server.checkedIngredients ?? {}) },
+    favs: [...new Set([...local.favs, ...server.favs])].filter((id) => !deleted.has(id)),
+    done: withoutDeleted({ ...local.done, ...server.done }),
+    ratings: withoutDeleted({ ...local.ratings, ...server.ratings }),
+    checkedIngredients: withoutDeleted(
+      { ...(local.checkedIngredients ?? {}), ...(server.checkedIngredients ?? {}) }),
+    deletedImportedIds,
     reelCollections: [...(local.reelCollections ?? []),
       ...(server.reelCollections ?? []).filter((c) => !(local.reelCollections ?? []).some((x) => x.id === c.id))],
     skippedReels: [...new Set([...(local.skippedReels ?? []), ...(server.skippedReels ?? [])])],
@@ -210,7 +220,24 @@ function mergeProfile(server: Profile, local?: Profile): Profile {
     // a photo added on this device before claiming carries over.
     avatarUrl: server.avatarUrl ?? (server.claimed ? null : local.avatarUrl ?? null),
     caption: server.caption ?? local.caption ?? "",
-    photos, imported };
+    photos: withoutDeleted(photos), imported };
+}
+
+/** Delete one of my own uploaded recipes, with the favorite / made /
+ *  rating / photos / ingredient ticks that belonged to it, and record
+ *  a tombstone so no stale copy brings it back. Only ever applied to
+ *  the logged-in baker's own profile (the state API saves nobody
+ *  else's), and only for ids in that profile's own imported list. */
+function deleteOwnImported(p: Profile, id: number): Profile {
+  if (!(p.imported ?? []).some((x) => x.id === id)) return p;
+  const drop = <T,>(rec: Record<number, T> | undefined): Record<number, T> =>
+    Object.fromEntries(Object.entries(rec ?? {}).filter(([k]) => Number(k) !== id));
+  return { ...p,
+    imported: (p.imported ?? []).filter((x) => x.id !== id),
+    deletedImportedIds: [...new Set([...(p.deletedImportedIds ?? []), id])],
+    favs: p.favs.filter((f) => f !== id),
+    done: drop(p.done), ratings: drop(p.ratings), photos: drop(p.photos),
+    checkedIngredients: drop(p.checkedIngredients) };
 }
 
 /** Rescue a split identity: the same baker can exist twice — a
@@ -553,11 +580,12 @@ export default function Home() {
     if (cloud) { try { await fetch("/api/auth", { method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ action: "logout" }) }); } catch { /* cookie expires anyway */ } }
-    setLoggedIn(false); setMeId(null); syncedRef.current = null; setSheet(null); setFavOnly(false); setDoneOnly(false);
+    setLoggedIn(false); setMeId(null); syncedRef.current = null; setSheet(null);
+    setFavOnly(false); setDoneOnly(false); setMineOnly(false);
     try { localStorage.setItem(SESSION_KEY, "out"); } catch { /* noop */ }
     // Clear my private data from this device; the account keeps it all.
     if (cloud && meId) setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) =>
-      p.id === meId ? { ...p, pantry: [], pantryMeta: {}, favs: [], done: {}, imported: [], checkedIngredients: {}, reelCollections: [], skippedReels: [], followingCookbooks: [], likedCookbooks: [] } : p) }));
+      p.id === meId ? { ...p, pantry: [], pantryMeta: {}, favs: [], done: {}, imported: [], deletedImportedIds: [], checkedIngredients: {}, reelCollections: [], skippedReels: [], followingCookbooks: [], likedCookbooks: [] } : p) }));
   };
   const requireLogin = () => { setSheet("profile"); };
   const viewLabel = { recipes: "All recipes", today: "Bake today", watch: "Watch",
@@ -586,25 +614,40 @@ export default function Home() {
     setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) => (p.id === account?.id ? fn(p) : p)) }));
   };
 
+  // My uploads, minus anything I deleted (a stale local copy may
+  // still list a deleted upload until the next merge).
+  const myUploadedIds = new Set((me?.imported ?? [])
+    .filter((r) => !(me?.deletedImportedIds ?? []).includes(r.id)).map((r) => r.id));
   const allRecipes = useMemo(() => {
     const seen = new Set<number>(); const out: Recipe[] = [];
-    for (const r of [...(data?.recipes ?? []), ...(me?.imported ?? []), ...extracted])
+    const mine = (me?.imported ?? [])
+      .filter((r) => !(me?.deletedImportedIds ?? []).includes(r.id));
+    // Other bakers' uploads are public on their profile and openable,
+    // but they do not join the main grid (see recipesOnly below).
+    const others = (db?.profiles ?? [])
+      .filter((p) => p.id !== me?.id)
+      .flatMap((p) => (p.imported ?? [])
+        .filter((r) => !(p.deletedImportedIds ?? []).includes(r.id)));
+    for (const r of [...(data?.recipes ?? []), ...mine, ...others, ...extracted])
       if (!seen.has(r.id)) { seen.add(r.id); out.push(r); }
     return out;
-  }, [data, me, extracted]);
-  const recipesOnly = useMemo(() => allRecipes.filter((r) => !isTechnique(r)), [allRecipes]);
-  const techniques = useMemo(() => allRecipes.filter(isTechnique), [allRecipes]);
+  }, [data, db, me, extracted]);
+  const inMainGrid = (r: Recipe) => !r.imported || myUploadedIds.has(r.id);
+  const recipesOnly = useMemo(() => allRecipes.filter((r) => !isTechnique(r) && inMainGrid(r)),
+    [allRecipes]); // eslint-disable-line
+  const techniques = useMemo(() => allRecipes.filter((r) => isTechnique(r) && inMainGrid(r)),
+    [allRecipes]); // eslint-disable-line
   const groups = useMemo(() => {
     if (!data || !me) return [];
     const query = q.toLowerCase();
     // Techniques tab lists techniques; searching surfaces them anywhere;
     // otherwise the main grid / Watch stay recipes-only.
-    const base = view === "techniques" ? techniques : query ? allRecipes : recipesOnly;
+    const base = view === "techniques" ? techniques : query ? [...recipesOnly, ...techniques] : recipesOnly;
     const list = base.filter((r) =>
       (cat === "All" || r.category === cat) && (!tag || hasFlavor(r, tag)) &&
       matchesTime(r, timeFilter) && (!difficulty || difficultyOf(r) === difficulty) &&
       (!favOnly || me.favs.includes(r.id)) && (!doneOnly || me.done[r.id]) &&
-      (!mineOnly || (me.imported ?? []).some((x) => x.id === r.id)) &&
+      (!mineOnly || myUploadedIds.has(r.id)) &&
       (!query || `${r.title} ${r.groupLabel ?? ""} ${r.creator} ${r.tags.join(" ")} ${r.summary}`.toLowerCase().includes(query)));
     // Versions only for the same exact item (see lib/versions):
     // distinct bakes that share a broad label stay separate cards.
@@ -619,7 +662,7 @@ export default function Home() {
   // Filter counts count grouped cards (versions collapse into one
   // card), with the other active filters applied, so a count always
   // matches the number of cards the grid will show.
-  const groupCount = (dimension: "cat" | "time" | "difficulty" | "flavor",
+  const groupCount = (dimension: "cat" | "time" | "difficulty" | "flavor" | "done" | "mine" | "fav",
     predicate: (r: Recipe) => boolean) => {
     const query = q.toLowerCase();
     const keys = new Set<string>();
@@ -629,9 +672,9 @@ export default function Home() {
       if (dimension !== "flavor" && tag && !hasFlavor(r, tag)) continue;
       if (dimension !== "time" && !matchesTime(r, timeFilter)) continue;
       if (dimension !== "difficulty" && difficulty && difficultyOf(r) !== difficulty) continue;
-      if (favOnly && !me.favs.includes(r.id)) continue;
-      if (doneOnly && !me.done[r.id]) continue;
-      if (mineOnly && !(me.imported ?? []).some((x) => x.id === r.id)) continue;
+      if (dimension !== "fav" && favOnly && !me.favs.includes(r.id)) continue;
+      if (dimension !== "done" && doneOnly && !me.done[r.id]) continue;
+      if (dimension !== "mine" && mineOnly && !myUploadedIds.has(r.id)) continue;
       if (query && !`${r.title} ${r.groupLabel ?? ""} ${r.creator} ${r.tags.join(" ")} ${r.summary}`
         .toLowerCase().includes(query)) continue;
       keys.add(versionKey(r.title));
@@ -646,6 +689,11 @@ export default function Home() {
     .filter((f) => f.count > 0)
     .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value))
     .slice(0, 18);
+  // Chip counts respect every other active filter/search, so they
+  // match the cards toggling the chip on would show.
+  const favCount = loggedIn ? groupCount("fav", (r) => me.favs.includes(r.id)) : 0;
+  const madeCount = loggedIn ? groupCount("done", (r) => Boolean(me.done[r.id])) : 0;
+  const uploadedCount = loggedIn ? groupCount("mine", (r) => myUploadedIds.has(r.id)) : 0;
   const groupedFilterCount =
     (cat !== "All" ? 1 : 0) + (timeFilter ? 1 : 0) + (difficulty ? 1 : 0) + (tag ? 1 : 0);
   const clearGroupedFilters = () => {
@@ -691,8 +739,8 @@ export default function Home() {
     ...(difficulty ? [{ key: "difficulty", label: difficulty, clear: () => setDifficulty("") }] : []),
     ...(tag ? [{ key: "tag", label: tag, clear: () => setTag("") }] : []),
     ...(favOnly ? [{ key: "fav", label: "Favorites", clear: () => setFavOnly(false) }] : []),
-    ...(doneOnly ? [{ key: "done", label: "Made it", clear: () => setDoneOnly(false) }] : []),
-    ...(mineOnly ? [{ key: "mine", label: "Added by me", clear: () => setMineOnly(false) }] : []),
+    ...(doneOnly ? [{ key: "done", label: "Made", clear: () => setDoneOnly(false) }] : []),
+    ...(mineOnly ? [{ key: "mine", label: "Your uploaded", clear: () => setMineOnly(false) }] : []),
   ];
 
   // Tab switches land at the top of the new view: from deep in the
@@ -776,9 +824,11 @@ export default function Home() {
           <nav aria-label="Recipe filters" className="nav-filters">
             <button className={showTags || groupedFilterCount ? "on" : ""} aria-expanded={showTags}
               onClick={() => setShowTags(!showTags)}><Icon name="sliders" /> Filters{groupedFilterCount ? <span className="n">{groupedFilterCount}</span> : null}</button>
-            <button className={favOnly ? "on" : ""} aria-pressed={favOnly} onClick={() => loggedIn ? setFavOnly(!favOnly) : requireLogin()}><HeartIcon filled={favOnly} /> Favorites</button>
-            <button className={doneOnly ? "on" : ""} aria-pressed={doneOnly} onClick={() => loggedIn ? setDoneOnly(!doneOnly) : requireLogin()}><Icon name="check" /> Made it</button>
-            <button className={mineOnly ? "on" : ""} aria-pressed={mineOnly} onClick={() => loggedIn ? setMineOnly(!mineOnly) : requireLogin()}><Icon name="bookmark" filled={mineOnly} /> Added by me{loggedIn && me.imported?.length ? <span className="n">{me.imported.length}</span> : null}</button>
+            {loggedIn && (<>
+            <button className={favOnly ? "on" : ""} aria-pressed={favOnly} onClick={() => setFavOnly(!favOnly)}><HeartIcon filled={favOnly} /> Favorites{view === "recipes" ? <span className="n">{favCount}</span> : null}</button>
+            <button className={doneOnly ? "on" : ""} aria-pressed={doneOnly} onClick={() => setDoneOnly(!doneOnly)}><Icon name="check" /> Made{view === "recipes" ? <span className="n">{madeCount}</span> : null}</button>
+            <button className={mineOnly ? "on" : ""} aria-pressed={mineOnly} onClick={() => setMineOnly(!mineOnly)}><Icon name="upload" /> Your uploaded{view === "recipes" ? <span className="n">{uploadedCount}</span> : null}</button>
+            </>)}
           </nav>
           <nav aria-label="My kitchen" className="nav-kitchen">
             <span className="nav-group-label">My kitchen</span>
@@ -908,7 +958,7 @@ export default function Home() {
           </section>
           {!groups.length && <div className="empty-state"><BakingIcons variant="empty" /><p>No techniques match those filters.</p><button className="btn" onClick={clearFilters}>Clear all filters</button></div>}
         </>) : (<>
-        <p className="count">{extractedReady ? groups.length : " "} recipe{groups.length === 1 ? "" : "s"}{favOnly ? " · favorites" : ""}{doneOnly ? " · made it" : ""}{mineOnly ? " · added by me" : ""}</p>
+        <p className="count">{extractedReady ? groups.length : " "} recipe{groups.length === 1 ? "" : "s"}{favOnly ? " · favorites" : ""}{doneOnly ? " · made" : ""}{mineOnly ? " · your uploaded" : ""}</p>
         <section className="grid">
           {groups.map((g) => <RecipeCard key={g[0].id} group={g} me={me} pantry={pantry} db={db}
             onOpen={() => openRecipe(g[0].id)} />)}
@@ -1166,18 +1216,19 @@ const matchesText = (q: string, ...parts: (string | null | undefined)[]) => {
   return words.every((w) => hay.includes(w));
 };
 
-/* ---------- Discover: other bakers' public cookbooks ---------- */
-// A public cookbook is only what a baker already shares in the app:
-// their star ratings, written reviews, and bake photos, matched to the
-// shared recipe collection. Pantry, favorites, done dates, imported
-// recipes, checked ingredients, collections, and notes are never read
-// here (the state API does not send them for other bakers either).
+/* ---------- Discover: other bakers' public profiles ---------- */
+// A baker's public profile: caption, ratings/reviews/bake photos,
+// favorites, their uploaded recipes, and who they follow. Pantry,
+// done dates, checked ingredients, collections, and notes stay
+// private (the state API does not send them for other bakers).
 function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequireLogin, onOpen }: {
   query: string; db: ProfileDB; me: Profile; recipes: Recipe[]; loggedIn: boolean;
   updateMe: (fn: (p: Profile) => Profile) => void;
   onRequireLogin: () => void; onOpen: (id: number) => void;
 }) {
   const [openCookbookId, setOpenCookbookId] = useState<string | null>(null);
+  const [bakerTab, setBakerTab] = useState<"bakes" | "favorites" | "uploads">("bakes");
+  const openBaker = (id: string) => { setBakerTab("bakes"); setOpenCookbookId(id); };
   const discoverQ = query;
   const [counts, setCounts] = useState<Record<string, { followers: number; likes: number }>>({});
   const [toast, setToast] = useState("");
@@ -1205,19 +1256,25 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
         (b.rating?.stars ?? 0) - (a.rating?.stars ?? 0));
       const reviewCount = entries.filter((e) => e.rating?.review?.trim()).length;
       const photoCount = entries.reduce((n, e) => n + e.photos.length, 0);
+      const favorites = (owner.favs ?? [])
+        .map((id) => byId.get(id)).filter((r): r is Recipe => Boolean(r));
+      const uploads = (owner.imported ?? [])
+        .filter((r) => !(owner.deletedImportedIds ?? []).includes(r.id))
+        .slice().sort((a, b) => b.id - a.id);
       // Cover from the recipe's own photo, never a user's uploaded bake
       // photo (an uploaded floor plan once became the public cover).
       const cover = entries.find((e) => e.recipe.imageUrl)?.recipe.imageUrl ?? null;
-      return { owner, entries, reviewCount, photoCount, cover };
+      return { owner, entries, reviewCount, photoCount, cover, favorites, uploads };
     })
-    .filter((c) => c.entries.length > 0)
+    .filter((c) => c.entries.length > 0 || c.favorites.length > 0 || c.uploads.length > 0)
     .sort((a, b) => b.entries.length - a.entries.length || a.owner.name.localeCompare(b.owner.name));
   const entryMatches = (e: (typeof cookbooks)[number]["entries"][number], ownerName: string) =>
     matchesText(discoverQ, e.recipe.title, e.recipe.groupLabel, e.recipe.creator,
       e.recipe.category, (e.recipe.tags ?? []).join(" "), e.rating?.review, ownerName);
   const visibleCookbooks = discoverQ.trim()
     ? cookbooks.map((c) => ({ ...c, entries: c.entries.filter((e) => entryMatches(e, c.owner.name)) }))
-        .filter((c) => c.entries.length || matchesText(discoverQ, c.owner.name))
+        .filter((c) => c.entries.length || matchesText(discoverQ, c.owner.name)
+          || [...c.favorites, ...c.uploads].some((r) => matchesText(discoverQ, r.title)))
     : cookbooks;
   const selected = cookbooks.find((c) => c.owner.id === openCookbookId) ?? null;
   const showToast = (msg: string) => { setToast(msg); setTimeout(() => setToast(""), 2600); };
@@ -1281,19 +1338,55 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
           {bakerAvatar(owner, "lg")}
           <dl className="baker-stats" aria-label={`${owner.name}'s stats`}>
             <div><dd>{selected.entries.length}</dd><dt>{selected.entries.length === 1 ? "bake" : "bakes"}</dt></div>
-            <div><dd>{selected.reviewCount}</dd><dt>{selected.reviewCount === 1 ? "review" : "reviews"}</dt></div>
-            <div><dd>{selected.photoCount}</dd><dt>{selected.photoCount === 1 ? "photo" : "photos"}</dt></div>
+            <div><dd>{selected.favorites.length}</dd><dt>{selected.favorites.length === 1 ? "favorite" : "favorites"}</dt></div>
+            <div><dd>{selected.uploads.length}</dd><dt>{selected.uploads.length === 1 ? "upload" : "uploads"}</dt></div>
             <div><dd>{followers}</dd><dt>{followers === 1 ? "follower" : "followers"}</dt></div>
           </dl>
         </div>
         <div className="baker-profile-id">
           <h2>{owner.name}</h2>
           {owner.caption && <p className="baker-caption">{owner.caption}</p>}
-          <p>Public cookbook · ratings, reviews and bake photos they chose to share</p>
+          {(owner.followingCookbooks?.length ?? 0) > 0 && (
+            <p>Following {owner.followingCookbooks!.length}{" "}
+              {owner.followingCookbooks!.length === 1 ? "baker" : "bakers"}</p>)}
           {socialButtons(owner)}
         </div>
         {toast && <p className="watch-toast" role="status">{toast}</p>}
-        {!entries.length ? (
+        <div className="profile-tabs baker-tabs" role="group" aria-label={`${owner.name}'s profile`}>
+          {([["bakes", "Bakes", selected.entries.length],
+             ["favorites", "Favorites", selected.favorites.length],
+             ["uploads", "Uploads", selected.uploads.length]] as const)
+            .map(([value, label, n]) => (
+              <button key={value} type="button" aria-pressed={bakerTab === value}
+                className={bakerTab === value ? "on" : ""}
+                onClick={() => setBakerTab(value)}>
+                {label}{n ? <span className="n">{n}</span> : null}</button>))}
+        </div>
+        {bakerTab !== "bakes" ? (
+          (bakerTab === "favorites" ? selected.favorites : selected.uploads).length ? (
+          <div className="baker-grid" aria-label={`${owner.name}'s ${bakerTab}`}>
+            {(bakerTab === "favorites" ? selected.favorites : selected.uploads).map((recipe) => (
+              <div key={recipe.id} className="baker-tile">
+                <button type="button" className="baker-tile-main" onClick={() => onOpen(recipe.id)}
+                  aria-label={recipe.title}>
+                  {recipe.imageUrl
+                    ? <SafeImage src={recipe.imageUrl} label={recipe.title} loading="lazy" />
+                    : <span className="media-initial">{recipe.title.charAt(0)}</span>}
+                  <span className="baker-tile-meta"><strong>{recipe.title}</strong></span>
+                </button>
+                <button type="button" className="baker-tile-save" onClick={() => saveRecipe(recipe)}
+                  aria-label={me.favs.includes(recipe.id)
+                    ? `${recipe.title} is saved in your book`
+                    : `Save ${recipe.title} to my book`}>
+                  <Icon name={me.favs.includes(recipe.id) ? "check" : "bookmark"}
+                    filled={me.favs.includes(recipe.id)} />
+                </button>
+              </div>))}
+          </div>
+          ) : (
+          <div className="empty-state"><BakingIcons variant="empty" />
+            <p>{owner.name} has no {bakerTab} yet.</p></div>)
+        ) : !entries.length ? (
           <div className="empty-state"><BakingIcons variant="empty" />
             <p>{owner.name} has not shared any reviews or bake photos yet.</p></div>
         ) : (<>
@@ -1394,7 +1487,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
                 <button type="button" className="btn discover-save" onClick={() => saveRecipe(recipe)}>
                   <Icon name={me.favs.includes(recipe.id) ? "check" : "bookmark"} filled={me.favs.includes(recipe.id)} />
                   {me.favs.includes(recipe.id) ? "Saved" : "Save to my book"}</button>
-                <button type="button" className="btn" onClick={() => setOpenCookbookId(owner.id)}>
+                <button type="button" className="btn" onClick={() => openBaker(owner.id)}>
                   {owner.name}&apos;s cookbook</button>
                 {socialButtons(owner)}
               </span>
@@ -1411,7 +1504,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
         <div className="baker-stories" aria-label="Bakers">
           {visibleCookbooks.map(({ owner }) => (
             <button key={owner.id} type="button" className="baker-story"
-              onClick={() => setOpenCookbookId(owner.id)}
+              onClick={() => openBaker(owner.id)}
               aria-label={`Open ${owner.name}'s cookbook`}>
               {bakerAvatar(owner)}
               <span>{owner.name}</span>
@@ -1431,19 +1524,22 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
           <p>No bakes match “{discoverQ.trim()}” yet — try a shorter search.</p></div>
       ) : (
         <div className="cookbook-grid">
-          {visibleCookbooks.map(({ owner, entries, reviewCount, photoCount }) => (
+          {visibleCookbooks.map(({ owner, entries, favorites, uploads }) => (
             <article key={owner.id} className="cookbook-card baker-card">
-              <button type="button" className="baker-card-head" onClick={() => setOpenCookbookId(owner.id)}
+              <button type="button" className="baker-card-head" onClick={() => openBaker(owner.id)}
                 aria-label={`Open ${owner.name}'s cookbook`}>
                 {bakerAvatar(owner)}
                 <span className="baker-card-id">
                   <strong>{owner.name}</strong>
-                  <span>{entries.length} {entries.length === 1 ? "bake" : "bakes"} · {reviewCount} {reviewCount === 1 ? "review" : "reviews"} · {photoCount} {photoCount === 1 ? "photo" : "photos"}</span>
+                  <span>{entries.length} {entries.length === 1 ? "bake" : "bakes"} · {favorites.length} {favorites.length === 1 ? "favorite" : "favorites"} · {uploads.length} {uploads.length === 1 ? "upload" : "uploads"}</span>
                 </span>
                 <span className="baker-card-open" aria-hidden="true">→</span>
               </button>
               <div className="baker-card-strip" aria-hidden="true">
-                {entries.slice(0, 3).map(({ recipe, photos }) => (
+                {(entries.length ? entries.slice(0, 3)
+                  : [...favorites, ...uploads].slice(0, 3)
+                      .map((recipe) => ({ recipe, photos: [] as string[] })))
+                  .map(({ recipe, photos }) => (
                   <span key={recipe.id} className="baker-card-thumb">
                     {photos[0] || recipe.imageUrl
                       ? <SafeImage src={photos[0] ?? recipe.imageUrl!} label={recipe.title} loading="lazy" />
@@ -2249,7 +2345,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
       .catch(() => {});
     return () => { live = false; };
   }, [r.sourceUrl]);
-  const [confirm, setConfirm] = useState<null | { kind: "review" } | { kind: "photo"; index: number }>(null);
+  const [confirm, setConfirm] = useState<null | { kind: "review" } | { kind: "photo"; index: number } | { kind: "recipe" }>(null);
   const [metric, setMetric] = useState(false); const [moreOpen, setMoreOpen] = useState(false); const [copied, setCopied] = useState(false);
   const [activeStep, setActiveStep] = useState<number | null>(null);
   const detail = detail0;
@@ -2372,7 +2468,11 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
             {me.favs.includes(r.id) ? <><HeartIcon filled /> Saved</> : <><HeartIcon /> Save</>}</button>
           {ownImported && (
             <button type="button" className="icon-btn" onClick={openRecipeEditor}>
-              <Icon name="pencil" /> Edit recipe</button>)}
+              <Icon name="pencil" /> Edit</button>)}
+          {ownImported && (
+            <button type="button" className="icon-btn recipe-delete-btn"
+              onClick={() => setConfirm({ kind: "recipe" })}>
+              <Icon name="trash" /> Delete</button>)}
           <button type="button" className="icon-btn recipe-more-btn" aria-expanded={moreOpen}
             onClick={() => setMoreOpen(!moreOpen)}>More</button>
           <span className={`recipe-more${moreOpen ? " open" : ""}`}>
@@ -2774,6 +2874,13 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
               </div>)}
           </div>
         </div>, document.body)}
+      {confirm?.kind === "recipe" && ownImported && (
+        <ConfirmDialog title="Delete this recipe?"
+          body={`"${r.title}" is your upload. It will be removed from your book, along with your rating and bake photos for it. This cannot be undone.`}
+          confirmLabel="Delete recipe"
+          onConfirm={() => { setConfirm(null);
+            updateMe((p) => deleteOwnImported(p, r.id)); onClose(); }}
+          onCancel={() => setConfirm(null)} />)}
       {confirm?.kind === "review" && (
         <ConfirmDialog title="Delete your review?"
           body={ownReviewPhoto
@@ -4228,6 +4335,9 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
   // "recipes made" count above it was non-zero. Rows whose recipe is
   // truly gone stay visible as such instead of silently vanishing.
   const [bakeSort, setBakeSort] = useState<"recent" | "rating">("recent");
+  const [profileTab, setProfileTab] = useState<"bakes" | "uploaded" | "photos" | "following">("bakes");
+  const [showAllPhotos, setShowAllPhotos] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<null | { id: number; title: string }>(null);
   const [favOnly, setFavOnly] = useState(false);
   const [showAllBakes, setShowAllBakes] = useState(false);
   const allBakes = Object.entries(me.done)
@@ -4244,39 +4354,16 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
   const favorites = me.favs
     .map((id) => recipes.find((x) => x.id === id) ?? data.recipes.find((x) => x.id === id))
     .filter((r): r is Recipe => Boolean(r));
-  // Recommended: not yet made, scored by overlap with favorites and
-  // 4–5 star bakes (same category/flavor tags). Reason is shown, and
-  // nothing is recommended from other bakers' private data.
-  const recommended = (() => {
-    const loved = recipes.filter((r) =>
-      me.favs.includes(r.id) || (me.ratings[r.id]?.stars ?? 0) >= 4);
-    if (!loved.length) return [];
-    const cats = new Map<string, number>(), tags = new Map<string, number>();
-    for (const r of loved) {
-      cats.set(r.category, (cats.get(r.category) ?? 0) + 1);
-      for (const t of r.tags ?? []) tags.set(t.toLowerCase(), (tags.get(t.toLowerCase()) ?? 0) + 1);
-    }
-    return recipes
-      .filter((r) => !me.done[r.id] && !me.favs.includes(r.id) && !isTechnique(r))
-      .map((r) => {
-        const sharedTags = (r.tags ?? []).filter((t) => tags.has(t.toLowerCase()));
-        const score = (cats.get(r.category) ?? 0) * 2 + sharedTags.length;
-        const because = sharedTags[0]
-          ? `More ${sharedTags[0]} — a flavor you rate highly`
-          : `More ${r.category} — a category you rate highly`;
-        return { recipe: r, score, because };
-      })
-      .filter((x) => x.score > 0)
-      .sort((a, b) => b.score - a.score || a.recipe.title.localeCompare(b.recipe.title))
-      .slice(0, 4);
-  })();
-  const stats: [string | number, string][] = [
-    [doneCount, doneCount === 1 ? "recipe made" : "recipes made"],
-    [me.favs.length, "favorites"],
-    [avgRating, rated.length ? `avg. rating · ${rated.length} rated` : "avg. rating"],
-    [photoCount, "bake photos"],
-    [me.pantry.length, "pantry items"],
-  ];
+  const uploaded = (me.imported ?? [])
+    .filter((r) => !(me.deletedImportedIds ?? []).includes(r.id))
+    .slice().sort((a, b) => b.id - a.id);
+  const statLine = [
+    `${doneCount} made`,
+    me.favs.length ? `${me.favs.length} favorites` : "",
+    rated.length ? `${avgRating} avg rating (${rated.length})` : "",
+    photoCount ? `${photoCount} photos` : "",
+    uploaded.length ? `${uploaded.length} uploaded` : "",
+  ].filter(Boolean).join(" · ");
   return (
     <Backdrop onClose={onClose}><div className="sheet account-sheet">
       <div className="account-top">
@@ -4306,41 +4393,15 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
         ) : (
           <span className="account-avatar" aria-hidden="true">B</span>)}
         <div className="account-id">
-          <p className="eyebrow">{loggedIn ? "Baking Hub account" : "Log in to Baking Hub"}</p>
           <h2>{loggedIn ? me.name : mode === "register" ? "Create your account" : "Welcome back"}</h2>
+          {loggedIn && me.caption && <p className="baker-caption">{me.caption}</p>}
           <p className="account-sub">
             {!loggedIn
               ? "Log in for your pantry, favorites, reviews and added recipes. Browsing is open to everyone."
-              : doneCount === 0
-              ? "No bakes checked off yet."
-              : `${doneCount} ${doneCount === 1 ? "bake" : "bakes"} made · ${me.favs.length} favorites`}
+              : statLine}
           </p>
         </div>
       </header>
-
-      {loggedIn && (
-        <div className="profile-photo-actions">
-          <span className="profile-photo-hint">Tap your profile picture, or drop a photo on it, to change it.</span>
-          {me.avatarUrl && (
-            <button type="button" className="btn" onClick={() => setAvatar(null)}>
-              Remove photo</button>)}
-          {photoStatus && <p className="import-status" role="status">{photoStatus}</p>}
-        </div>)}
-
-      {loggedIn && (
-        <label className="field-label profile-caption-field">Profile caption
-          <input type="text" maxLength={160} defaultValue={me.caption ?? ""}
-            key={me.id + (me.caption ?? "")}
-            placeholder="One line about you as a baker"
-            aria-label="Profile caption"
-            onBlur={(e) => {
-              const caption = e.target.value.trim().slice(0, 160);
-              if (caption !== (me.caption ?? ""))
-                setDb({ ...db, profiles: db.profiles.map((p) =>
-                  p.id === me.id ? { ...p, caption } : p) });
-            }}
-            onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }} />
-        </label>)}
 
       {loggedIn && cloud && sibling && (
         <div className="merge-account" role="note">
@@ -4364,13 +4425,6 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
           </form>
           {status && <p className="import-status" role="status">{status}</p>}
         </div>)}
-
-      {loggedIn && (
-        <dl className="account-stats" aria-label={`${me.name}'s baking stats`}>
-          {stats.map(([value, label]) => (
-            <div className="account-stat" key={label}><dt>{label}</dt><dd>{value}</dd></div>
-          ))}
-        </dl>)}
 
       {!loggedIn && cloud && (
         <section className="account-section" aria-labelledby="account-login">
@@ -4429,11 +4483,20 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
         </section>)}
 
       {loggedIn && (
-        <section className="account-section" aria-labelledby="account-bakes">
-          <div className="account-section-head">
-            <h3 id="account-bakes">{me.name}&apos;s bakes</h3>
-            <span>{allBakes.length ? `${allBakes.length} made` : "Nothing here yet"}</span>
-          </div>
+        <div className="profile-tabs" role="group" aria-label="Your profile">
+          {([["bakes", "Bakes", allBakes.length],
+             ["uploaded", "Uploaded", uploaded.length],
+             ["photos", "Photos", photoCount],
+             ["following", "Following", following.length]] as const)
+            .map(([value, label, n]) => (
+              <button key={value} type="button" aria-pressed={profileTab === value}
+                className={profileTab === value ? "on" : ""}
+                onClick={() => setProfileTab(value)}>
+                {label}{n ? <span className="n">{n}</span> : null}</button>))}
+        </div>)}
+
+      {loggedIn && profileTab === "bakes" && (
+        <section className="account-section" aria-label="Your bakes">
           {allBakes.length > 0 && (
             <div className="bake-controls">
               <div className="segmented" role="group" aria-label="Sort your bakes">
@@ -4449,7 +4512,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
             </div>)}
           {bakes.length ? (<>
             <ul className="account-bakes">
-              {(showAllBakes ? bakes : bakes.slice(0, 8)).map(({ id, date, recipe, stars, favorite }) => (
+              {(showAllBakes ? bakes : bakes.slice(0, 6)).map(({ id, date, recipe, stars, favorite }) => (
                 <li key={id}>
                   {recipe ? (
                     <button type="button" onClick={() => onOpen(recipe.id)}>
@@ -4472,7 +4535,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                 </li>
               ))}
             </ul>
-            {bakes.length > 8 && (
+            {bakes.length > 6 && (
               <button type="button" className="btn ghost small" aria-expanded={showAllBakes}
                 onClick={() => setShowAllBakes(!showAllBakes)}>
                 {showAllBakes ? "Show fewer" : `Show all ${bakes.length} bakes`}</button>)}
@@ -4484,14 +4547,14 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
           )}
         </section>)}
 
-      {loggedIn && favorites.length > 0 && (
+      {loggedIn && profileTab === "bakes" && favorites.length > 0 && (
         <section className="account-section" aria-labelledby="account-favorites">
           <div className="account-section-head">
             <h3 id="account-favorites">Favorites</h3>
             <span>{favorites.length} saved</span>
           </div>
           <ul className="account-bakes">
-            {favorites.map((recipe) => (
+            {favorites.slice(0, 6).map((recipe) => (
               <li key={recipe.id}>
                 <button type="button" onClick={() => onOpen(recipe.id)}>
                   <span className="account-bake-title">{recipe.title}</span>
@@ -4506,34 +4569,39 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
           </ul>
         </section>)}
 
-      {loggedIn && recommended.length > 0 && (
-        <section className="account-section" aria-labelledby="account-recommended">
-          <div className="account-section-head">
-            <h3 id="account-recommended">Recommended for you</h3>
-            <span>From your favorites and top ratings</span>
-          </div>
-          <ul className="account-bakes">
-            {recommended.map(({ recipe, because }) => (
-              <li key={recipe.id}>
-                <button type="button" onClick={() => onOpen(recipe.id)}>
-                  <span className="account-bake-title">{recipe.title}</span>
-                  <span className="account-bake-meta">{because}</span>
-                </button>
-              </li>))}
-          </ul>
+      {loggedIn && profileTab === "uploaded" && (
+        <section className="account-section" aria-label="Your uploaded recipes">
+          {uploaded.length ? (
+            <ul className="account-bakes uploaded-list">
+              {uploaded.map((recipe) => (
+                <li key={recipe.id}>
+                  <button type="button" className="uploaded-open"
+                    onClick={() => onOpen(recipe.id)}>
+                    <span className="account-bake-title">{recipe.title}</span>
+                    <span className="account-bake-meta">
+                      {me.done[recipe.id]
+                        ? <span className="kind-chip kind-made">Made</span> : "Not made yet"}
+                      {me.ratings[recipe.id]?.stars
+                        ? ` ${me.ratings[recipe.id].stars} / 5` : ""}
+                    </span>
+                  </button>
+                  <button type="button" className="uploaded-delete"
+                    aria-label={`Delete ${recipe.title}`}
+                    onClick={() => setDeleteTarget({ id: recipe.id, title: recipe.title })}>
+                    <Icon name="trash" /></button>
+                </li>))}
+            </ul>
+          ) : (
+            <p className="account-empty">No uploads yet. Recipes you add with
+              Add will show here, and you can delete your own uploads any time.</p>
+          )}
         </section>)}
 
-      {loggedIn && (
-        <section className="account-section" aria-labelledby="account-bake-photos">
-          <div className="account-section-head">
-            <h3 id="account-bake-photos">Photos of your bakes</h3>
-            <span>{bakePhotos.length
-              ? `${bakePhotos.length} ${bakePhotos.length === 1 ? "photo" : "photos"}`
-              : "Nothing here yet"}</span>
-          </div>
-          {bakePhotos.length ? (
+      {loggedIn && profileTab === "photos" && (
+        <section className="account-section" aria-label="Photos of your bakes">
+          {bakePhotos.length ? (<>
             <div className="bake-photo-grid">
-              {bakePhotos.map((ph) => (
+              {(showAllPhotos ? bakePhotos : bakePhotos.slice(0, 12)).map((ph) => (
                 <button key={ph.src.slice(0, 80) + ph.recipeId} type="button"
                   className="bake-photo-card" onClick={() => onOpen(ph.recipeId)}
                   aria-label={`Open ${ph.title}`}>
@@ -4546,20 +4614,18 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                   </span>
                 </button>))}
             </div>
-          ) : (
+            {bakePhotos.length > 12 && (
+              <button type="button" className="btn ghost small" aria-expanded={showAllPhotos}
+                onClick={() => setShowAllPhotos(!showAllPhotos)}>
+                {showAllPhotos ? "Show fewer" : `Show all ${bakePhotos.length} photos`}</button>)}
+          </>) : (
             <p className="account-empty">No bake photos yet. Add one from a recipe page
               or with your review, and it will show up here.</p>
           )}
         </section>)}
 
-      {loggedIn && (
-        <section className="account-section" aria-labelledby="account-following">
-          <div className="account-section-head">
-            <h3 id="account-following">Bakers you follow</h3>
-            <span>{following.length
-              ? `${following.length} following`
-              : "Following no one yet"}</span>
-          </div>
+      {loggedIn && profileTab === "following" && (
+        <section className="account-section" aria-label="Bakers you follow">
           {following.length ? (
             <ul className="following-list">
               {following.map((p) => (
@@ -4577,11 +4643,32 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
           )}
         </section>)}
 
-      {loggedIn && cloud && (
+      {loggedIn && (
       <details className="account-settings">
-        <summary>Change password</summary>
+        <summary>Edit profile and settings</summary>
         <div className="settings-body">
-          {(<>)
+          <label className="field-label profile-caption-field">Profile caption
+            <input type="text" maxLength={160} defaultValue={me.caption ?? ""}
+              key={me.id + (me.caption ?? "")}
+              placeholder="One line about you as a baker"
+              aria-label="Profile caption"
+              onBlur={(e) => {
+                const caption = e.target.value.trim().slice(0, 160);
+                if (caption !== (me.caption ?? ""))
+                  setDb({ ...db, profiles: db.profiles.map((p) =>
+                    p.id === me.id ? { ...p, caption } : p) });
+              }}
+              onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }} />
+          </label>
+          <div className="profile-photo-actions">
+            <span className="profile-photo-hint">Tap your profile picture, or drop a photo on it, to change it.</span>
+            {me.avatarUrl && (
+              <button type="button" className="btn" onClick={() => setAvatar(null)}>
+                Remove photo</button>)}
+            {photoStatus && <p className="import-status" role="status">{photoStatus}</p>}
+          </div>
+          {cloud && (<>
+            <h3 className="settings-subhead">Change password</h3>
             <form className="auth-form" onSubmit={async (e) => {
               e.preventDefault();
               const d = await authCall({ action: "change-password",
@@ -4599,10 +4686,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
             </form>
             {status && <p className="import-status" role="status">{status}</p>}
           </>)}
-        </div>
-      </details>)}
-
-      {loggedIn && cloud && (
+          {cloud && (
         <div className="account-danger">
           <div>
             <h3>Delete my account</h3>
@@ -4624,6 +4708,16 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
               Delete account</button>
           </form>
         </div>)}
+        </div>
+      </details>)}
+      {deleteTarget && (
+        <ConfirmDialog title="Delete this recipe?"
+          body={`"${deleteTarget.title}" is your upload. It will be removed from your book, along with your rating and bake photos for it. This cannot be undone.`}
+          confirmLabel="Delete recipe"
+          onConfirm={() => { const id = deleteTarget.id; setDeleteTarget(null);
+            setDb({ ...db, profiles: db.profiles.map((p) =>
+              p.id === me.id ? deleteOwnImported(p, id) : p) }); }}
+          onCancel={() => setDeleteTarget(null)} />)}
     </div></Backdrop>
   );
 }

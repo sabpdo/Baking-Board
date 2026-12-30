@@ -31,6 +31,9 @@ export interface Profile {
   pantry: string[]; favs: number[];
   done: Record<number, string>; ratings: Record<number, Rating>;
   photos: Record<number, string[]>; imported?: Recipe[];
+  /** Ids of own uploaded recipes the baker deleted. Kept so a stale
+   *  on-device copy can never resurrect a deleted upload on merge. */
+  deletedImportedIds?: number[];
   /** Keyed by cleaned ingredient name; expiry date (yyyy-mm-dd) + amount on hand. */
   pantryMeta?: Record<string, PantryMeta>;
   /** Checked (= have) ingredient names per recipe id; unchecked = grocery list. */

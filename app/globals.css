@@ -2711,3 +2711,64 @@ input.field-missing::placeholder,textarea.field-missing::placeholder{color:#b455
 .component-preview .component-box ol{margin:0;padding-left:22px}
 .component-preview .component-box li{margin:0 0 6px}
 @media (max-width:720px){.component-preview-cols{grid-template-columns:1fr}}
+
+/* Minimal own profile: one stat line, tabs instead of stacked
+   sections, settings folded into one disclosure. */
+.account-header{padding:10px 0 6px}
+.account-id .baker-caption{margin:2px 0 0}
+.account-sub{margin-top:2px}
+.profile-tabs{display:flex;gap:4px;flex-wrap:wrap;margin:10px 0 2px;
+  border-bottom:1px solid var(--line);padding-bottom:8px}
+.profile-tabs button{display:inline-flex;align-items:center;gap:6px;border:0;
+  background:none;padding:8px 10px;min-height:40px;border-radius:999px;
+  font-size:.92rem;color:var(--cocoa);cursor:pointer}
+.profile-tabs button:hover{color:var(--ink);background:var(--butter-soft)}
+.profile-tabs button.on{color:var(--ink);background:var(--butter-soft);font-weight:700}
+.profile-tabs .n,.nav-filters .n{font-size:.78rem;font-weight:700;opacity:.75}
+.uploaded-list li{display:flex;align-items:center;gap:6px}
+.uploaded-list .uploaded-open{flex:1;min-width:0}
+.uploaded-delete{flex:0 0 auto;display:grid;place-items:center;width:40px;height:40px;
+  border:0;background:none;border-radius:8px;color:var(--muted);cursor:pointer}
+.uploaded-delete:hover{color:var(--tomato,#d93a2b);background:rgba(217,58,43,.08)}
+.uploaded-delete .ui-icon{width:18px;height:18px}
+.recipe-delete-btn:hover{border-color:var(--tomato,#d93a2b);color:var(--tomato,#d93a2b)}
+.settings-subhead{font-size:1rem;margin:18px 0 8px}
+.account-settings .account-danger{margin-top:18px}
+@media(max-width:640px){
+  .profile-tabs button{padding:8px 8px;font-size:.88rem}
+  .account-bake-meta{white-space:nowrap}
+}
+
+/* Mobile jank pass: the sticky toolbar and sheet backdrops repainted
+   a backdrop blur over scrolling cards every frame; the nav wrapped
+   to three rows and shifted when auth state landed; all 52 cards
+   rendered up front. Solid backgrounds, one-row scrollable nav,
+   offscreen cards skipped until near the viewport. */
+.grid>.card{content-visibility:auto;contain-intrinsic-size:auto 520px}
+@media(max-width:760px){
+  .toolbar{backdrop-filter:none;-webkit-backdrop-filter:none;
+    background:var(--cream,#faf6ee)}
+  .sheet-backdrop,.dialog-backdrop{backdrop-filter:none;-webkit-backdrop-filter:none}
+  .nav-primary{flex-wrap:nowrap;min-height:52px;padding:2px 0}
+  .nav-primary .view-tabs{flex:1 1 auto;min-width:0;flex-wrap:nowrap;
+    overflow-x:auto;scrollbar-width:none;gap:16px;order:0}
+  .nav-primary-right{order:1;margin-left:6px;gap:8px}
+  .nav-secondary{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;
+    min-height:44px;gap:6px}
+  .nav-filters,.nav-kitchen{flex-wrap:nowrap;flex:none}
+  .card{transition:none}
+  .card:hover{box-shadow:none}
+  /* Profile bake rows: title was squeezed into a narrow column and
+     the meta chips clipped off the right edge. Stack them. */
+  .account-bakes button{flex-direction:column;align-items:flex-start;gap:3px}
+  .account-bake-meta{white-space:normal;display:flex;flex-wrap:wrap;
+    align-items:center;gap:4px 6px}
+  .uploaded-list .uploaded-open{flex-direction:column;align-items:flex-start}
+  .sheet-top{align-items:flex-start}
+  .sheet-top-actions{justify-content:flex-end}
+  .sheet-top .icon-btn{padding:8px 10px;white-space:nowrap}
+  .baker-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}
+}
+.uploaded-list .uploaded-open{width:auto;flex:1 1 auto;min-width:0;text-align:left}
+.uploaded-list .account-bake-title{min-width:0;overflow-wrap:break-word}
+.uploaded-list .uploaded-delete{width:40px;flex:0 0 40px}

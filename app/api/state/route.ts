@@ -7,10 +7,11 @@ export const dynamic = "force-dynamic";
 /**
  * Baker state in Neon Postgres, per account (Dec 26, 2026).
  * GET  -> { configured, me, profiles }
- *   Guests (and other bakers) only ever see public bits: name, claimed,
- *   star ratings/reviews and bake photos (shown on recipe pages).
- *   Pantry, favorites, done, imported recipes and pantry detail are
- *   returned only for the logged-in baker's own profile.
+ *   Public bits for every baker: name, claimed, caption, star
+ *   ratings/reviews, bake photos, favorites, uploaded recipes, and
+ *   who they follow (their Discover profile). Pantry, done dates,
+ *   checked ingredients, collections and deleted-upload tombstones
+ *   are returned only for the logged-in baker's own profile.
  * POST { profile } -> saves the logged-in baker's own profile only.
  *   A session cookie is required and the profile id must match it;
  *   anything else is rejected, so nobody can overwrite another baker.
@@ -42,17 +43,24 @@ export async function GET(req: Request) {
           .filter((r: any) => r.expires_on || r.quantity)
           .map((r: any) => [String(r.ingredient).toLowerCase(),
             { expires: r.expires_on ?? undefined, quantity: r.quantity || undefined }])),
-        favs: own ? favs.filter((r: any) => r.baker_id === b.id).map((r: any) => r.recipe_id) : [],
+        favs: favs.filter((r: any) => r.baker_id === b.id).map((r: any) => r.recipe_id),
         done: own ? Object.fromEntries(done.filter((r: any) => r.baker_id === b.id).map((r: any) => [r.recipe_id, r.done_at])) : {},
         ratings: Object.fromEntries(ratings.filter((r: any) => r.baker_id === b.id).map((r: any) => [r.recipe_id, { stars: r.stars, review: r.review ?? "", ...(r.photo != null ? { photo: r.photo } : {}) }])),
-        imported: own ? imported.filter((r: any) => r.baker_id === b.id).map((r: any) => r.recipe) : [],
+        imported: imported.filter((r: any) => r.baker_id === b.id
+          && !(extras.find((x: any) => x.baker_id === b.id)?.data?.deletedImportedIds ?? [])
+            .includes(r.recipe?.id)).map((r: any) => r.recipe),
         photos: photos.filter((r: any) => r.baker_id === b.id).reduce((m: any, r: any) => ((m[r.recipe_id] ??= []).push(r.url), m), {}),
-        ...(own ? (() => { const x = extras.find((r: any) => r.baker_id === b.id)?.data ?? {};
-          return { checkedIngredients: x.checkedIngredients ?? {},
+        ...(() => { const x = extras.find((r: any) => r.baker_id === b.id)?.data ?? {};
+          const pub = { followingCookbooks:
+            Array.isArray(x.followingCookbooks) ? x.followingCookbooks : [] };
+          return own ? { ...pub,
+            checkedIngredients: x.checkedIngredients ?? {},
             reelCollections: Array.isArray(x.reelCollections) ? x.reelCollections : [],
             skippedReels: Array.isArray(x.skippedReels) ? x.skippedReels : [],
-            followingCookbooks: Array.isArray(x.followingCookbooks) ? x.followingCookbooks : [],
-            likedCookbooks: Array.isArray(x.likedCookbooks) ? x.likedCookbooks : [] }; })() : {}),
+            likedCookbooks: Array.isArray(x.likedCookbooks) ? x.likedCookbooks : [],
+            deletedImportedIds: Array.isArray(x.deletedImportedIds)
+              ? x.deletedImportedIds.filter((n: any) => Number.isFinite(n)) : [] }
+            : pub; })(),
       };
     });
     return NextResponse.json({ configured: true, me, profiles },
@@ -114,8 +122,10 @@ export async function POST(req: Request) {
           ${typeof r.photo === "string" && r.photo.length < 2_000_000
             && !(me.id === "p1" && Number(id) === 5 && r.photo.length === 139571) ? r.photo : null})
         ON CONFLICT DO NOTHING`);
+  const deletedIds = new Set((Array.isArray(p.deletedImportedIds)
+    ? p.deletedImportedIds : []).filter((n: any) => Number.isFinite(n)).map(Number));
   for (const r of (p.imported ?? []).slice(0, 500))
-    if (r && Number.isFinite(r.id) && r.title)
+    if (r && Number.isFinite(r.id) && r.title && !deletedIds.has(Number(r.id)))
       queries.push(q`INSERT INTO imported_recipes VALUES (${me.id}, ${r.id}, ${JSON.stringify(r)}::jsonb) ON CONFLICT DO NOTHING`);
   for (const [id, urls] of Object.entries(p.photos ?? {}).slice(0, 500))
     for (const url of (urls ?? []).slice(0, 20))
@@ -124,8 +134,15 @@ export async function POST(req: Request) {
       if (typeof url === "string" && url.length < 2_000_000
         && !(me.id === "p1" && Number(id) === 5 && url.length === 139571))
         queries.push(q`INSERT INTO bake_photos (baker_id, recipe_id, url) VALUES (${me.id}, ${Number(id)}, ${url})`);
+  // Deleted-upload tombstones: an older client that does not send the
+  // field must not wipe them (its stale copy would resurrect uploads).
+  const prevExtras = Array.isArray(p.deletedImportedIds) ? null
+    : (await q`SELECT data FROM baker_extras WHERE baker_id = ${me.id}`)[0]?.data;
   const extras = {
     caption: typeof p.caption === "string" ? p.caption.trim().slice(0, 160) : "",
+    deletedImportedIds: (Array.isArray(p.deletedImportedIds)
+      ? p.deletedImportedIds : prevExtras?.deletedImportedIds ?? [])
+      .filter((n: any) => Number.isFinite(n)).slice(0, 2000).map(Number),
     checkedIngredients: Object.fromEntries(Object.entries(p.checkedIngredients ?? {}).slice(0, 500)
       .map(([k, v]) => [k, (Array.isArray(v) ? v : []).filter((x) => typeof x === "string").slice(0, 80).map((x) => x.slice(0, 120))])),
     reelCollections: (p.reelCollections ?? []).slice(0, 60)
