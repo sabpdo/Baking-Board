@@ -2901,3 +2901,31 @@ input.field-missing::placeholder,textarea.field-missing::placeholder{color:#b455
 }
 .collection-new{box-sizing:border-box;min-width:0}
 .collection-new input{width:0}
+
+/* ===== fresh-eyes fixes Dec 30, 2026 ===== */
+/* Watch: the reel feed used to run past the bottom of the screen, so
+   the title, Save/Skip and Open in Instagram sat below the fold on
+   both phone (feed bottom 1000px in an 844px viewport) and laptop
+   (1131px in 900px). Size the feed to the space under the header. */
+.watch-feed{height:min(820px,calc(100dvh - 412px));min-height:380px}
+.watch-wrap:has(.collection-bar) .watch-feed{height:min(820px,calc(100dvh - 522px))}
+@media(max-width:760px){
+  .watch-feed{height:calc(100dvh - 384px);min-height:360px}
+  .watch-wrap:has(.collection-bar) .watch-feed{height:calc(100dvh - 494px)}
+}
+/* Search clear: a real 44px target, clear of the Ctrl K pill. */
+.search{position:relative}
+.search-clear{position:absolute;right:76px;top:50%;transform:translateY(-50%);
+  width:44px;height:44px;display:grid;place-items:center;border:0;background:none;
+  color:var(--muted);cursor:pointer;border-radius:999px;padding:0}
+.search-clear:hover{color:var(--ink)}
+.search-clear svg{width:16px;height:16px;fill:none;stroke:currentColor;
+  stroke-width:2.2;stroke-linecap:round}
+.hero-search input{padding-right:122px}
+@media(max-width:640px){
+  .search-clear{right:2px}
+  .hero-search input{padding-right:48px}
+}
+/* Queue toast dismiss: 44px target like every other control. */
+.queue-toast button[aria-label="Dismiss"]{min-width:44px;min-height:44px;
+  display:grid;place-items:center}

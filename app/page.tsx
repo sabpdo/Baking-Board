@@ -386,6 +386,19 @@ export default function Home() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [cookbookOpen, setCookbookOpen] = useState(false);
   const [welcomeOpen, setWelcomeOpen] = useState(false);
+  const [heroIconsReady, setHeroIconsReady] = useState(false);
+  useEffect(() => {
+    // Floor of 1.5s: requestIdleCallback alone fires almost at once
+    // while data is still loading, so the chunk still competed.
+    let idleId: number | undefined;
+    const t = setTimeout(() => {
+      if (window.requestIdleCallback)
+        idleId = window.requestIdleCallback(() => setHeroIconsReady(true), { timeout: 2000 });
+      else setHeroIconsReady(true);
+    }, 1500);
+    return () => { clearTimeout(t);
+      if (idleId !== undefined) window.cancelIdleCallback?.(idleId); };
+  }, []);
   const [showTags, setShowTags] = useState(false);
   const [cloud, setCloud] = useState(false); // accounts configured on the server
   const [loggedIn, setLoggedIn] = useState(false);
@@ -412,6 +425,7 @@ export default function Home() {
   // logged-in one (or logged out entirely): name to log in as.
   const [pendingOther, setPendingOther] = useState<string | null>(null);
   const [syncNonce, setSyncNonce] = useState(0);
+  const [syncOkNonce, setSyncOkNonce] = useState(0);
   const [splitNoteDismissed, setSplitNoteDismissed] = useState(false);
   // Sync baseline: JSON of my profile as last known on the server.
   // A fresh tab must never auto-save on load — the whole-profile POST
@@ -776,6 +790,7 @@ export default function Home() {
       syncedRef.current = JSON.stringify(canonical);
       syncVersionRef.current = version;
       saveAttemptsRef.current = 0; setSyncErrorMsg(null);
+      setSyncOkNonce((n) => n + 1);
       if (replacements?.length) setDb((prev) => prev && ({ ...prev,
         profiles: prev.profiles.map((p) => p.id === meId
           ? applyPhotoReplacements(p, replacements) : p) }));
@@ -1314,7 +1329,9 @@ export default function Home() {
   return (
     <>
       <header className={`hero${view !== "recipes" ? " hero-compact" : ""}`}>
-        <BakingIcons variant="hero" />
+        {heroIconsReady
+          ? <BakingIcons variant="hero" />
+          : <div className="baking-icons baking-icons-hero" aria-hidden="true" />}
         <div className="hero-inner">
         <h1>Baking Hub</h1>
         <div className="bar hero-search-bar">
@@ -1323,6 +1340,12 @@ export default function Home() {
             <input type="search" placeholder={searchPlaceholder} value={q}
               aria-label={searchPlaceholder.replace("…", "")}
               onChange={(e) => setQ(e.target.value)} />
+            {q && (
+              <button type="button" className="search-clear" aria-label="Clear search"
+                onClick={(e) => { setQ("");
+                  e.currentTarget.closest("label")?.querySelector("input")?.focus(); }}>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+              </button>)}
             <button type="button" className="search-kbd" onClick={() => setSearchOpen(true)}
               aria-label="Open search everything">Ctrl K</button>
           </label>
@@ -1553,7 +1576,8 @@ export default function Home() {
         </>) : (<>
         <p className="count">{extractedReady ? groups.length : " "} recipe{groups.length === 1 ? "" : "s"}{favOnly ? " · favorites" : ""}{doneOnly ? " · made" : ""}{mineOnly ? " · your uploaded" : ""}</p>
         <section className="grid">
-          {groups.map((g) => <RecipeCard key={g[0].id} group={g} me={me} pantry={pantry} db={db}
+          {groups.map((g, gi) => <RecipeCard key={g[0].id} group={g} me={me} pantry={pantry} db={db}
+            priority={gi < 2}
             onOpen={() => openRecipe(g[0].id)}
             onDeleteOwn={loggedIn ? setDeleteCardTarget : undefined} />)}
         </section>
@@ -1605,6 +1629,7 @@ export default function Home() {
         cloud={cloud} meId={meId} onAuth={onAuth} onLogInLocal={logInLocal} onLogOut={logOut}
         backLabel={sheetBackLabel}
         onClose={closeSheet} onOpen={openRecipeFrom("profile")}
+        syncOkNonce={syncOkNonce}
         onNotify={(msg) => setQueueToast({ msg })} />}
       {searchOpen && <GlobalSearch recipes={recipesOnly} techniques={techniques} ideas={data.ideas}
         onClose={() => setSearchOpen(false)}
@@ -2702,7 +2727,8 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
             <article key={r.id} className="card today-card" tabIndex={0}
               aria-label={r.title}
               onClick={() => { if (r.kind === "saved" && r.recipeId) onOpen(r.recipeId); }}
-              onKeyDown={(e) => { if (e.key === "Enter" && r.kind === "saved" && r.recipeId) onOpen(r.recipeId); }}>
+              onKeyDown={(e) => { if (e.target !== e.currentTarget) return;
+                if ((e.key === "Enter" || e.key === " ") && r.kind === "saved" && r.recipeId) { e.preventDefault(); onOpen(r.recipeId); } }}>
               <div className={`media${r.imageUrl ? "" : " noembed"}`}>
                 {r.imageUrl
                   ? <SafeImage src={r.imageUrl} className="card-img" label={r.title} loading="lazy" />
@@ -2798,7 +2824,7 @@ function avgRating(db: ProfileDB, id: number) {
   return rs.length ? { avg: rs.reduce((a, b) => a + b, 0) / rs.length, n: rs.length } : null;
 }
 
-function RecipeCard({ group, me, pantry, db, onOpen, onDeleteOwn }: { group: Recipe[]; me: Profile; pantry: Set<string>; db: ProfileDB; onOpen: () => void; onDeleteOwn?: (r: Recipe) => void }) {
+function RecipeCard({ group, me, pantry, db, onOpen, onDeleteOwn, priority = false }: { group: Recipe[]; me: Profile; pantry: Set<string>; db: ProfileDB; onOpen: () => void; onDeleteOwn?: (r: Recipe) => void; priority?: boolean }) {
   const r = group[0]; const miss = missingIngredients(r.ingredients, pantry);
   // Need-tools indicator, only once the baker tracks any tools —
   // before that every card would flag pans they may well own.
@@ -2810,10 +2836,11 @@ function RecipeCard({ group, me, pantry, db, onOpen, onDeleteOwn }: { group: Rec
   return (
     <article className={`card${revealed ? " revealed" : ""}`} tabIndex={0} role="button"
       aria-label={r.title} onClick={onOpen}
-      onKeyDown={(e) => { if (e.key === "Enter") onOpen(); }}>
+      onKeyDown={(e) => { if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(); } }}>
       <div className={`media${r.embedUrl || r.imageUrl ? "" : " noembed"}`}>
         {r.imageUrl
-          ? <SafeImage src={r.imageUrl} className="card-img" label={r.title} loading="lazy" />
+          ? <SafeImage src={r.imageUrl} className="card-img" label={r.title} loading={priority ? "eager" : "lazy"} />
           : r.embedUrl
           ? <iframe src={r.embedUrl} title={r.title} loading="lazy" scrolling="no" tabIndex={-1} />
           : <span className="media-initial">{r.title.charAt(0)}</span>}
@@ -4926,12 +4953,12 @@ function PantryGuestSheet({ onClose, onLogin, backLabel }: { onClose: () => void
 }
 
 /* ---------- accounts: claim, log in, settings ---------- */
-function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth, onLogInLocal, onLogOut, onClose, onOpen, backLabel, onNotify }: {
+function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth, onLogInLocal, onLogOut, onClose, onOpen, backLabel, onNotify, syncOkNonce }: {
   db: ProfileDB; setDb: React.Dispatch<React.SetStateAction<ProfileDB | null>>; data: BoardData; recipes: Recipe[];
   loggedIn: boolean; cloud: boolean; meId: string | null;
   onAuth: (id: string) => void; onLogInLocal: (id: string) => void;
   onLogOut: () => void; onClose: () => void; onOpen: (id: number) => void;
-  backLabel: string; onNotify: (msg: string) => void;
+  backLabel: string; onNotify: (msg: string) => void; syncOkNonce: number;
 }) {
   const [username, setUsername] = useState("");
   const [mode, setMode] = useState<"login" | "register" | "claim" | "forgot">("login");
@@ -5072,7 +5099,17 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
     setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) =>
       p.id === me.id ? { ...p, avatarUrl } : p) }));
     setPhotoStatus(avatarUrl ? "Profile photo updated — saving…" : "Profile photo removed — saving…");
+    photoSyncBaseRef.current = syncOkNonce;
   };
+  const photoSyncBaseRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (photoSyncBaseRef.current !== null && syncOkNonce > photoSyncBaseRef.current
+        && photoStatus.includes("saving…")) {
+      photoSyncBaseRef.current = null;
+      setPhotoStatus(photoStatus.startsWith("Profile photo removed")
+        ? "Profile photo removed — saved." : "Profile photo updated — saved.");
+    }
+  }, [syncOkNonce, photoStatus]);
   // Center-crop square, shrink to 512px, store as a small JPEG data
   // URL on the profile (same storage pattern as bake photos).
   const setProfilePhoto = async (file: File) => {
