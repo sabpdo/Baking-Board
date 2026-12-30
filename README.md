@@ -114,8 +114,8 @@ Seed data lives in `public/data.json` — the original saved recipes and fresh i
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/sabpdo/baking-inspiration-board.git
-cd baking-inspiration-board
+git clone https://github.com/sabpdo/Baking-Board.git
+cd Baking-Board
 ```
 
 ### 2. Install Dependencies
@@ -163,7 +163,7 @@ Names only — real values live in Vercel, never in this repo or in chat.
 ## Project Structure
 
 ```
-baking-inspiration-board/
+Baking-Board/
 ├── app/
 │   ├── page.tsx          # Main app: recipes, Watch, Discover, Bake Today
 │   ├── TimerSystem.tsx   # Draggable timer overlay and alerts
@@ -207,7 +207,7 @@ npm test           # unit tests (ingredients, versions, tools, import checks)
 
 ## Deployment
 
-Repo `sabpdo/baking-inspiration-board`, branch `main`. Vercel auto-deploys on push to `main`. Set the environment variables above in Vercel (Production) and redeploy after changing them. Scheduled work (extractor queue processing, daily reel discovery, push dispatch sweeps) runs outside the web app and talks to it through the token-authorized API routes.
+Repo `sabpdo/Baking-Board`, branch `main`. Vercel auto-deploys on push to `main`. Set the environment variables above in Vercel (Production) and redeploy after changing them. Scheduled work (extractor queue processing, daily reel discovery, push dispatch sweeps) runs outside the web app and talks to it through the token-authorized API routes.
 
 ---
 
