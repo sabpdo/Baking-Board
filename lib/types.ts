@@ -58,5 +58,7 @@ export interface Profile {
   caption?: string;
   /** True once the profile has a password (claimed); set by the server. */
   claimed?: boolean;
+  /** Server sync version (own profile only); stale saves conflict. */
+  syncVersion?: number;
 }
 export interface ProfileDB { activeId: string; profiles: Profile[] }

@@ -26,6 +26,9 @@ import { localCopyAddsData, normalizeEmail, sameBakerName,
 import { toolsForRecipe } from "@/lib/recipe-tools";
 import { COMMON_TOOLS, toolStatus } from "@/lib/pantry-tools";
 import { deleteOwnRecipe, isOwnRecipe } from "@/lib/own-recipes";
+import { existingQueueStatus, parseQueueDeepLink,
+  stripQueueParams } from "@/lib/deep-link-queue";
+import { ackMatches, parsePending, pendingKey, retryDelayMs } from "@/lib/sync";
 
 /** Missing-field highlights for import review / recipe editing.
  *  Derived from the current draft, so filling a field clears it.
@@ -112,6 +115,9 @@ function ComponentPreview({ ingredients, method }:
 const KEY = "bakingProfilesV1";
 const SESSION_KEY = "bakingHubSession"; // profile id, or "out" when logged out
 const WELCOME_KEY = "bakingHubWelcomeSeenV1";
+// A ?queue= deep link waiting for login (this tab only): survives a
+// refresh while the login sheet is up, cleared once queued/already.
+const PENDING_QUEUE_KEY = "bakingHubPendingQueueV1";
 const GUEST: Profile = { id: "guest", name: "Guest", emoji: "", pantry: [], favs: [], done: {}, ratings: {}, photos: {} };
 /** Recipe/idea photo with a cream drawn placeholder on load failure, so
  *  an expired or blocked image URL never shows a broken-image icon. */
@@ -229,6 +235,10 @@ function mergeProfile(server: Profile, local?: Profile): Profile {
     photos: withoutDeleted(photos), imported };
 }
 
+const readPending = (id: string) => {
+  try { return parsePending(localStorage.getItem(pendingKey(id)), id); }
+  catch { return null; }
+};
 /** Delete one of my own added recipes (uploaded, or imported through
  *  the extractor queue) from my profile, tombstone included. See
  *  lib/own-recipes. Only ever applied to the logged-in baker's own
@@ -328,12 +338,23 @@ export default function Home() {
   const [showTags, setShowTags] = useState(false);
   const [cloud, setCloud] = useState(false); // accounts configured on the server
   const [loggedIn, setLoggedIn] = useState(false);
+  // False until /api/state answers: a ?queue= deep link must not
+  // prompt a logged-in baker to log in just because auth is loading.
+  const [authReady, setAuthReady] = useState(false);
+  const [pendingQueue, setPendingQueue] =
+    useState<{ url: string; source: string | null } | null>(null);
+  const [queueToast, setQueueToast] =
+    useState<{ msg: string; action?: "login" | "retry" } | null>(null);
+  const queueBusyRef = useRef(false); // one deep-link POST per load
+  const queuePromptedRef = useRef<string | null>(null);
+  const queueToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [meId, setMeId] = useState<string | null>(null);
   // A failed profile save used to be silent: this tab kept showing
   // its local counts (Made 20, Your uploaded 20) while every fresh
   // tab read the older server copy (Made 0, 1 upload), with nothing
   // saying why. Surface it and keep retrying instead.
   const [syncError, setSyncError] = useState(false);
+  const [syncNonce, setSyncNonce] = useState(0);
   const [splitNoteDismissed, setSplitNoteDismissed] = useState(false);
   // Sync baseline: JSON of my profile as last known on the server.
   // A fresh tab must never auto-save on load — the whole-profile POST
@@ -342,6 +363,8 @@ export default function Home() {
   // other shows 20) would clobber the newer copy with its stale one.
   // Only a real local change (mine != baseline) is saved.
   const syncedRef = useRef<string | null>(null);
+  const syncVersionRef = useRef(0);
+  const saveAttemptsRef = useRef(0);
   const dbRef = useRef<ProfileDB | null>(null);
   const authRef = useRef({ cloud: false, loggedIn: false, meId: null as string | null });
   const lastLocalWriteRef = useRef<string | null>(null);
@@ -402,12 +425,16 @@ export default function Home() {
                   setDb((prev) => prev && ({ ...prev, activeId: session }));
               }
             } catch { setLoggedIn(true); }
+            setAuthReady(true);
             return;
           }
           setCloud(true);
           const serverProfiles: Profile[] = s.profiles ?? [];
           const serverMine = s.me ? serverProfiles.find((sp) => sp.id === s.me.id) : undefined;
           syncedRef.current = serverMine ? JSON.stringify(serverMine) : null;
+          syncVersionRef.current = serverMine?.syncVersion ?? 0;
+          const pending = s.me ? readPending(s.me.id) : null;
+          if (pending) setSyncError(true);
           setDb((prev) => {
             if (!prev) return prev;
             const merged = serverProfiles.map((sp) => {
@@ -415,7 +442,8 @@ export default function Home() {
               // Merge the on-device copy only for my own account or a
               // profile nobody has claimed yet; a claimed profile's
               // private data comes from the server alone.
-              return (s.me?.id === sp.id || !sp.claimed) ? mergeProfile(sp, local) : sp;
+              const mergedLocal = (s.me?.id === sp.id || !sp.claimed) ? mergeProfile(sp, local) : sp;
+              return pending && sp.id === s.me?.id ? mergeProfile(mergedLocal, pending.profile) : mergedLocal;
             });
             const localOnly = prev.profiles.filter(
               (p) => !serverProfiles.some((sp) => sp.id === p.id));
@@ -425,8 +453,9 @@ export default function Home() {
           });
           setMeId(s.me?.id ?? null);
           setLoggedIn(Boolean(s.me));
-        }).catch(() => {});
-      });
+          setAuthReady(true);
+        }).catch(() => setAuthReady(true));
+      }).catch(() => setAuthReady(true));
   }, []);
   // Done extractor-queue recipes join the grid. Refreshed on
   // navigation and on a timer too — a long-lived tab used to show
@@ -440,10 +469,154 @@ export default function Home() {
   };
   feedRefreshRef.current = refreshFeeds;
   useEffect(() => { refreshFeeds(); }, []); // eslint-disable-line
+
+  /* Deep link: /?queue=<encoded reel/recipe URL>&source=sabjen
+   * queues that link once, as soon as the baker is logged in. The
+   * params are stripped immediately (refresh/back never re-queues);
+   * a guest keeps the pending link in sessionStorage, gets the login
+   * sheet, and it queues right after login. No secret involved. */
+  const showQueueToast = (msg: string, action?: "login" | "retry") => {
+    setQueueToast({ msg, action });
+    if (queueToastTimerRef.current) clearTimeout(queueToastTimerRef.current);
+    // Retry stays until tapped/dismissed; the rest fade on their own.
+    if (action !== "retry")
+      queueToastTimerRef.current = setTimeout(() => setQueueToast(null), 8000);
+  };
+  const clearPendingQueue = () => {
+    setPendingQueue(null);
+    queuePromptedRef.current = null;
+    try { sessionStorage.removeItem(PENDING_QUEUE_KEY); } catch { /* noop */ }
+  };
+  const queueDeepLink = async (pending: { url: string; source: string | null }) => {
+    const finish = (msg: string) => {
+      clearPendingQueue(); showQueueToast(msg); refreshFeeds();
+    };
+    try {
+      // Check first, POST second: my queue rows + done extractor
+      // recipes, the public queue-status map, and the book itself.
+      // If a check fails, the server dedupes the POST anyway.
+      const [ex, disc] = await Promise.all([
+        fetch("/api/extractor", { cache: "no-store" })
+          .then((r) => r.json()).catch(() => ({})),
+        fetch("/api/discover", { cache: "no-store" })
+          .then((r) => r.json()).catch(() => ({})),
+      ]);
+      const existing = existingQueueStatus(pending.url, {
+        items: ex.items ?? [], recipes: ex.recipes ?? [],
+        queueMap: disc.queue ?? {},
+        bookUrls: [...(data?.recipes ?? []).flatMap((r) => [r.sourceUrl, r.embedUrl]),
+          ...(data?.ideas ?? []).map((i) => i.sourceUrl)],
+      });
+      if (existing === "done") {
+        finish("Already in your book — that recipe is already here.");
+        return;
+      }
+      if (existing) {
+        setQueueStatus((prev) => ({ ...prev, [pending.url]: existing }));
+        finish("Already in the queue — it will appear in Recipes when it is ready.");
+        return;
+      }
+      showQueueToast("Queueing that recipe…");
+      const res = await fetch("/api/extractor", { method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: pending.url,
+          notes: pending.source
+            ? `Queued from ${pending.source} deep link` : "Queued from deep link" }) });
+      const d = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        // Session expired between load and POST: back to guest, the
+        // effect below re-prompts and queues after the next login.
+        queuePromptedRef.current = null;
+        setLoggedIn(false); setMeId(null);
+        return;
+      }
+      if (!res.ok) {
+        showQueueToast(d.error ?? "Could not queue that link — try again.", "retry");
+        return;
+      }
+      if (d.duplicate) {
+        const status = d.item?.status as string | undefined;
+        if (status) setQueueStatus((prev) => ({ ...prev, [pending.url]: status }));
+        finish(status === "done"
+          ? "Already in your book — that recipe is already here."
+          : "Already in the queue — it will appear in Recipes when it is ready.");
+        return;
+      }
+      setQueueStatus((prev) => ({ ...prev, [pending.url]: "pending" }));
+      finish("Queued — it will appear in Recipes when it is ready.");
+    } catch {
+      showQueueToast("Could not reach the queue — try again.", "retry");
+    }
+  };
+  const retryQueueDeepLink = () => {
+    if (!pendingQueue || queueBusyRef.current) return;
+    queueBusyRef.current = true;
+    void queueDeepLink(pendingQueue)
+      .finally(() => { queueBusyRef.current = false; });
+  };
+  const dismissQueueToast = () => {
+    // Hiding the login/status toast keeps the pending link (logging
+    // in later still queues it); dismissing a retry cancels it.
+    if (queueToast?.action === "retry") clearPendingQueue();
+    setQueueToast(null);
+  };
+  // On load: read the deep link (or a pending one from before a
+  // refresh during login), strip the params, remember it.
+  useEffect(() => {
+    try {
+      const link = parseQueueDeepLink(window.location.search);
+      if (link) {
+        window.history.replaceState(null, "", stripQueueParams(
+          window.location.pathname, window.location.search, window.location.hash));
+        if (!link.url) {
+          clearPendingQueue();
+          showQueueToast("That queue link does not look like a valid recipe link.");
+          return;
+        }
+        const pending = { url: link.url, source: link.source };
+        try { sessionStorage.setItem(PENDING_QUEUE_KEY, JSON.stringify(pending)); }
+        catch { /* in-memory pending still works for this load */ }
+        setPendingQueue(pending);
+        return;
+      }
+      const saved = sessionStorage.getItem(PENDING_QUEUE_KEY);
+      if (saved) {
+        const p = JSON.parse(saved) as { url?: unknown; source?: unknown };
+        const restored = typeof p.url === "string"
+          ? parseQueueDeepLink(`?queue=${encodeURIComponent(p.url)}`) : null;
+        if (restored?.url)
+          setPendingQueue({ url: restored.url,
+            source: typeof p.source === "string" ? p.source : null });
+        else sessionStorage.removeItem(PENDING_QUEUE_KEY);
+      }
+    } catch { /* storage/history unavailable: nothing to queue */ }
+  }, []); // eslint-disable-line
+  // Act on the pending link once auth is known: guests get the login
+  // sheet (once per link), logged-in bakers queue it (once per load).
+  useEffect(() => {
+    if (!pendingQueue || !authReady) return;
+    if (!loggedIn) {
+      if (queuePromptedRef.current !== pendingQueue.url) {
+        queuePromptedRef.current = pendingQueue.url;
+        showQueueToast(
+          "Log in to queue this recipe — it will be added right after.", "login");
+        setSheet("profile");
+      }
+      return;
+    }
+    if (queueBusyRef.current) return;
+    queueBusyRef.current = true;
+    setSheet((prev) => prev === "profile" ? null : prev);
+    void queueDeepLink(pendingQueue)
+      .finally(() => { queueBusyRef.current = false; });
+  }, [pendingQueue, authReady, loggedIn]); // eslint-disable-line
   useEffect(() => { dbRef.current = db;
-    if (db) try { const raw = JSON.stringify(db);
+    // Never write the pre-auth local copy back: a fresh tab would
+    // overwrite the tab holding unsaved history (Made/uploaded 20)
+    // with its sanitized echo before the server merge runs.
+    if (db && authReady) try { const raw = JSON.stringify(db);
       lastLocalWriteRef.current = raw; localStorage.setItem(KEY, raw);
-    } catch { alert("Storage full — delete some bake photos."); } }, [db]);
+    } catch { alert("Storage full — delete some bake photos."); } }, [db, authReady]);
   useEffect(() => { authRef.current = { cloud, loggedIn, meId }; }, [cloud, loggedIn, meId]);
   // Save only my own profile, only while logged in. Guests and other
   // bakers' profiles are never written from this device.
@@ -452,32 +625,59 @@ export default function Home() {
     const mine = db.profiles.find((p) => p.id === meId);
     if (!mine) return;
     const raw = JSON.stringify(mine);
-    if (raw === syncedRef.current) { setSyncError(false); return; } // load / refetch echo, not an edit
-    const save = (keepalive = false) => {
-      if (raw === syncedRef.current) { setSyncError(false); return; }
-      fetch("/api/state", { method: "POST", keepalive,
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ profile: mine }) })
-        .then((r) => {
-          if (r.ok) { syncedRef.current = raw; setSyncError(false); }
-          else setSyncError(true);
-        }).catch(() => setSyncError(true));
+    if (raw === syncedRef.current) { setSyncError(false); return; }
+    // Queue BEFORE sending: closing/offline/crash cannot lose it.
+    // Cleared only on a verified server ack (account+version+counts).
+    const baseVersion = syncVersionRef.current;
+    try { localStorage.setItem(pendingKey(meId), JSON.stringify(
+      { profile: mine, baseVersion, queuedAt: new Date().toISOString(),
+        attempts: saveAttemptsRef.current })); } catch { /* banner below */ }
+    let saving = false;
+    const save = async (keepalive = false) => {
+      if (saving || raw === syncedRef.current) return;
+      saving = true;
+      try {
+        const r = await fetch("/api/state", { method: "POST", keepalive,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ profile: mine, baseVersion }) });
+        const ack = await r.json().catch(() => ({}));
+        if (r.status === 409) {
+          // Another tab/device saved first: merge server truth with
+          // this tab's edits, then the effect re-saves the union.
+          const s = await (await fetch("/api/state", { cache: "no-store" })).json();
+          const serverMine = (s.profiles as Profile[] | undefined)?.find((sp) => sp.id === meId);
+          if (serverMine) {
+            syncedRef.current = JSON.stringify(serverMine);
+            syncVersionRef.current = serverMine.syncVersion ?? ack.syncVersion ?? baseVersion;
+            setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) =>
+              p.id === meId ? mergeProfile(serverMine, mine) : p) }));
+          }
+          setSyncError(true); return;
+        }
+        if (r.ok && ackMatches(ack, mine, baseVersion)) {
+          syncedRef.current = raw; syncVersionRef.current = ack.syncVersion;
+          saveAttemptsRef.current = 0; setSyncError(false);
+          try { const q = readPending(meId);
+            if (q && JSON.stringify(q.profile) === raw)
+              localStorage.removeItem(pendingKey(meId)); } catch { /* noop */ }
+        } else { saveAttemptsRef.current += 1; setSyncError(true); }
+      } catch { saveAttemptsRef.current += 1; setSyncError(true); }
+      finally { saving = false; }
     };
     const t = setTimeout(() => { void save(); }, 800);
-    // A failed save retries on a timer and when the tab regains
-    // focus, so a tab holding the only copy of merged/local history
-    // eventually lands it on the server for fresh tabs to read.
-    const retry = setInterval(() => { void save(); }, 20_000);
+    const retry = setInterval(() => { void save(); }, retryDelayMs(saveAttemptsRef.current));
     const onFocus = () => { void save(); };
     window.addEventListener("focus", onFocus);
+    window.addEventListener("online", onFocus);
     // Tab closing / switching away inside the debounce window must not
     // lose the edit (the next fresh tab would then read the old copy).
     const onHide = () => { if (document.visibilityState === "hidden") void save(true); };
     document.addEventListener("visibilitychange", onHide);
     return () => { clearTimeout(t); clearInterval(retry);
       window.removeEventListener("focus", onFocus);
+      window.removeEventListener("online", onFocus);
       document.removeEventListener("visibilitychange", onHide); };
-  }, [db, cloud, loggedIn, meId]);
+  }, [db, cloud, loggedIn, meId, syncNonce]);
   // Cross-tab / cross-device sync: another tab's local write, or
   // returning to this tab, pulls the newest copy in — but only while
   // this tab has no unsaved edit of its own to protect.
@@ -515,7 +715,7 @@ export default function Home() {
           return;
         }
         if (l && !cleanMine()) return; // an edit landed while fetching
-        if (serverMine) syncedRef.current = JSON.stringify(serverMine);
+        if (serverMine) { syncedRef.current = JSON.stringify(serverMine); syncVersionRef.current = serverMine.syncVersion ?? syncVersionRef.current; }
         setDb((prev) => {
           if (!prev) return prev;
           const all = [
@@ -573,8 +773,11 @@ export default function Home() {
   useEffect(() => {
     try {
       const params = new URLSearchParams(window.location.search);
-      const directRecipe = ["recipe", "recipeId", "id", "r"].some((k) => params.has(k))
-        || /(?:^|[#&/])recipe(?:=|\/|$)/i.test(window.location.hash);
+      // A ?queue= deep link (params already stripped, pending link in
+      // sessionStorage) also skips welcome: login/queue comes first.
+      const directRecipe = ["recipe", "recipeId", "id", "r", "queue"].some((k) => params.has(k))
+        || /(?:^|[#&/])recipe(?:=|\/|$)/i.test(window.location.hash)
+        || Boolean(sessionStorage.getItem(PENDING_QUEUE_KEY));
       if (!directRecipe && !localStorage.getItem(WELCOME_KEY)) setWelcomeOpen(true);
     } catch { /* storage unavailable: skip rather than nag every load */ }
   }, []);
@@ -618,11 +821,13 @@ export default function Home() {
       if (s.configured && s.profiles?.length) {
         const serverMine = (s.profiles as Profile[]).find((sp) => sp.id === id);
         syncedRef.current = serverMine ? JSON.stringify(serverMine) : null;
+        syncVersionRef.current = serverMine?.syncVersion ?? 0;
+        const pending = readPending(id); if (pending) setSyncError(true);
         setDb((prev) => {
           if (!prev) return prev;
           const all = [
             ...(s.profiles as Profile[]).map((sp) =>
-              sp.id === id ? mergeProfile(sp, prev.profiles.find((p) => p.id === id)) : sp),
+              sp.id === id ? mergeProfile(mergeProfile(sp, prev.profiles.find((p) => p.id === id)), pending?.profile) : sp),
             ...prev.profiles.filter((p) => !(s.profiles as Profile[]).some((sp) => sp.id === p.id)),
           ];
           return { activeId: id, profiles: rescueSplitIdentity(all, id, prev.profiles) };
@@ -753,8 +958,18 @@ export default function Home() {
     catch { setSplitNoteDismissed(false); }
   }, [splitNoteKey]);
 
+  const queueToastEl = queueToast && (
+    <div className="queue-toast" role="status">
+      <span>{queueToast.msg}</span>
+      {queueToast.action === "login" &&
+        <button type="button" onClick={() => setSheet("profile")}>Log in</button>}
+      {queueToast.action === "retry" && pendingQueue &&
+        <button type="button" onClick={retryQueueDeepLink}>Try again</button>}
+      <button type="button" aria-label="Dismiss" onClick={dismissQueueToast}>×</button>
+    </div>);
   if (!data || !db || !me) return (<>
     <BakingLoader />
+    {queueToastEl}
     {welcomeOpen && <WelcomeScreen onClose={() => closeWelcome()}
       onLogin={() => closeWelcome(() => setSheet("profile"))} />}
   </>);
@@ -962,11 +1177,12 @@ export default function Home() {
             <button onClick={openManualTimer}><Icon name="clock" /> Timer</button>
           </nav>
         </div>}
-        {loggedIn && syncError && (view === "recipes" || view === "techniques") && (
+        {loggedIn && syncError && (
           <p className="account-split-note" role="status">
             This tab could not save your latest changes to your account
             yet, so its counts may differ from other tabs. It keeps
-            retrying — keep this tab open until this note goes away.
+            retrying — your changes are queued on this device.
+            <button onClick={() => setSyncNonce((n) => n + 1)}>Retry now</button>
           </p>)}
         {splitSibling && !splitNoteDismissed &&
           (view === "recipes" || view === "techniques") && (
@@ -1168,6 +1384,7 @@ export default function Home() {
         onLogin={() => closeWelcome(() => setSheet("profile"))} />}
       {cookbookOpen && <CookbookSheet recipes={recipesOnly} me={me} loggedIn={loggedIn}
         backLabel={`← ${viewLabel}`} onClose={() => setCookbookOpen(false)} />}
+      {queueToastEl}
     </>
   );
 }

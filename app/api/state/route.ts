@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { sessionBaker } from "@/lib/auth";
 import type { Profile } from "@/lib/types";
+import { profileCounts } from "@/lib/sync";
 export const dynamic = "force-dynamic";
 
 /**
@@ -62,7 +63,8 @@ export async function GET(req: Request) {
             tools: Array.isArray(x.tools)
               ? x.tools.filter((t: any) => typeof t === "string").slice(0, 200) : [],
             deletedImportedIds: Array.isArray(x.deletedImportedIds)
-              ? x.deletedImportedIds.filter((n: any) => Number.isFinite(n)) : [] }
+              ? x.deletedImportedIds.filter((n: any) => Number.isFinite(n)) : [],
+            syncVersion: Number.isFinite(x.syncVersion) ? x.syncVersion : 0 }
             : pub; })(),
       };
     });
@@ -85,6 +87,15 @@ export async function POST(req: Request) {
 
   await ensureSchema();
   const q = sql();
+  const prevRow = (await q`SELECT data FROM baker_extras WHERE baker_id = ${me.id}`)[0]?.data ?? {};
+  const currentVersion = Number.isFinite(prevRow.syncVersion) ? prevRow.syncVersion : 0;
+  // Optimistic concurrency: a stale tab/device must merge, never
+  // whole-profile replace a newer server copy (the 20 vs 0/1 bug).
+  if (typeof body.baseVersion === "number" && body.baseVersion !== currentVersion) {
+    console.warn(JSON.stringify({ event: "profile_save_conflict", baker: me.id, baseVersion: body.baseVersion, currentVersion }));
+    return NextResponse.json({ error: "Your account changed in another tab. Merging before saving.", syncVersion: currentVersion }, { status: 409 });
+  }
+  const nextVersion = currentVersion + 1;
   // Profile photo: small image data URL or https URL; anything else
   // (including explicit null/empty from Remove) clears it. A profile
   // that predates the field leaves the stored photo untouched.
@@ -139,8 +150,7 @@ export async function POST(req: Request) {
         queries.push(q`INSERT INTO bake_photos (baker_id, recipe_id, url) VALUES (${me.id}, ${Number(id)}, ${url})`);
   // Deleted-upload tombstones: an older client that does not send the
   // field must not wipe them (its stale copy would resurrect uploads).
-  const prevExtras = Array.isArray(p.deletedImportedIds) ? null
-    : (await q`SELECT data FROM baker_extras WHERE baker_id = ${me.id}`)[0]?.data;
+  const prevExtras = Array.isArray(p.deletedImportedIds) ? null : prevRow;
   const extras = {
     caption: typeof p.caption === "string" ? p.caption.trim().slice(0, 160) : "",
     deletedImportedIds: (Array.isArray(p.deletedImportedIds)
@@ -157,9 +167,15 @@ export async function POST(req: Request) {
       .map((t) => t.trim().slice(0, 80)))].slice(0, 200),
     followingCookbooks: (p.followingCookbooks ?? []).filter((u) => typeof u === "string").slice(0, 500),
     likedCookbooks: (p.likedCookbooks ?? []).filter((u) => typeof u === "string").slice(0, 500),
+    syncVersion: nextVersion, savedAt: new Date().toISOString(),
   };
   queries.push(q`INSERT INTO baker_extras (baker_id, data) VALUES (${me.id}, ${JSON.stringify(extras)}::jsonb)
     ON CONFLICT (baker_id) DO UPDATE SET data = EXCLUDED.data`);
-  await q.transaction(queries);
-  return NextResponse.json({ configured: true, saved: me.id });
+  try { await q.transaction(queries); } catch (e) {
+    console.error(JSON.stringify({ event: "profile_save_failed", baker: me.id, error: String(e).slice(0, 300) }));
+    return NextResponse.json({ error: "Save failed on the server. Your changes are queued on this device and will retry." }, { status: 500 });
+  }
+  const counts = profileCounts(p);
+  console.info(JSON.stringify({ event: "profile_saved", baker: me.id, syncVersion: nextVersion, counts }));
+  return NextResponse.json({ configured: true, saved: me.id, syncVersion: nextVersion, counts });
 }
