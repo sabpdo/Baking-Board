@@ -2772,3 +2772,33 @@ input.field-missing::placeholder,textarea.field-missing::placeholder{color:#b455
 .uploaded-list .uploaded-open{width:auto;flex:1 1 auto;min-width:0;text-align:left}
 .uploaded-list .account-bake-title{min-width:0;overflow-wrap:break-word}
 .uploaded-list .uploaded-delete{width:40px;flex:0 0 40px}
+
+/* ===== account email / password reset (Dec 29, 2026) ===== */
+.account-avatar .ui-icon{width:34px;height:34px}
+.account-id h2{overflow-wrap:anywhere}
+.reset-page{max-width:480px;margin:0 auto;padding:56px 20px 80px}
+.reset-page h1{font-family:var(--font-serif),Georgia,serif;font-size:2.1rem;
+  line-height:1.1;margin:6px 0 14px}
+.reset-page .auth-form{margin-top:22px}
+.reset-page .btn{display:inline-flex;margin-top:18px}
+
+/* ===== pantry tools / need-tools (Dec 29, 2026) ===== */
+.tools-box ul{list-style:none;padding-left:0}
+.tools-box li{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.tools-box .tool-mark{display:inline-flex;flex:none}
+.tools-box .tool-mark .ui-icon{width:15px;height:15px}
+.tools-box li.tool-have{color:var(--sage,#5c7350)}
+.tools-box li.tool-missing{color:var(--rust,#b3402a);font-weight:600}
+.tools-missing-count{color:var(--rust,#b3402a)}
+.tools-have-count{color:var(--sage,#5c7350)}
+.tools-hint{margin:10px 0 0;font-size:.9rem;color:var(--muted,#7a6a55)}
+.tool-add{background:none;border:1px solid var(--line);border-radius:999px;
+  padding:2px 10px;font:inherit;font-size:.82rem;font-weight:600;cursor:pointer;
+  color:var(--cocoa)}
+.tool-add:hover{border-color:var(--rust,#b3402a);color:var(--rust,#b3402a)}
+.badge.tools-badge{background:var(--rust,#b3402a);color:#fff;max-width:100%;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pantry-tools-note{margin:4px 0 0;color:var(--muted,#7a6a55);line-height:1.5;max-width:560px}
+.tools-box li{display:grid;grid-template-columns:auto 1fr;align-items:start;column-gap:8px}
+.tools-box li .tool-mark{margin-top:3px}
+.tools-box li .tool-add{grid-column:2;justify-self:start;margin-top:4px}

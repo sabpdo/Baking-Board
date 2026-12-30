@@ -2,9 +2,15 @@ import { NextResponse } from "next/server";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import {
   clearLoginFailures, clearSessionCookie, createSession, destroySession,
-  hashPassword, loginRateLimited, recordLoginFailure, sessionBaker,
+  hashPassword, ipHash, loginRateLimited, recordLoginFailure, sessionBaker,
   verifyPassword,
 } from "@/lib/auth";
+import { isEmailLike, normalizeEmail } from "@/lib/account";
+import {
+  appOrigin, emailConfigured, newResetToken, resetTokenHash,
+  RESET_TOKEN_MINUTES, sendPasswordResetEmail,
+} from "@/lib/email";
+import { createHash } from "node:crypto";
 import type { Profile } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -21,10 +27,21 @@ export const dynamic = "force-dynamic";
  *                    never deletes), so nothing is lost in the move.
  *   register         { username, password, snapshot? }   brand-new account.
  *   login            { username, password }  (profileId still accepted)
- *                    An existing profile with no password yet returns
- *                    409 { code: "unclaimed" } so the client can offer
- *                    to set one.
+ *                    `username` may be the username OR the account
+ *                    email. An existing profile with no password yet
+ *                    returns 409 { code: "unclaimed" } so the client
+ *                    can offer to set one.
  *   logout           {}
+ *   set-email        { email, currentPassword }          (session required;
+ *                    empty email removes it; password re-checked so a
+ *                    borrowed session cannot redirect password resets)
+ *   forgot-password  { identifier }  username or email. Always the same
+ *                    generic reply (no account enumeration); a reset
+ *                    link is emailed only when the account has an
+ *                    email and RESEND_API_KEY is configured, and the
+ *                    reply says plainly when email is not set up.
+ *   reset-password   { token, newPassword }  single-use hashed token,
+ *                    60-minute expiry; signs out every device.
  *   change-password  { currentPassword, newPassword }    (session required)
  *   delete-account   { password }                        (session required)
  * Passwords are scrypt-hashed (lib/auth.ts); the session cookie is
@@ -85,13 +102,17 @@ async function mergeSnapshot(bakerId: string, snap: Partial<Profile> | undefined
 }
 
 export async function GET(req: Request) {
-  if (!dbConfigured()) return json({ configured: false, me: null });
+  if (!dbConfigured())
+    return json({ configured: false, me: null, emailConfigured: emailConfigured() });
   try {
     await ensureSchema();
     const me = await sessionBaker(req);
-    return json({ configured: true, me });
+    // `me.email` is the logged-in baker's own email only; emails are
+    // never part of the public profile payload (/api/state).
+    return json({ configured: true, me, emailConfigured: emailConfigured() });
   } catch {
-    return json({ configured: true, me: null, error: "Accounts are unavailable right now." }, 500);
+    return json({ configured: true, me: null, emailConfigured: emailConfigured(),
+      error: "Accounts are unavailable right now." }, 500);
   }
 }
 
@@ -111,6 +132,17 @@ export async function POST(req: Request) {
   if (action === "claim" || action === "register") {
     const problem = passwordProblem(body.password);
     if (problem) return json({ error: problem }, 400);
+    // Optional email, for login + password reset. Checked up front so
+    // a taken address fails before any account row is created.
+    const email = typeof body.email === "string" && body.email.trim()
+      ? normalizeEmail(body.email) : null;
+    if (typeof body.email === "string" && body.email.trim() && !email)
+      return json({ error: "That email address does not look right." }, 400);
+    if (email) {
+      const taken = await q`SELECT id FROM bakers WHERE lower(email) = ${email} LIMIT 1`;
+      if (taken.length)
+        return json({ error: "That email is already on an account — log in with it instead." }, 409);
+    }
     let bakerId: string; let name: string;
     if (action === "claim") {
       const profileId = clip(body.profileId, 80);
@@ -155,25 +187,34 @@ export async function POST(req: Request) {
       WHERE id = ${bakerId} AND password_hash IS NULL RETURNING id`;
     if (!claimed.length)
       return json({ error: "That account already has a password — log in instead." }, 409);
+    if (email) await q`UPDATE bakers SET email = ${email} WHERE id = ${bakerId}`;
     await mergeSnapshot(bakerId, body.snapshot);
-    return json({ ok: true, me: { id: bakerId, name } }, 200, await createSession(bakerId));
+    return json({ ok: true, me: { id: bakerId, name, email } }, 200, await createSession(bakerId));
   }
 
   if (action === "login") {
     const profileId = clip(body.profileId, 80);
-    const username = clip(body.username, 60) ?? clip(body.name, 60);
-    if ((!profileId && !username) || typeof body.password !== "string")
-      return json({ error: "Enter your username and password." }, 400);
-    const rateKey = profileId ?? `name:${username!.toLowerCase()}`;
+    // Username OR email in the same field.
+    const identifier = clip(body.username, 254) ?? clip(body.identifier, 254)
+      ?? clip(body.email, 254) ?? clip(body.name, 60);
+    const byEmail = identifier ? isEmailLike(identifier) : false;
+    if ((!profileId && !identifier) || typeof body.password !== "string")
+      return json({ error: "Enter your username or email, and your password." }, 400);
+    const rateKey = profileId ?? `name:${identifier!.toLowerCase()}`;
     if (await loginRateLimited(req, rateKey))
       return json({ error: "Too many tries — wait 15 minutes and try again." }, 429);
-    const rows = username
-      ? await q`SELECT id, name, password_hash FROM bakers
-          WHERE lower(name) = ${username.toLowerCase()} ORDER BY created_at LIMIT 1`
-      : await q`SELECT id, name, password_hash FROM bakers WHERE id = ${profileId}`;
+    const rows = identifier
+      ? byEmail
+        ? await q`SELECT id, name, email, password_hash FROM bakers
+            WHERE lower(email) = ${identifier.toLowerCase()} LIMIT 1`
+        : await q`SELECT id, name, email, password_hash FROM bakers
+            WHERE lower(name) = ${identifier.toLowerCase()} ORDER BY created_at LIMIT 1`
+      : await q`SELECT id, name, email, password_hash FROM bakers WHERE id = ${profileId}`;
     if (!rows.length) {
       await recordLoginFailure(req, rateKey);
-      return json({ error: "No account with that username — check the spelling, or create an account." }, 401);
+      return json({ error: byEmail
+        ? "That email and password did not match. Try again, or use your username."
+        : "No account with that username — check the spelling, or create an account." }, 401);
     }
     if (!rows[0].password_hash)
       return json({ code: "unclaimed",
@@ -183,7 +224,8 @@ export async function POST(req: Request) {
       return json({ error: "That password did not match. Try again." }, 401);
     }
     await clearLoginFailures(req, rateKey);
-    return json({ ok: true, me: { id: rows[0].id, name: rows[0].name } },
+    return json({ ok: true,
+      me: { id: rows[0].id, name: rows[0].name, email: rows[0].email ?? null } },
       200, await createSession(rows[0].id));
   }
 
@@ -206,6 +248,107 @@ export async function POST(req: Request) {
     return json({ ok: true }, 200, await createSession(me.id));
   }
 
+
+  if (action === "set-email") {
+    const me = await sessionBaker(req);
+    if (!me) return json({ error: "Log in first." }, 401);
+    const rows = await q`SELECT password_hash FROM bakers WHERE id = ${me.id}`;
+    if (typeof body.currentPassword !== "string"
+        || !(await verifyPassword(body.currentPassword, rows[0]?.password_hash)))
+      return json({ error: "Your current password did not match." }, 401);
+    const raw = typeof body.email === "string" ? body.email.trim() : "";
+    const email = raw ? normalizeEmail(raw) : null;
+    if (raw && !email)
+      return json({ error: "That email address does not look right." }, 400);
+    if (email) {
+      const taken = await q`SELECT id FROM bakers
+        WHERE lower(email) = ${email} AND id <> ${me.id} LIMIT 1`;
+      if (taken.length)
+        return json({ error: "That email is already on another account." }, 409);
+    }
+    await q`UPDATE bakers SET email = ${email} WHERE id = ${me.id}`;
+    // Any reset links sent to the old address stop working.
+    await q`UPDATE password_reset_tokens SET used_at = now()
+      WHERE baker_id = ${me.id} AND used_at IS NULL`;
+    return json({ ok: true, email });
+  }
+
+  if (action === "forgot-password") {
+    // One generic reply whatever happens, so this cannot be used to
+    // check whether a username or email has an account. The only
+    // extra fact shared is whether email sending is set up at all.
+    const generic = () => json({ ok: true, emailConfigured: emailConfigured(),
+      message: emailConfigured()
+        ? "If an account matches and has an email on file, a reset link is on its way. "
+          + `It works once and expires in ${RESET_TOKEN_MINUTES} minutes.`
+        : "Password reset email is not set up yet, so nothing was sent. "
+          + "Log in and add an email in settings, or ask the site owner to set RESEND_API_KEY." });
+    const identifier = clip(body.identifier, 254) ?? clip(body.username, 254)
+      ?? clip(body.email, 254);
+    if (!identifier) return generic();
+    const keyHash = createHash("sha256")
+      .update(identifier.toLowerCase()).digest("hex").slice(0, 32);
+    const ip = ipHash(req);
+    const counts = await q`
+      SELECT count(*) FILTER (WHERE key_hash = ${keyHash})::int AS per_key,
+             count(*) FILTER (WHERE ip_hash = ${ip})::int AS per_ip
+      FROM password_reset_attempts
+      WHERE attempted_at > now() - interval '1 hour'
+        AND (key_hash = ${keyHash} OR ip_hash = ${ip})`;
+    await q`INSERT INTO password_reset_attempts (ip_hash, key_hash) VALUES (${ip}, ${keyHash})`;
+    await q`DELETE FROM password_reset_attempts WHERE attempted_at < now() - interval '1 day'`;
+    if ((counts[0]?.per_key ?? 0) >= 5 || (counts[0]?.per_ip ?? 0) >= 10)
+      return generic();
+    if (!emailConfigured()) return generic();
+    const rows = isEmailLike(identifier)
+      ? await q`SELECT id, name, email, password_hash FROM bakers
+          WHERE lower(email) = ${identifier.toLowerCase()} LIMIT 1`
+      : await q`SELECT id, name, email, password_hash FROM bakers
+          WHERE lower(name) = ${identifier.toLowerCase()} ORDER BY created_at LIMIT 1`;
+    const baker = rows[0];
+    if (baker?.email && baker.password_hash) {
+      const token = newResetToken();
+      await q`UPDATE password_reset_tokens SET used_at = now()
+        WHERE baker_id = ${baker.id} AND used_at IS NULL`;
+      await q`DELETE FROM password_reset_tokens WHERE expires_at <= now()`;
+      await q`INSERT INTO password_reset_tokens (token_hash, baker_id, expires_at)
+        VALUES (${resetTokenHash(token)}, ${baker.id},
+          now() + (${RESET_TOKEN_MINUTES} || ' minutes')::interval)`;
+      await sendPasswordResetEmail({ to: baker.email, username: baker.name,
+        resetUrl: `${appOrigin(req)}/reset-password?token=${token}` });
+    }
+    return generic();
+  }
+
+  if (action === "reset-password") {
+    const problem = passwordProblem(body.newPassword);
+    if (problem) return json({ error: problem }, 400);
+    const token = clip(body.token, 200);
+    if (!token)
+      return json({ error: "That reset link is invalid or has expired. Request a new one." }, 400);
+    // Single use: the UPDATE only lands on an unused, unexpired token,
+    // so two submits of the same link cannot both reset the password.
+    const claimed = await q`
+      UPDATE password_reset_tokens SET used_at = now()
+      WHERE token_hash = ${resetTokenHash(token)}
+        AND used_at IS NULL AND expires_at > now()
+      RETURNING baker_id`;
+    if (!claimed.length)
+      return json({ error: "That reset link is invalid or has expired. Request a new one." }, 400);
+    const bakerId = claimed[0].baker_id;
+    await q`UPDATE bakers SET password_hash = ${await hashPassword(body.newPassword)}
+      WHERE id = ${bakerId}`;
+    await q`UPDATE password_reset_tokens SET used_at = now()
+      WHERE baker_id = ${bakerId} AND used_at IS NULL`;
+    // Sign out everywhere; the new password logs back in.
+    await q`DELETE FROM baker_sessions WHERE baker_id = ${bakerId}`;
+    const who = await q`SELECT name, email FROM bakers WHERE id = ${bakerId}`;
+    const keys = [bakerId,
+      `name:${String(who[0]?.name ?? "").toLowerCase()}`,
+      ...(who[0]?.email ? [`name:${String(who[0].email).toLowerCase()}`] : [])];
+    await q`DELETE FROM login_attempts WHERE baker_id = ANY(${keys})`;
+    return json({ ok: true });
+  }
 
   if (action === "merge-account") {
     // Split identity rescue, server-side: the same baker can hold two

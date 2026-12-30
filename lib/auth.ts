@@ -64,7 +64,7 @@ function cookieToken(req: Request): string | null {
   return null;
 }
 
-export interface SessionBaker { id: string; name: string }
+export interface SessionBaker { id: string; name: string; email: string | null }
 
 /** The logged-in baker for this request, or null for a guest. */
 export async function sessionBaker(req: Request): Promise<SessionBaker | null> {
@@ -74,11 +74,13 @@ export async function sessionBaker(req: Request): Promise<SessionBaker | null> {
   try {
     await ensureSchema();
     const rows = await sql()`
-      SELECT b.id, b.name FROM baker_sessions s
+      SELECT b.id, b.name, b.email FROM baker_sessions s
       JOIN bakers b ON b.id = s.baker_id
       WHERE s.token_hash = ${tokenHash(token)} AND s.expires_at > now()
       LIMIT 1`;
-    return rows.length ? { id: rows[0].id, name: rows[0].name } : null;
+    return rows.length
+      ? { id: rows[0].id, name: rows[0].name, email: rows[0].email ?? null }
+      : null;
   } catch { return null; }
 }
 

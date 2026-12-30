@@ -59,7 +59,7 @@ Live at [baking-inspiration-board.vercel.app](https://baking-inspiration-board.v
 - **Bake Today**: "What do you want to bake?" search across your saved recipes (ranked by query, interests, pantry, and favorites), discovery reels, TheMealDB, and Spoonacular rated results when configured. Browsing never extracts; only "Add recipe" queues an extraction
 - **Search everything**: Ctrl/Cmd+K overlay searching recipes, techniques, saved and Discover reels, and fresh ideas, with keyboard navigation
 - **Versions**: recipes group into version cards only when their titles name the exact same item — same words, any order — so a pumpkin muffin and a pumpkin cookie never collapse into one card
-- **Tools and pans**: special equipment is extracted only from what the source actually says (a JSON-LD `tool` field, an Equipment section, or a pan named in the method); ordinary bowls and whisks are not listed, and the section stays hidden when nothing is found
+- **Tools and pans**: special equipment is extracted only from what the source actually says (a JSON-LD `tool` field, an Equipment section, or a pan named in the method); ordinary bowls, whisks, saucepans and parchment are not listed, and the section stays hidden when nothing is found. Recipes saved before extraction derive their tools from the method text, so the check covers the whole book
 
 ### Baking
 
@@ -67,13 +67,13 @@ Live at [baking-inspiration-board.vercel.app](https://baking-inspiration-board.v
 - **Cook mode**: step x of y with a progress bar, current step highlighted, read-aloud with pause/resume and speed, and Screen Wake Lock so the phone does not sleep mid-bake
 - **Timers**: durations written in a step ("25 minutes", "2-3 hours") are tap-to-start inline timers; multiple named timers run at once in a draggable, resizable overlay
 - **Closed-app alerts**: Web Push timer alerts that arrive with the app closed (iOS needs the installed home-screen app), with in-page and spoken alerts as fallback
-- **Pantry**: per-baker pantry with amounts and use-by dates, need-to-get lists per recipe (prep notes like "room temperature" stripped), receipt/shelf photo scanning read on-device, and "use it up" suggestions weighted toward ingredients expiring within 7 days
+- **Pantry**: per-baker pantry with amounts and use-by dates, need-to-get lists per recipe (prep notes like "room temperature" stripped), receipt/shelf photo scanning read on-device, and "use it up" suggestions weighted toward ingredients expiring within 7 days. The pantry also tracks tools and pans you own: each recipe marks its special tools have/missing (synonyms and sizes understood — a loaf tin satisfies a loaf pan), missing tools join the grocery list under "Tools to get", and cards flag "Needs …" once you track any tools
 - **Your book**: favorites, done checkbox with count, star ratings and reviews, bake-photo uploads, and a printable cookbook PDF (cover, contents, one recipe per page) built by a dependency-free PDF writer
 - **Installable PWA**: standalone manifest, offline shell via service worker, install prompt on Chrome/Android and Share-sheet instructions on iOS
 
 ### Accounts
 
-- **Baker accounts**: username and password, with guests free to browse everything
+- **Baker accounts**: username and password, with guests free to browse everything; an optional email (set at signup or in settings) also works for login and password resets — reset links are single-use, expire in 60 minutes, and are emailed via Resend when configured
 - **Private by default**: pantry, favorites, done dates, and imported recipes are visible only to their owner; ratings, reviews, and bake photos are public on recipe pages
 - **Claim in place**: existing named profiles are claimed by setting a password, keeping all their data
 
@@ -152,6 +152,9 @@ Names only — real values live in Vercel, never in this repo or in chat.
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | Web Push timer alerts | For closed-app alerts |
 | `PUSH_DISPATCH_TOKEN` | Authorizes the push dispatch endpoint | For closed-app alerts |
 | `CRON_SECRET` | Authorizes scheduled jobs | For cron endpoints |
+| `RESEND_API_KEY` | Sends password-reset email via Resend | For forgot-password email |
+| `EMAIL_FROM` | Reset email sender, e.g. `Baking Hub <hello@yourdomain.com>` (verified domain; defaults to Resend's onboarding sender, which only delivers to the Resend account owner) | With `RESEND_API_KEY` |
+| `APP_URL` | Public origin used in reset links (falls back to Vercel's production URL) | Optional |
 
 `/api/health` reports which optional services are configured, without exposing values.
 

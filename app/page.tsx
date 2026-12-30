@@ -21,6 +21,9 @@ import { missingImportFields, type MissingField } from "@/lib/import-checks";
 import { componentOfIngredientLine, parsePastedRecipe as parsePasted } from "@/lib/recipe-text";
 import { groupVersions, sameItem, versionKey } from "@/lib/versions";
 import { groupMethodSteps } from "@/lib/import-sections";
+import { normalizeEmail, welcomeGreeting } from "@/lib/account";
+import { toolsForRecipe } from "@/lib/recipe-tools";
+import { COMMON_TOOLS, toolStatus } from "@/lib/pantry-tools";
 
 /** Missing-field highlights for import review / recipe editing.
  *  Derived from the current draft, so filling a field clears it.
@@ -204,6 +207,7 @@ function mergeProfile(server: Profile, local?: Profile): Profile {
     Object.fromEntries(Object.entries(rec).filter(([id]) => !deleted.has(Number(id))));
   return { ...server,
     pantry: [...new Set([...local.pantry, ...server.pantry])],
+    tools: [...new Set([...(local.tools ?? []), ...(server.tools ?? [])])],
     pantryMeta: { ...(local.pantryMeta ?? {}), ...(server.pantryMeta ?? {}) },
     favs: [...new Set([...local.favs, ...server.favs])].filter((id) => !deleted.has(id)),
     done: withoutDeleted({ ...local.done, ...server.done }),
@@ -585,7 +589,7 @@ export default function Home() {
     try { localStorage.setItem(SESSION_KEY, "out"); } catch { /* noop */ }
     // Clear my private data from this device; the account keeps it all.
     if (cloud && meId) setDb((prev) => prev && ({ ...prev, profiles: prev.profiles.map((p) =>
-      p.id === meId ? { ...p, pantry: [], pantryMeta: {}, favs: [], done: {}, imported: [], deletedImportedIds: [], checkedIngredients: {}, reelCollections: [], skippedReels: [], followingCookbooks: [], likedCookbooks: [] } : p) }));
+      p.id === meId ? { ...p, pantry: [], pantryMeta: {}, tools: [], favs: [], done: {}, imported: [], deletedImportedIds: [], checkedIngredients: {}, reelCollections: [], skippedReels: [], followingCookbooks: [], likedCookbooks: [] } : p) }));
   };
   const requireLogin = () => { setSheet("profile"); };
   const viewLabel = { recipes: "All recipes", today: "Bake today", watch: "Watch",
@@ -747,6 +751,10 @@ export default function Home() {
   // recipe grid, Discover/Watch headings would otherwise sit far
   // above the viewport and look like nothing happened.
   const goView = (v: typeof view) => {
+    // Recipe filters belong to Recipes/Techniques only. Leaving for
+    // Watch (or Today/Discover/Add) closes the filter panel so it
+    // cannot linger over a feed it does not apply to.
+    if (v !== "recipes" && v !== "techniques") setShowTags(false);
     setView(v);
     refreshRef.current?.(); // navigation never shows stale data
     // Double rAF: the hero shrinks on non-recipe views, so wait for
@@ -905,7 +913,9 @@ export default function Home() {
           <p className="logged-out-note">Guest mode:
             <button onClick={() => setSheet("profile")}>Log in</button>
             for pantry, favorites and ratings.</p>)}
-        {activeFilters.length > 0 && (
+        {/* Active-filter pills are recipe-feed UI: never on Watch,
+            Bake today, Discover or Add, even when filters are set. */}
+        {(view === "recipes" || view === "techniques") && activeFilters.length > 0 && (
           <div className="active-filters" aria-label="Active filters">
             <span className="active-filters-label">Filtered by</span>
             {activeFilters.map((f) => (
@@ -2170,6 +2180,10 @@ function avgRating(db: ProfileDB, id: number) {
 
 function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Profile; pantry: Set<string>; db: ProfileDB; onOpen: () => void }) {
   const r = group[0]; const miss = missingIngredients(r.ingredients, pantry);
+  // Need-tools indicator, only once the baker tracks any tools —
+  // before that every card would flag pans they may well own.
+  const missingTools = me.tools?.length
+    ? toolStatus(toolsForRecipe(r), me.tools).missing : [];
   const rating = avgRating(db, r.id);
   const time = isTechnique(r) ? null : cardTime(r.timeText);
   const [revealed, setRevealed] = useState(false);
@@ -2202,6 +2216,9 @@ function RecipeCard({ group, me, pantry, db, onOpen }: { group: Recipe[]; me: Pr
             strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
             <path d="M12 3 21 8l-9 5-9-5 9-5Z" /><path d="m3 13 9 5 9-5" />
           </svg>{group.length} versions</span>}
+        {missingTools.length > 0 && <span className="badge tools-badge"
+          title={`Not in your pantry: ${missingTools.join(", ")}`}>
+          Needs {missingTools[0]}{missingTools.length > 1 ? ` +${missingTools.length - 1}` : ""}</span>}
         {me.done[r.id] && <span className="badge done-badge"><Icon name="check" /> Made it</span>}
         {me.favs.includes(r.id) && <span className="badge fav-badge" aria-label="Favorite"><HeartIcon filled /></span>}
         </span>
@@ -2353,6 +2370,12 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
   const miss = [...new Set(detail
     .filter((d, i) => !checked.has(ingKey(d, i)))
     .map((d) => cleanIngredient(d.name)).filter(Boolean))];
+  // Special tools/pans this recipe names, checked against the tools
+  // in my pantry. Missing ones join the grocery list as their own
+  // section — they are things to get, just not groceries.
+  const recipeTools = toolsForRecipe(r);
+  const myTools = me.tools ?? [];
+  const tools = toolStatus(recipeTools, myTools);
   const saveChecked = (next: Set<string>) => {
     setChecked(next);
     if (loggedIn) updateMe((p) => ({ ...p,
@@ -2428,7 +2451,12 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
     });
     setConfirm(null);
   };
-  const copyList = () => { navigator.clipboard?.writeText(miss.join("\n")).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1600); }).catch(() => {}); };
+  const copyList = () => {
+    const lines = [...miss,
+      ...(loggedIn && tools.missing.length
+        ? ["", "Tools to get:", ...tools.missing.map((t) => `- ${t}`)] : [])];
+    navigator.clipboard?.writeText(lines.join("\n")).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1600); }).catch(() => {});
+  };
   const fileToPhoto = (file: File, done: (dataUrl: string) => void) => {
     const img = new Image(); const url = URL.createObjectURL(file);
     img.onload = () => {
@@ -2589,19 +2617,44 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                 <ul className="ingredients">{g.rows.map(row)}</ul>
               </section>));
           })()}
-          {r.tools && r.tools.length > 0 && (
+          {recipeTools.length > 0 && (
             <section className="tools-box" aria-label="Special tools and pans">
-              <h4>Special tools &amp; pans</h4>
-              <ul>{r.tools.map((t) => <li key={t}>{t}</li>)}</ul>
+              <h4>Special tools &amp; pans
+                {loggedIn && (tools.missing.length
+                  ? <span className="tools-missing-count"> · need {tools.missing.length}</span>
+                  : <span className="tools-have-count"> · you have {tools.have.length === 1 ? "it" : "them all"}</span>)}</h4>
+              <ul>{recipeTools.map((t) => {
+                const have = tools.have.includes(t);
+                return (
+                  <li key={t} className={loggedIn ? (have ? "tool-have" : "tool-missing") : ""}>
+                    {loggedIn && <span className="tool-mark" aria-hidden="true">
+                      <Icon name={have ? "check" : "x"} /></span>}
+                    <span>{t}{loggedIn && (have ? " — in your pantry" : " — not in your pantry")}</span>
+                    {loggedIn && !have && (
+                      <button type="button" className="tool-add no-print"
+                        onClick={() => updateMe((p) => ({ ...p,
+                          tools: [...new Set([...(p.tools ?? []), t])] }))}>
+                        I have this</button>)}
+                  </li>);
+              })}</ul>
+              {!loggedIn && <p className="tools-hint">Log in and add your pans and
+                tools to your pantry to see what you are missing.</p>}
             </section>)}
-          <div className={`need-box${miss.length ? "" : " ok"}`}>
-            {miss.length
-              ? <><b>Your grocery list</b><span>{miss.join(", ")}</span>
+          <div className={`need-box${miss.length || (loggedIn && tools.missing.length) ? "" : " ok"}`}>
+            {miss.length || (loggedIn && tools.missing.length)
+              ? <><b>Your grocery list</b>
+                  {miss.length > 0 && <span>{miss.join(", ")}</span>}
+                  {loggedIn && tools.missing.length > 0 && (
+                    <span><b>Tools to get:</b> {tools.missing.join(", ")}</span>)}
                   <span className="grocery-actions no-print">
                     <button className="copy-btn" onClick={copyList}>{copied ? "Copied" : "Copy grocery list"}</button>
                     <button className="copy-btn" onClick={() => downloadPdf("grocery-list", `${r.title} — grocery list`, [
                       { text: "Need to get", size: 15, bold: true, gap: 4 },
                       ...miss.map((m) => ({ text: `-  ${m}` })),
+                      ...(loggedIn && tools.missing.length ? [
+                        { text: "Tools to get", size: 15, bold: true, gap: 8 },
+                        ...tools.missing.map((t) => ({ text: `-  ${t}` })),
+                      ] : []),
                       { rule: true },
                       { text: `Source: ${r.creator}${r.sourceUrl ? ` · ${r.sourceUrl}` : ""}`, size: 10 },
                     ])}>Download PDF</button>
@@ -4021,6 +4074,15 @@ function PantrySheet({ data, me, recipes, updateMe, onClose, onOpen, backLabel }
   onClose: () => void; onOpen: (id: number) => void; backLabel: string;
 }) {
   const [custom, setCustom] = useState("");
+  const [customTool, setCustomTool] = useState("");
+  const myTools = me.tools ?? [];
+  const toggleTool = (tool: string) => updateMe((p) => {
+    const owned = p.tools ?? [];
+    const has = owned.some((t) => t.toLowerCase() === tool.toLowerCase());
+    return { ...p, tools: has
+      ? owned.filter((t) => t.toLowerCase() !== tool.toLowerCase())
+      : [...owned, tool] };
+  });
   const all = useMemo(() => {
     const counts = new Map<string, number>();
     for (const r of data.recipes) for (const i of new Set(r.ingredients.map(cleanIngredient)))
@@ -4084,6 +4146,34 @@ function PantrySheet({ data, me, recipes, updateMe, onClose, onOpen, backLabel }
         className="pantry-add">
         <input type="text" value={custom} onChange={(e) => setCustom(e.target.value)} placeholder="Add ingredient…"
           aria-label="Add ingredient" />
+        <button className="btn btn-primary" type="submit">Add</button>
+      </form>
+
+      <h3 className="pantry-subhead">Tools and pans you own</h3>
+      <p className="pantry-tools-note">Recipes name their special pans and tools;
+        anything not ticked here shows as missing on the recipe and joins its
+        grocery list under Tools to get.</p>
+      <div className="variant-row">{COMMON_TOOLS.map((tool) => (
+        <button key={tool} type="button" aria-pressed={myTools.some(
+            (t) => t.toLowerCase() === tool.toLowerCase())}
+          className={myTools.some((t) => t.toLowerCase() === tool.toLowerCase()) ? "on" : ""}
+          onClick={() => toggleTool(tool)}>{tool}</button>))}</div>
+      {myTools.filter((t) => !COMMON_TOOLS.some(
+          (c) => c.toLowerCase() === t.toLowerCase())).length > 0 && (
+        <div className="variant-row">{myTools
+          .filter((t) => !COMMON_TOOLS.some((c) => c.toLowerCase() === t.toLowerCase()))
+          .map((tool) => (
+            <button key={tool} type="button" className="on" aria-pressed="true"
+              aria-label={`Remove ${tool} from your tools`}
+              onClick={() => toggleTool(tool)}>{tool} ×</button>))}</div>)}
+      <form onSubmit={(e) => { e.preventDefault();
+          const tool = customTool.trim().toLowerCase().slice(0, 80);
+          if (tool) { if (!myTools.some((t) => t.toLowerCase() === tool)) toggleTool(tool);
+            setCustomTool(""); } }}
+        className="pantry-add">
+        <input type="text" value={customTool} onChange={(e) => setCustomTool(e.target.value)}
+          placeholder="Add a tool or pan, e.g. 9-inch springform pan…"
+          aria-label="Add tool or pan" />
         <button className="btn btn-primary" type="submit">Add</button>
       </form>
 
@@ -4190,14 +4280,29 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
   backLabel: string;
 }) {
   const [username, setUsername] = useState("");
-  const [mode, setMode] = useState<"login" | "register" | "claim">("login");
+  const [mode, setMode] = useState<"login" | "register" | "claim" | "forgot">("login");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
+  const [regEmail, setRegEmail] = useState("");
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [currentPw, setCurrentPw] = useState("");
   const [newPw, setNewPw] = useState("");
   const [deletePw, setDeletePw] = useState("");
+  // Own email + whether reset email can be sent, from GET /api/auth.
+  // Email is never in the public profile payload.
+  const [accountEmail, setAccountEmail] = useState<string | null>(null);
+  const [emailInput, setEmailInput] = useState("");
+  const [emailPw, setEmailPw] = useState("");
+  const [emailStatus, setEmailStatus] = useState("");
+  const [emailConfigured, setEmailConfigured] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!cloud) return;
+    fetch("/api/auth", { cache: "no-store" }).then((r) => r.json()).then((d) => {
+      setEmailConfigured(Boolean(d.emailConfigured));
+      if (d.me) { setAccountEmail(d.me.email ?? null); setEmailInput(d.me.email ?? ""); }
+    }).catch(() => {});
+  }, [cloud, loggedIn, meId]);
   const me = db.profiles.find((p) => p.id === (cloud && meId ? meId : db.activeId)) ?? db.profiles[0];
 
   const authCall = async (body: Record<string, unknown>) => {
@@ -4217,7 +4322,16 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
 
   const submitAuth = async () => {
     const user = username.trim();
-    if (!user) { setStatus("Enter your username."); return; }
+    if (!user) { setStatus(mode === "forgot"
+      ? "Enter your username or email." : "Enter your username."); return; }
+    if (mode === "forgot") {
+      const d = await authCall({ action: "forgot-password", identifier: user });
+      if (d?.message) {
+        setEmailConfigured(Boolean(d.emailConfigured));
+        setStatus(d.message);
+      }
+      return;
+    }
     if (mode === "login") {
       const d = await authCall({ action: "login", username: user, password });
       if (d?.me) { setPassword(""); onAuth(d.me.id); }
@@ -4230,13 +4344,19 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
     }
     if (password.length < 8) { setStatus("Use a password of at least 8 characters."); return; }
     if (password !== confirm) { setStatus("Those passwords do not match."); return; }
+    const email = regEmail.trim() ? normalizeEmail(regEmail) : null;
+    if (regEmail.trim() && !email) {
+      setStatus("That email address does not look right."); return;
+    }
     if (mode === "claim") {
       const local = db.profiles.find((p) => p.name.trim().toLowerCase() === user.toLowerCase());
       const d = await authCall({ action: "claim", username: user,
-        profileId: local?.id, password, snapshot: local });
+        profileId: local?.id, password, snapshot: local,
+        ...(email ? { email } : {}) });
       if (d?.me) { setPassword(""); setConfirm(""); onAuth(d.me.id); }
     } else {
-      const d = await authCall({ action: "register", username: user, password });
+      const d = await authCall({ action: "register", username: user, password,
+        ...(email ? { email } : {}) });
       if (d?.me) { setPassword(""); setConfirm(""); onAuth(d.me.id); }
     }
   };
@@ -4391,9 +4511,17 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                 if (f) void setProfilePhoto(f); }} />
           </label>
         ) : (
-          <span className="account-avatar" aria-hidden="true">B</span>)}
+          // Typed username's initial, or a drawn icon before typing.
+          // (A hard-coded "B" here read as "Welcome back B".)
+          <span className="account-avatar" aria-hidden="true">
+            {username.trim()
+              ? username.trim().charAt(0).toUpperCase()
+              : <Icon name="user" />}</span>)}
         <div className="account-id">
-          <h2>{loggedIn ? me.name : mode === "register" ? "Create your account" : "Welcome back"}</h2>
+          <h2>{loggedIn ? me.name
+            : mode === "register" ? "Create your account"
+            : mode === "claim" ? "Set your password"
+            : welcomeGreeting(username)}</h2>
           {loggedIn && me.caption && <p className="baker-caption">{me.caption}</p>}
           <p className="account-sub">
             {!loggedIn
@@ -4429,37 +4557,59 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
       {!loggedIn && cloud && (
         <section className="account-section" aria-labelledby="account-login">
           <div className="account-section-head">
-            <h3 id="account-login">{mode === "register" ? "New here?" : mode === "claim" ? "Set your password" : "Log in"}</h3>
+            <h3 id="account-login">{mode === "register" ? "New here?"
+              : mode === "claim" ? "Set your password"
+              : mode === "forgot" ? "Forgot your password?" : "Log in"}</h3>
           </div>
           <form className="auth-form" onSubmit={(e) => { e.preventDefault(); submitAuth(); }}>
             {mode === "claim" && (
               <p className="auth-note">First time with a password, {username.trim()}? Set one now,
                 at least 8 characters — your pantry, favorites, ratings and photos stay exactly as they are.</p>)}
-            <label>Username
+            {mode === "forgot" && (
+              <p className="auth-note">Enter your username or the email on your account.
+                If that account has an email on file, we will send it a link to set a new password.</p>)}
+            {mode === "forgot" && emailConfigured === false && (
+              <p className="auth-note">Reset email is not set up yet, so no link can be sent.
+                Accounts with an email on file will be able to reset once it is.</p>)}
+            <label>{mode === "login" || mode === "forgot" ? "Username or email" : "Username"}
               <input type="text" value={username} autoComplete="username" autoCapitalize="none"
                 onChange={(e) => { setUsername(e.target.value); setStatus("");
                   if (mode === "claim") setMode("login"); }}
-                placeholder="Your username" /></label>
-            <label>Password
-              <input type="password" value={password}
-                autoComplete={mode === "login" ? "current-password" : "new-password"}
-                onChange={(e) => { setPassword(e.target.value); setStatus(""); }}
-                placeholder={mode === "login" ? "Your password" : "At least 8 characters"} /></label>
-            {mode !== "login" && (
+                placeholder={mode === "login" || mode === "forgot"
+                  ? "Your username or email" : "Your username"} /></label>
+            {mode !== "forgot" && (
+              <label>Password
+                <input type="password" value={password}
+                  autoComplete={mode === "login" ? "current-password" : "new-password"}
+                  onChange={(e) => { setPassword(e.target.value); setStatus(""); }}
+                  placeholder={mode === "login" ? "Your password" : "At least 8 characters"} /></label>)}
+            {(mode === "register" || mode === "claim") && (<>
               <label>Password again
                 <input type="password" value={confirm} autoComplete="new-password"
-                  onChange={(e) => setConfirm(e.target.value)} placeholder="Same password again" /></label>)}
-            {status && <p className="import-status" role="alert">{status}</p>}
+                  onChange={(e) => setConfirm(e.target.value)} placeholder="Same password again" /></label>
+              <label>Email (optional)
+                <input type="email" value={regEmail} autoComplete="email" autoCapitalize="none"
+                  onChange={(e) => { setRegEmail(e.target.value); setStatus(""); }}
+                  placeholder="For logging in and password resets" /></label>
+            </>)}
+            {status && <p className="import-status"
+              role={mode === "forgot" ? "status" : "alert"}>{status}</p>}
             <button className="btn btn-primary" type="submit"
-              disabled={busy || !username.trim() || !password}>
+              disabled={busy || !username.trim() || (mode !== "forgot" && !password)}>
               {busy ? "One moment…"
                 : mode === "register" ? "Create my account"
                 : mode === "claim" ? "Set password and log in"
+                : mode === "forgot" ? "Email me a reset link"
                 : "Log in"}</button>
           </form>
+          {mode === "login" && (
+            <p className="auth-switch">
+              <button type="button" onClick={() => { setMode("forgot"); setStatus(""); }}>
+                Forgot password?</button>
+            </p>)}
           <p className="auth-switch">
-            {mode === "register" ? (<>
-              Already have an account?{" "}
+            {mode === "register" || mode === "forgot" ? (<>
+              {mode === "forgot" ? "Remembered it? " : "Already have an account? "}
               <button type="button" onClick={() => { setMode("login"); setStatus(""); }}>Log in</button>
             </>) : (<>
               New here?{" "}
@@ -4668,6 +4818,51 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
             {photoStatus && <p className="import-status" role="status">{photoStatus}</p>}
           </div>
           {cloud && (<>
+            <h3 className="settings-subhead">Email</h3>
+            <p className="auth-note">{accountEmail
+              ? <>Reset links and email login use <b>{accountEmail}</b>.</>
+              : "No email on your account yet. Add one to log in with it and to reset your password if you forget it."}
+              {" "}It is never shown on your profile.</p>
+            <form className="auth-form" onSubmit={async (e) => {
+              e.preventDefault(); setEmailStatus("");
+              const next = emailInput.trim() ? normalizeEmail(emailInput) : null;
+              if (emailInput.trim() && !next) {
+                setEmailStatus("That email address does not look right."); return;
+              }
+              try {
+                const res = await fetch("/api/auth", { method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({ action: "set-email",
+                    email: next ?? "", currentPassword: emailPw }) });
+                const d = await res.json().catch(() => ({}));
+                if (!res.ok) { setEmailStatus(d.error ?? "That did not work — try again."); return; }
+                setAccountEmail(d.email ?? null);
+                setEmailInput(d.email ?? "");
+                setEmailPw("");
+                setEmailStatus(d.email
+                  ? `Email saved. You can now log in as ${d.email}.`
+                  : "Email removed from your account.");
+              } catch {
+                setEmailStatus("Could not reach Baking Hub — check your connection and try again.");
+              }
+            }}>
+              <label>Email
+                <input type="email" value={emailInput} autoComplete="email" autoCapitalize="none"
+                  onChange={(e) => { setEmailInput(e.target.value); setEmailStatus(""); }}
+                  placeholder="you@example.com" /></label>
+              <label>Current password
+                <input type="password" value={emailPw} autoComplete="current-password"
+                  onChange={(e) => setEmailPw(e.target.value)} /></label>
+              <button className="btn" type="submit"
+                disabled={busy || !emailPw
+                  || (emailInput.trim().toLowerCase() === (accountEmail ?? ""))}>
+                {accountEmail && !emailInput.trim() ? "Remove email" : "Save email"}</button>
+            </form>
+            {emailStatus && <p className="import-status" role="status">{emailStatus}</p>}
+            {emailConfigured === false && (
+              <p className="auth-note">Heads up: reset email is not set up yet
+                (RESEND_API_KEY is not set), so a saved email can log in but
+                cannot receive a reset link until then.</p>)}
             <h3 className="settings-subhead">Change password</h3>
             <form className="auth-form" onSubmit={async (e) => {
               e.preventDefault();

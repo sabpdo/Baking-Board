@@ -58,6 +58,9 @@ export async function GET(req: Request) {
             reelCollections: Array.isArray(x.reelCollections) ? x.reelCollections : [],
             skippedReels: Array.isArray(x.skippedReels) ? x.skippedReels : [],
             likedCookbooks: Array.isArray(x.likedCookbooks) ? x.likedCookbooks : [],
+            // Owned tools/pans: private, owner only, like the pantry.
+            tools: Array.isArray(x.tools)
+              ? x.tools.filter((t: any) => typeof t === "string").slice(0, 200) : [],
             deletedImportedIds: Array.isArray(x.deletedImportedIds)
               ? x.deletedImportedIds.filter((n: any) => Number.isFinite(n)) : [] }
             : pub; })(),
@@ -150,6 +153,8 @@ export async function POST(req: Request) {
       .map((c) => ({ id: String(c.id ?? "").slice(0, 60), name: c.name.slice(0, 80),
         urls: (Array.isArray(c.urls) ? c.urls : []).filter((u) => typeof u === "string").slice(0, 500) })),
     skippedReels: (p.skippedReels ?? []).filter((u) => typeof u === "string").slice(0, 1000),
+    tools: [...new Set((p.tools ?? []).filter((t) => typeof t === "string" && t.trim())
+      .map((t) => t.trim().slice(0, 80)))].slice(0, 200),
     followingCookbooks: (p.followingCookbooks ?? []).filter((u) => typeof u === "string").slice(0, 500),
     likedCookbooks: (p.likedCookbooks ?? []).filter((u) => typeof u === "string").slice(0, 500),
   };

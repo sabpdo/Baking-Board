@@ -36,6 +36,9 @@ export interface Profile {
   deletedImportedIds?: number[];
   /** Keyed by cleaned ingredient name; expiry date (yyyy-mm-dd) + amount on hand. */
   pantryMeta?: Record<string, PantryMeta>;
+  /** Special tools/pans this baker owns; recipes check needs against
+   *  it. Private, like the pantry — only ever returned to the owner. */
+  tools?: string[];
   /** Checked (= have) ingredient names per recipe id; unchecked = grocery list. */
   checkedIngredients?: Record<number, string[]>;
   /** Named collections of saved reel URLs (Watch). */

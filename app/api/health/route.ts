@@ -9,5 +9,8 @@ export async function GET() {
   }
   return NextResponse.json({ ok: true, stack: "Next.js + TypeScript + React", database,
     auth: "baker accounts with scrypt password hashes + httpOnly session cookie",
+    // Whether password-reset email can be sent (RESEND_API_KEY set).
+    // Boolean only — never the value.
+    emailConfigured: Boolean(process.env.RESEND_API_KEY),
     spoonacularConfigured: Boolean(process.env.SPOONACULAR_API_KEY) });
 }

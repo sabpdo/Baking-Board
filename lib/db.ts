@@ -66,6 +66,22 @@ CREATE INDEX IF NOT EXISTS discover_reels_discovered_idx
 ALTER TABLE bakers ADD COLUMN IF NOT EXISTS password_hash TEXT;
 ALTER TABLE bakers ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
 ALTER TABLE bakers ADD COLUMN IF NOT EXISTS avatar_url TEXT;
+ALTER TABLE bakers ADD COLUMN IF NOT EXISTS email TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS bakers_email_unique_idx
+  ON bakers (lower(email)) WHERE email IS NOT NULL;
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+  token_hash TEXT PRIMARY KEY,
+  baker_id TEXT NOT NULL REFERENCES bakers(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ);
+CREATE INDEX IF NOT EXISTS password_reset_tokens_baker_idx
+  ON password_reset_tokens (baker_id);
+CREATE TABLE IF NOT EXISTS password_reset_attempts (
+  id SERIAL PRIMARY KEY, ip_hash TEXT NOT NULL, key_hash TEXT NOT NULL,
+  attempted_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS password_reset_attempts_time_idx
+  ON password_reset_attempts (attempted_at);
 ALTER TABLE pantry_items ADD COLUMN IF NOT EXISTS expires_on DATE;
 ALTER TABLE pantry_items ADD COLUMN IF NOT EXISTS quantity TEXT DEFAULT '';
 ALTER TABLE ratings ADD COLUMN IF NOT EXISTS photo TEXT;
