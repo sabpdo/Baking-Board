@@ -2929,3 +2929,10 @@ input.field-missing::placeholder,textarea.field-missing::placeholder{color:#b455
 /* Queue toast dismiss: 44px target like every other control. */
 .queue-toast button[aria-label="Dismiss"]{min-width:44px;min-height:44px;
   display:grid;place-items:center}
+
+/* Fresh-ideas shelves: clear subheads, reason line on each card */
+.fresh-section{margin:0 0 34px}
+.fresh-subhead{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin:0 0 14px}
+.fresh-subhead h3{margin:0;font-size:1.3rem;font-weight:600}
+.fresh-subhead span{color:var(--muted);font-style:italic;font-family:var(--font-serif),Georgia,serif;font-size:.95rem}
+.idea-card .why{margin:2px 0 0}

@@ -29,6 +29,7 @@ import { localCopyAddsData, normalizeEmail, sameBakerName,
   siblingHoldsMeaningfulData, welcomeGreeting } from "@/lib/account";
 import { toolsForRecipe } from "@/lib/recipe-tools";
 import { groceryLines } from "@/lib/grocery";
+import { rankIdeas } from "@/lib/recommend";
 import { COMMON_TOOLS, toolStatus } from "@/lib/pantry-tools";
 import { deleteOwnRecipe, isOwnRecipe } from "@/lib/own-recipes";
 import { existingQueueStatus, parseQueueDeepLink,
@@ -1248,6 +1249,10 @@ export default function Home() {
   const favCount = loggedIn ? groupCount("fav", (r) => me.favs.includes(r.id)) : 0;
   const madeCount = loggedIn ? groupCount("done", (r) => Boolean(me.done[r.id])) : 0;
   const uploadedCount = loggedIn ? groupCount("mine", (r) => myUploadedIds.has(r.id)) : 0;
+  // Fresh ideas, organized: ranked shelves from favorites / made /
+  // ratings / pantry when logged in, theme shelves for guests.
+  // Ideas already saved to the book drop out entirely.
+  const freshSections = rankIdeas(data.ideas, recipesOnly, loggedIn ? me : null);
   const splitSibling = splitSiblingId
     ? db.profiles.find((p) => p.id === splitSiblingId) : undefined;
   const groupedFilterCount =
@@ -1583,9 +1588,14 @@ export default function Home() {
         </section>
         {!groups.length && <div className="empty-state"><BakingIcons variant="empty" /><p>Nothing matches those filters.</p><button className="btn" onClick={clearFilters}>Clear all filters</button></div>}
 
-        {!q && !favOnly && !doneOnly && !mineOnly && cat === "All" && !tag && !timeFilter && !difficulty && (<><div className="section-head"><h2>Fresh ideas</h2></div>
-        <section className="grid">
-          {data.ideas.map((i) => (
+        {!q && !favOnly && !doneOnly && !mineOnly && cat === "All" && !tag && !timeFilter && !difficulty && freshSections.length > 0 && (<>
+        <div className="section-head"><h2>{loggedIn ? "Fresh ideas for you" : "Fresh ideas"}</h2>
+          <p>{loggedIn ? "Sorted by your favorites, bakes and pantry — not scrambled." : "Grouped so you can browse by mood."}</p></div>
+        {freshSections.map((section) => (
+          <section key={section.title} className="fresh-section" aria-label={section.title}>
+            <div className="fresh-subhead"><h3>{section.title}</h3><span>{section.note}</span></div>
+            <div className="grid">
+              {section.items.map((r) => { const i = r.idea; return (
             <article key={i.id} className="card idea-card">
               <div className={`media${i.imageUrl ? "" : " noembed"}`}>
                 {i.imageUrl
@@ -1595,6 +1605,7 @@ export default function Home() {
               </div>
               <div className="body">
               <h3>{i.title}</h3><p className="creator">{i.creator}</p>
+              {r.why && <p className="why">{r.why}</p>}
               {cardSummary(i.title, i.summary) && <p className="summary">{cardSummary(i.title, i.summary)}</p>}
               {cardTags(i.title, i.tags).length > 0 &&
                 <div className="chips">{cardTags(i.title, i.tags).map((t) => <span key={t} className="chip">{t}</span>)}</div>}
@@ -1602,8 +1613,11 @@ export default function Home() {
                 {i.sourceUrl && <AddToBookButton url={i.sourceUrl} title={i.title} state={addState(i.sourceUrl)} onAdd={addToBook} onOpenSaved={() => openSavedRecipe(i.sourceUrl)} compact />}
                 {i.sourceUrl && <a className="text-link" href={i.sourceUrl} target="_blank" rel="noreferrer">See the recipe <Icon name="external" /></a>}
               </div>
-            </div></article>))}
-        </section></>)}
+            </div></article>
+              ); })}
+            </div>
+          </section>))}
+        </>)}
         </>)}
       </main>
       <InstallPrompt />
