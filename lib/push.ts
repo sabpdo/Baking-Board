@@ -39,6 +39,42 @@ export function dispatchAuthorized(req: Request): boolean {
 
 export type DispatchResult = { sent: number; failed: number; pending: number; nextFireAt: string | null };
 
+/** "Your queued recipe loaded" push to every device the baker has
+ *  subscribed (timer alerts opt-in). Called only on the queue row's
+ *  transition into done, and tagged per queue row, so a recipe can
+ *  never notify twice. No subscription / push unconfigured = no-op;
+ *  the in-app popup still fires when the site is open. */
+export async function sendRecipeLoadedPush(
+  bakerId: string | null, title: string | null, extractorId: string,
+): Promise<{ sent: number; failed: number }> {
+  if (!bakerId || !pushConfigured()) return { sent: 0, failed: 0 };
+  await ensureSchema();
+  configure();
+  const q = sql();
+  const subs = await q`SELECT endpoint, p256dh, auth FROM push_subscriptions
+    WHERE baker_id = ${bakerId}`;
+  let sent = 0, failed = 0;
+  for (const sub of subs) {
+    try {
+      await webpush.sendNotification(
+        { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
+        JSON.stringify({
+          title: "Recipe loaded",
+          body: title ? `${title} is in your book.` : "Your queued recipe is in your book.",
+          tag: `baking-recipe-${extractorId}`, url: "/",
+        }),
+        { TTL: 86400, urgency: "normal" });
+      sent++;
+    } catch (e) {
+      failed++;
+      const status = (e as { statusCode?: number }).statusCode;
+      if (status === 404 || status === 410)
+        await q`DELETE FROM push_subscriptions WHERE endpoint = ${sub.endpoint}`;
+    }
+  }
+  return { sent, failed };
+}
+
 /** Send every due, unsent, uncancelled scheduled push. Idempotent:
  *  rows are claimed (sent_at stamped) before sending, so overlapping
  *  dispatch chains never double-send. Expired subscriptions (404/410)

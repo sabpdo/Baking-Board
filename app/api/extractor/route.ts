@@ -4,6 +4,7 @@ import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { sessionBaker } from "@/lib/auth";
 import { normalizeExtractorRecipe } from "@/lib/extractor-recipe";
 import { canonicalQueueUrl, sameQueueUrl } from "@/lib/deep-link-queue";
+import { sendRecipeLoadedPush } from "@/lib/push";
 
 export const dynamic = "force-dynamic";
 
@@ -196,6 +197,8 @@ export async function PATCH(req: Request) {
 
   await ensureSchema();
   const q = sql();
+  const before = await q`
+    SELECT status, submitted_by_id FROM extractor_queue WHERE id = ${id}`;
   const rows = await q`
     UPDATE extractor_queue
     SET status = ${status},
@@ -205,7 +208,17 @@ export async function PATCH(req: Request) {
     WHERE id = ${id} AND status <> 'deleted'
     RETURNING id, status`;
   if (!rows.length) return NextResponse.json({ error: "Queue item not found (or deleted by its importer)." }, { status: 404 });
-  return NextResponse.json({ configured: true, item: rows[0] });
+  // Notify the baker who queued it, once: only on the transition
+  // into done (a re-PATCH of an already-done row stays silent).
+  // Push reaches subscribed devices even with the app closed; the
+  // in-app popup covers an open tab. Never fail the PATCH for it.
+  let notified: { sent: number; failed: number } | undefined;
+  if (status === "done" && before[0] && before[0].status !== "done") {
+    notified = await sendRecipeLoadedPush(
+      before[0].submitted_by_id, resultRecipe?.title ?? null, id)
+      .catch(() => ({ sent: 0, failed: 1 }));
+  }
+  return NextResponse.json({ configured: true, item: rows[0], notified });
 }
 
 export async function DELETE(req: Request) {

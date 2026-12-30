@@ -24,10 +24,13 @@ import { groupMethodSteps } from "@/lib/import-sections";
 import { localCopyAddsData, normalizeEmail, sameBakerName,
   siblingHoldsMeaningfulData, welcomeGreeting } from "@/lib/account";
 import { toolsForRecipe } from "@/lib/recipe-tools";
+import { groceryLines } from "@/lib/grocery";
 import { COMMON_TOOLS, toolStatus } from "@/lib/pantry-tools";
 import { deleteOwnRecipe, isOwnRecipe } from "@/lib/own-recipes";
 import { existingQueueStatus, parseQueueDeepLink,
   stripQueueParams } from "@/lib/deep-link-queue";
+import { loadedToastMessage, newlyLoaded,
+  parseQueueLoadedState } from "@/lib/queue-loaded";
 import { ackMatches, applyPhotoReplacements, chunkItems, countsMatch,
   describeSyncFailure, MAX_CHUNK_BYTES, parsePending, payloadProblem,
   pendingKey, profileBackup, retryDelayMs, scanPending,
@@ -372,7 +375,8 @@ export default function Home() {
   const [pendingQueue, setPendingQueue] =
     useState<{ url: string; source: string | null } | null>(null);
   const [queueToast, setQueueToast] =
-    useState<{ msg: string; action?: "login" | "retry" } | null>(null);
+    useState<{ msg: string; action?: "login" | "retry" | "view";
+      recipeId?: number } | null>(null);
   const queueBusyRef = useRef(false); // one deep-link POST per load
   const queuePromptedRef = useRef<string | null>(null);
   const queueToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -498,7 +502,26 @@ export default function Home() {
   // yesterday's queue until a manual reload.
   const refreshFeeds = () => {
     fetch("/api/extractor", { cache: "no-store" }).then(r => r.json())
-      .then(d => { if (d.configured) setExtracted(d.recipes ?? []); })
+      .then(d => {
+        if (!d.configured) return;
+        setExtracted(d.recipes ?? []);
+        // Pop up once when a recipe I queued finishes loading.
+        // Deduped per baker on this device (lib/queue-loaded); the
+        // first poll is a silent baseline so old recipes stay quiet.
+        const bakerId = authRef.current.meId;
+        if (!bakerId || !Array.isArray(d.items)) return;
+        try {
+          const key = `baking-queue-loaded-v1:${bakerId}`;
+          const { loaded, next } = newlyLoaded(
+            parseQueueLoadedState(localStorage.getItem(key)), d.items);
+          localStorage.setItem(key, JSON.stringify(next));
+          if (loaded.length) {
+            const recipeId = loaded[0].resultRecipe?.id;
+            showQueueToast(loadedToastMessage(loaded),
+              typeof recipeId === "number" ? "view" : undefined, recipeId);
+          }
+        } catch { /* storage unavailable: grid still updates */ }
+      })
       .catch(() => {}).finally(() => setExtractedReady(true));
     fetch("/api/discover", { cache: "no-store" }).then(r => r.json())
       .then(d => { if (d.queue) setQueueStatus(d.queue); }).catch(() => {});
@@ -511,8 +534,9 @@ export default function Home() {
    * params are stripped immediately (refresh/back never re-queues);
    * a guest keeps the pending link in sessionStorage, gets the login
    * sheet, and it queues right after login. No secret involved. */
-  const showQueueToast = (msg: string, action?: "login" | "retry") => {
-    setQueueToast({ msg, action });
+  const showQueueToast = (msg: string,
+    action?: "login" | "retry" | "view", recipeId?: number) => {
+    setQueueToast({ msg, action, recipeId });
     if (queueToastTimerRef.current) clearTimeout(queueToastTimerRef.current);
     // Retry stays until tapped/dismissed; the rest fade on their own.
     if (action !== "retry")
@@ -1098,6 +1122,11 @@ export default function Home() {
         <button type="button" onClick={() => setSheet("profile")}>Log in</button>}
       {queueToast.action === "retry" && pendingQueue &&
         <button type="button" onClick={retryQueueDeepLink}>Try again</button>}
+      {queueToast.action === "view" && queueToast.recipeId != null &&
+        <button type="button" onClick={() => {
+          setView("recipes"); openRecipe(queueToast.recipeId!);
+          dismissQueueToast();
+        }}>View</button>}
       <button type="button" aria-label="Dismiss" onClick={dismissQueueToast}>×</button>
     </div>);
   if (!data || !db || !me) return (<>
@@ -1164,11 +1193,17 @@ export default function Home() {
   const bakeToday = () => { setView("today"); window.scrollTo({ top: 0, behavior: "smooth" }); };
   const clearFilters = () => { setQ(""); clearGroupedFilters(); setFavOnly(false); setDoneOnly(false); setMineOnly(false); };
   const shortcodeOf = (u: string | null | undefined) => u?.match(/instagram\.com\/(?:reel|p)\/([\w-]+)/)?.[1] ?? null;
-  const inBook = (url: string | null | undefined) => {
-    if (!url) return false;
+  const savedRecipeForUrl = (url: string | null | undefined) => {
+    if (!url) return undefined;
     const code = shortcodeOf(url);
-    return allRecipes.some((r) => r.sourceUrl === url ||
+    return allRecipes.find((r) => r.sourceUrl === url ||
       (code && (shortcodeOf(r.sourceUrl) === code || shortcodeOf(r.embedUrl) === code)));
+  };
+  const inBook = (url: string | null | undefined) => Boolean(savedRecipeForUrl(url));
+  // Pressing "Saved" anywhere opens that recipe on this site.
+  const openSavedRecipe = (url: string | null | undefined) => {
+    const recipe = savedRecipeForUrl(url);
+    if (recipe) openRecipe(recipe.id);
   };
   const addState = (url: string | null | undefined): "add" | "queued" | "added" => {
     if (!url) return "add";
@@ -1441,7 +1476,7 @@ export default function Home() {
           <BakeTodayPanel query={q} onQuery={setQ} me={me} pantry={pantry} loggedIn={loggedIn} recipes={recipesOnly}
             interests={[...new Set(recipesOnly.filter((r) => me.favs.includes(r.id))
               .flatMap((r) => [r.category, ...r.tags]))].slice(0, 10)}
-            onOpen={openRecipe} addState={addState} onAdd={addToBook} />
+            onOpen={openRecipe} addState={addState} onAdd={addToBook} onOpenSaved={openSavedRecipe} />
         ) : view === "add" ? (<>
           <ImportPanel me={me} updateMe={updateMe} loggedIn={loggedIn}
             onRequireLogin={requireLogin}
@@ -1449,7 +1484,7 @@ export default function Home() {
           <ExtractorPanel me={me} loggedIn={loggedIn} onRequireLogin={requireLogin} onOpen={openRecipe}
             onExtracted={(recipes) => setExtracted(recipes)} queueOnly />
         </>) : view === "watch" ? (
-          <WatchFeed query={q} saved={recipesOnly} onOpen={openRecipe} addState={addState} onAdd={addToBook} loggedIn={loggedIn} me={me} updateMe={updateMe} onRequireLogin={requireLogin} />
+          <WatchFeed query={q} saved={recipesOnly} onOpen={openRecipe} addState={addState} onAdd={addToBook} onOpenSaved={openSavedRecipe} loggedIn={loggedIn} me={me} updateMe={updateMe} onRequireLogin={requireLogin} />
         ) : view === "discover" ? (
           <DiscoverCookbooks query={q} db={db} me={me} recipes={allRecipes} loggedIn={loggedIn}
             updateMe={updateMe} onRequireLogin={requireLogin} onOpen={openRecipe} />
@@ -1489,7 +1524,7 @@ export default function Home() {
               {cardTags(i.title, i.tags).length > 0 &&
                 <div className="chips">{cardTags(i.title, i.tags).map((t) => <span key={t} className="chip">{t}</span>)}</div>}
               <div className="idea-actions">
-                {i.sourceUrl && <AddToBookButton url={i.sourceUrl} title={i.title} state={addState(i.sourceUrl)} onAdd={addToBook} compact />}
+                {i.sourceUrl && <AddToBookButton url={i.sourceUrl} title={i.title} state={addState(i.sourceUrl)} onAdd={addToBook} onOpenSaved={() => openSavedRecipe(i.sourceUrl)} compact />}
                 {i.sourceUrl && <a className="text-link" href={i.sourceUrl} target="_blank" rel="noreferrer">See the recipe <Icon name="external" /></a>}
               </div>
             </div></article>))}
@@ -1709,16 +1744,20 @@ function cleanCaption(title: string, caption: string | null | undefined): string
 }
 
 type AddState = "add" | "queued" | "added";
-function AddToBookButton({ url, title, state, onAdd, compact = false, label }: {
+function AddToBookButton({ url, title, state, onAdd, onOpenSaved, compact = false, label }: {
   url: string; title?: string; state: AddState;
-  onAdd: (url: string, title?: string) => void; compact?: boolean; label?: string;
+  onAdd: (url: string, title?: string) => void;
+  /** Saved already: pressing it opens the recipe on this site. */
+  onOpenSaved?: () => void; compact?: boolean; label?: string;
 }) {
+  const canOpen = state === "added" && Boolean(onOpenSaved);
   return (
-    <button type="button" disabled={state !== "add"}
-      className={`add-book-btn${compact ? " compact" : ""} state-${state}`}
-      aria-label={state === "added" ? "Saved"
+    <button type="button" disabled={state === "queued" || (state === "added" && !canOpen)}
+      className={`add-book-btn${compact ? " compact" : ""} state-${state}${canOpen ? " saved-open" : ""}`}
+      aria-label={state === "added" ? (canOpen ? `Saved — open ${title ?? "recipe"}` : "Saved")
         : state === "queued" ? "Queued" : (label ?? "Save recipe")}
-      onClick={(e) => { e.stopPropagation(); onAdd(url, title); }}>
+      title={canOpen ? "Open the saved recipe" : undefined}
+      onClick={(e) => { e.stopPropagation(); if (canOpen) onOpenSaved!(); else onAdd(url, title); }}>
       <Icon name={state === "add" ? "bookmark" : "check"} filled={state !== "add"} />
       {state === "added" ? "Saved" : state === "queued" ? "Queued" : (label ?? "Save recipe")}
     </button>);
@@ -1808,7 +1847,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
   };
   const saveRecipe = (recipe: Recipe) => {
     if (!loggedIn) { onRequireLogin(); return; }
-    if (me.favs.includes(recipe.id)) { showToast("Already saved in your book"); return; }
+    if (me.favs.includes(recipe.id)) { onOpen(recipe.id); return; }
     updateMe((p) => ({ ...p, favs: [...new Set([...p.favs, recipe.id])] }));
     showToast(`Saved ${recipe.title} to your book`);
   };
@@ -1891,7 +1930,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
                 </button>
                 <button type="button" className="baker-tile-save" onClick={() => saveRecipe(recipe)}
                   aria-label={me.favs.includes(recipe.id)
-                    ? `${recipe.title} is saved in your book`
+                    ? `${recipe.title} is saved — open recipe`
                     : `Save ${recipe.title} to my book`}>
                   <Icon name={me.favs.includes(recipe.id) ? "check" : "bookmark"}
                     filled={me.favs.includes(recipe.id)} />
@@ -1920,7 +1959,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
                 </button>
                 <button type="button" className="baker-tile-save" onClick={() => saveRecipe(recipe)}
                   aria-label={me.favs.includes(recipe.id)
-                    ? `${recipe.title} is saved in your book`
+                    ? `${recipe.title} is saved — open recipe`
                     : `Save ${recipe.title} to my book`}>
                   <Icon name={me.favs.includes(recipe.id) ? "check" : "bookmark"}
                     filled={me.favs.includes(recipe.id)} />
@@ -2111,8 +2150,9 @@ function loadWatchSeen(): Record<string, number> {
       .filter(([, t]) => typeof t === "number" && t > cutoff)) as Record<string, number>;
   } catch { return {}; }
 }
-function WatchFeed({ query, saved, onOpen, addState, onAdd, loggedIn, me, updateMe, onRequireLogin }: {
+function WatchFeed({ query, saved, onOpen, addState, onAdd, onOpenSaved, loggedIn, me, updateMe, onRequireLogin }: {
   query: string; saved: Recipe[]; onOpen: (id: number) => void;
+  onOpenSaved: (url: string) => void;
   addState: (url: string | null | undefined) => AddState;
   onAdd: (url: string, title?: string) => void; loggedIn: boolean;
   me: Profile; updateMe: (fn: (p: Profile) => Profile) => void;
@@ -2445,12 +2485,15 @@ function WatchFeed({ query, saved, onOpen, addState, onAdd, loggedIn, me, update
                     {tab === "discover" ? (<>
                       <button type="button" className="add-book-btn reel-skip-btn"
                         onClick={() => skipReel(r)}><Icon name="x" /> Skip</button>
-                      <button type="button" className="add-book-btn" disabled={state !== "add"}
-                        onClick={() => saveReel(r, i)}>
+                      <button type="button" className={`add-book-btn${state === "added" ? " saved-open" : ""}`}
+                        disabled={state === "queued"}
+                        aria-label={state === "added" ? `In your book — open ${r.title}` : undefined}
+                        title={state === "added" ? "Open the saved recipe" : undefined}
+                        onClick={() => { if (state === "added") onOpenSaved(r.url); else saveReel(r, i); }}>
                         <Icon name={state === "add" ? "bookmark" : "check"} filled={state !== "add"} />
                         {state === "added" ? "In your book" : state === "queued" ? "Queued" : "Save reel"}</button>
                     </>) : (
-                      <AddToBookButton url={r.url} title={r.title} state={state} onAdd={onAdd} />)}
+                      <AddToBookButton url={r.url} title={r.title} state={state} onAdd={onAdd} onOpenSaved={() => onOpenSaved(r.url)} />)}
                     {loggedIn && collections.length > 0 && (
                       <label className="reel-collection-pick">Collection
                         <select aria-label={`Collection for ${r.title}`}
@@ -2501,9 +2544,10 @@ function WatchFeed({ query, saved, onOpen, addState, onAdd, loggedIn, me, update
                     aria-label="Next reel" title="Next reel"
                     onClick={() => scrollTo(i + 1)}>
                     <Icon name="chevronDown" /></button>
-                  <button type="button" className="rail-btn" disabled={state !== "add"}
-                    aria-label={state === "added" ? "Saved" : "Save recipe"}
-                    title="Save recipe" onClick={() => onAdd(r.url, r.title)}>
+                  <button type="button" className="rail-btn" disabled={state === "queued"}
+                    aria-label={state === "added" ? `Saved — open ${r.title}` : "Save recipe"}
+                    title={state === "added" ? "Open the saved recipe" : "Save recipe"}
+                    onClick={() => { if (state === "added") onOpenSaved(r.url); else onAdd(r.url, r.title); }}>
                     <Icon name={state === "add" ? "bookmark" : "check"} filled={state !== "add"} /></button>
                   {tab === "saved" && (
                     <button type="button" className="rail-btn" aria-label="Open recipe" title="Open recipe"
@@ -2525,9 +2569,10 @@ type BakeResult = {
   source: string; timeText: string | null; rating: number | null;
   ratingCount: number | null; likes: number | null; recipeId?: number;
 };
-function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interests, onOpen, addState, onAdd }: {
+function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interests, onOpen, addState, onAdd, onOpenSaved }: {
   query: string; onQuery: (q: string) => void; me: Profile; pantry: Set<string>; loggedIn: boolean; recipes: Recipe[]; interests: string[];
   onOpen: (id: number) => void;
+  onOpenSaved: (url: string) => void;
   addState: (url: string | null | undefined) => AddState;
   onAdd: (url: string, title?: string) => void;
 }) {
@@ -2615,7 +2660,8 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
                         <Icon name="book" /> Open recipe</button>
                     : r.sourceUrl && (
                       <AddToBookButton url={r.sourceUrl} title={r.title} compact
-                        label="Save recipe" state={addState(r.sourceUrl)} onAdd={onAdd} />)}
+                        label="Save recipe" state={addState(r.sourceUrl)} onAdd={onAdd}
+                        onOpenSaved={() => onOpenSaved(r.sourceUrl!)} />)}
                   {r.sourceUrl && r.kind !== "saved" && (
                     <a className="text-link" href={r.sourceUrl} target="_blank" rel="noreferrer"
                       onClick={(e) => e.stopPropagation()}>View source <Icon name="external" /></a>)}
@@ -2881,9 +2927,8 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
   const [activeStep, setActiveStep] = useState<number | null>(null);
   const detail = detail0;
   // Grocery list = everything not checked off, in recipe order.
-  const miss = [...new Set(detail
-    .filter((d, i) => !checked.has(ingKey(d, i)))
-    .map((d) => cleanIngredient(d.name)).filter(Boolean))];
+  const miss = groceryLines(detail.filter((d, i) => !checked.has(ingKey(d, i))), scale)
+    .map((line) => metric ? toMetric(line) : line);
   // Special tools/pans this recipe names, checked against the tools
   // in my pantry. Missing ones join the grocery list as their own
   // section — they are things to get, just not groceries.
@@ -2966,7 +3011,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
     setConfirm(null);
   };
   const copyList = () => {
-    const lines = [...miss,
+    const lines = [...miss.map((m) => `- ${m}`),
       ...(loggedIn && tools.missing.length
         ? ["", "Tools to get:", ...tools.missing.map((t) => `- ${t}`)] : [])];
     navigator.clipboard?.writeText(lines.join("\n")).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1600); }).catch(() => {});
@@ -3157,9 +3202,12 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
           <div className={`need-box${miss.length || (loggedIn && tools.missing.length) ? "" : " ok"}`}>
             {miss.length || (loggedIn && tools.missing.length)
               ? <><b>Your grocery list</b>
-                  {miss.length > 0 && <span>{miss.join(", ")}</span>}
-                  {loggedIn && tools.missing.length > 0 && (
-                    <span><b>Tools to get:</b> {tools.missing.join(", ")}</span>)}
+                  {miss.length > 0 && (
+                    <ul className="grocery-list">{miss.map((m) => <li key={m}>{m}</li>)}</ul>)}
+                  {loggedIn && tools.missing.length > 0 && (<>
+                    <b>Tools to get</b>
+                    <ul className="grocery-list">{tools.missing.map((t) => <li key={t}>{t}</li>)}</ul>
+                  </>)}
                   <span className="grocery-actions no-print">
                     <button className="copy-btn" onClick={copyList}>{copied ? "Copied" : "Copy grocery list"}</button>
                     <button className="copy-btn" onClick={() => downloadPdf("grocery-list", `${r.title} — grocery list`, [

@@ -27,7 +27,7 @@
     "dev": "next dev",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test": "node --test lib/ingredients.test.ts lib/recipe-time.test.ts lib/photo-prep.test.ts lib/import-checks.test.ts lib/recipe-text.test.ts lib/step-ingredients.test.ts lib/import-sections.test.ts lib/recipe-tools.test.ts lib/versions.test.ts lib/extractor-recipe.test.ts lib/account.test.ts lib/pantry-tools.test.ts lib/own-recipes.test.ts lib/deep-link-queue.test.ts lib/sync.test.ts"
+    "test": "node --test lib/ingredients.test.ts lib/recipe-time.test.ts lib/photo-prep.test.ts lib/import-checks.test.ts lib/recipe-text.test.ts lib/step-ingredients.test.ts lib/import-sections.test.ts lib/recipe-tools.test.ts lib/versions.test.ts lib/extractor-recipe.test.ts lib/account.test.ts lib/pantry-tools.test.ts lib/own-recipes.test.ts lib/deep-link-queue.test.ts lib/sync.test.ts lib/grocery.test.ts lib/queue-loaded.test.ts"
   },
   "version": "2.0.0"
 }
