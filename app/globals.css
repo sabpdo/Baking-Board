@@ -464,6 +464,7 @@ h1,h2,h3,.stat b,.profile-row .pname,.pick-card h2{font-family:var(--font-serif)
 .timer-clock{display:inline-flex;gap:8px;align-items:center;font-size:1.25rem}
 .timer-x{border:0;background:none;color:#c9a37e;font-size:1rem;cursor:pointer;padding:2px}
 .grocery-actions{display:flex;gap:8px;flex-wrap:wrap}
+.grocery-list{margin:0;padding-left:18px;display:grid;gap:2px}
 
 /* ===== Baking Hub: clean minimalist, NYT Cooking-inspired =====
    Cream paper, charcoal ink, serif headlines, thin rules, whitespace.
@@ -1026,6 +1027,8 @@ button:disabled{cursor:not-allowed;opacity:.45}
 .add-book-btn.compact{padding:8px 15px;font-size:.87rem;box-shadow:none}
 .add-book-btn.state-queued{background:var(--rust-soft);border-color:var(--rust);color:var(--rust);opacity:1}
 .add-book-btn.state-added{background:transparent;border-color:var(--line);color:var(--muted);opacity:1}
+.add-book-btn.saved-open{cursor:pointer;color:var(--rust);border-color:var(--rust)}
+.add-book-btn.saved-open:hover:not(:disabled){background:var(--rust);border-color:var(--rust);color:#fff}
 .segmented{display:inline-flex;gap:4px;padding:4px;border:1px solid var(--line);
   border-radius:999px;background:var(--paper)}
 .segmented button{border:0;padding:8px 18px;font-size:.92rem;color:var(--cocoa)}
