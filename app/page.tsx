@@ -166,7 +166,7 @@ function SafeImage({ src, alt = "", className, label, loading }: {
   /* Card photos are served resized (WebP/AVIF) by the Next image
      optimizer instead of full-size originals; any optimizer failure
      falls back to the original URL before the placeholder. */
-  const optimizable = !useOriginal && /^https?:\/\//.test(src);
+  const optimizable = !useOriginal && /^https?:\/\//.test(src) && !src.includes("instagram.com/p/");
   const opt = (w: number) => `/_next/image?url=${encodeURIComponent(src)}&w=${w}&q=75`;
   if (failedSrc === src) {
     return (
@@ -1156,7 +1156,7 @@ export default function Home() {
       (cat === "All" || r.category === cat) && (!tag || hasFlavor(r, tag)) &&
       matchesTime(r, timeFilter) && (!difficulty || difficultyOf(r) === difficulty) &&
       (!favOnly || me.favs.includes(r.id)) && (!doneOnly || isMade(me, r.id)) &&
-      (!mineOnly || myUploadedIds.has(r.id)) &&
+      (!mineOnly || myUploadedIds.has(r.id) || (view === "techniques" && me.favs.includes(r.id))) &&
       (!query || `${r.title} ${r.groupLabel ?? ""} ${r.creator} ${r.tags.join(" ")} ${r.summary}`.toLowerCase().includes(query)));
     // Versions only for the same exact item (see lib/versions):
     // distinct bakes that share a broad label stay separate cards.
@@ -1256,9 +1256,15 @@ export default function Home() {
   // the current search/category context (see groupCount): tapping
   // "Your uploaded" shows exactly uploadedCount cards, and Made /
   // Favorites keep showing their totals instead of collapsing.
-  const favCount = loggedIn ? groupCount("fav", (r) => me.favs.includes(r.id)) : 0;
-  const madeCount = loggedIn ? groupCount("done", (r) => isMade(me, r.id)) : 0;
-  const uploadedCount = loggedIn ? groupCount("mine", (r) => myUploadedIds.has(r.id)) : 0;
+  // Bar counts = profile counts, same definition everywhere
+  // (Dec 30: they didn't match — bar version-grouped/grid-only,
+  // profile raw). Distinct recipes: made (incl. rated), favorites,
+  // uploaded, whether or not still in the main grid.
+  const favCount = loggedIn ? new Set(me.favs).size : 0;
+  const madeCount = loggedIn ? madeIds(me).length : 0;
+  const uploadedCount = loggedIn ? myUploadedIds.size : 0;
+  const myTechniqueCount = loggedIn
+    ? techniques.filter((r) => myUploadedIds.has(r.id) || me.favs.includes(r.id)).length : 0;
   // Fresh ideas, organized: ranked shelves from favorites / made /
   // ratings / pantry when logged in, theme shelves for guests.
   // Ideas already saved to the book drop out entirely.
@@ -1348,7 +1354,16 @@ export default function Home() {
           ? <BakingIcons variant="hero" />
           : <div className="baking-icons baking-icons-hero" aria-hidden="true" />}
         <div className="hero-inner">
-        <h1>Baking Hub</h1>
+        <h1 className="logo" aria-label="Baking Hub">
+          <svg className="logo-mark" viewBox="0 0 64 64" aria-hidden="true">
+            <circle cx="32" cy="32" r="30" className="logo-badge" />
+            <path className="logo-whisk" d="M32 12c7 6 10 12 10 19a10 10 0 1 1-20 0c0-7 3-13 10-19Z" />
+            <path className="logo-whisk" d="M32 12c3 6 4.5 12 4.5 19a4.5 10 0 1 1-9 0C27.5 24 29 18 32 12Z" />
+            <path className="logo-handle" d="M32 41v11" />
+            <circle cx="47" cy="15" r="4" className="logo-cherry" />
+          </svg>
+          <span className="logo-word">Baking <em>Hub</em></span>
+        </h1>
         <div className="bar hero-search-bar">
           <label className="search hero-search">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
@@ -1424,7 +1439,7 @@ export default function Home() {
             {loggedIn && (<>
             <button className={favOnly ? "on" : ""} aria-pressed={favOnly} onClick={() => setFavOnly(!favOnly)}><HeartIcon filled={favOnly} /> Favorites{view === "recipes" ? <span className="n">{favCount}</span> : null}</button>
             <button className={doneOnly ? "on" : ""} aria-pressed={doneOnly} onClick={() => setDoneOnly(!doneOnly)}><Icon name="check" /> Made{view === "recipes" ? <span className="n">{madeCount}</span> : null}</button>
-            <button className={mineOnly ? "on" : ""} aria-pressed={mineOnly} onClick={() => setMineOnly(!mineOnly)}><Icon name="upload" /> Your uploaded{view === "recipes" ? <span className="n">{uploadedCount}</span> : null}</button>
+            <button className={mineOnly ? "on" : ""} aria-pressed={mineOnly} onClick={() => setMineOnly(!mineOnly)}><Icon name="upload" /> {view === "techniques" ? "My techniques" : "Your uploaded"}<span className="n">{view === "techniques" ? myTechniqueCount : uploadedCount}</span></button>
             </>)}
           </nav>
           <nav aria-label="My kitchen" className="nav-kitchen">
@@ -1580,14 +1595,22 @@ export default function Home() {
         ) : view === "techniques" ? (<>
           <div className="section-head techniques-head">
             <h2>Techniques</h2>
+            <div className="segmented" role="group" aria-label="Whose techniques">
+              <button type="button" aria-pressed={!mineOnly} className={!mineOnly ? "on" : ""}
+                onClick={() => setMineOnly(false)}>Everybody</button>
+              <button type="button" aria-pressed={mineOnly} className={mineOnly ? "on" : ""}
+                onClick={() => loggedIn ? setMineOnly(true) : requireLogin()}>
+                My techniques{loggedIn ? ` (${myTechniqueCount})` : ""}</button>
+            </div>
           </div>
-          <p className="count">{groups.length} technique{groups.length === 1 ? "" : "s"}</p>
+          <p className="count">{groups.length} technique{groups.length === 1 ? "" : "s"}{mineOnly ? " · yours (uploaded or favorited)" : " · everybody"}</p>
           <section className="grid">
             {groups.map((g) => <RecipeCard key={g[0].id} group={g} me={me} pantry={pantry} db={db}
               onOpen={() => openRecipe(g[0].id)}
               onDeleteOwn={loggedIn ? setDeleteCardTarget : undefined} />)}
           </section>
-          {!groups.length && <div className="empty-state"><BakingIcons variant="empty" /><p>No techniques match those filters.</p><button className="btn" onClick={clearFilters}>Clear all filters</button></div>}
+          {!groups.length && <div className="empty-state"><BakingIcons variant="empty" /><p>{mineOnly ? "No techniques of yours yet — favorite or upload one and it shows here." : "No techniques match those filters."}</p><button className="btn" onClick={clearFilters}>Clear all filters</button></div>}
+          {!mineOnly && <TechniqueReels query={q} inBook={inBook} addState={addState} onAdd={addToBook} />}
         </>) : (<>
         <p className="count">{extractedReady ? groups.length : " "} recipe{groups.length === 1 ? "" : "s"}{favOnly ? " · favorites" : ""}{doneOnly ? " · made" : ""}{mineOnly ? " · your uploaded" : ""}</p>
         <section className="grid">
@@ -2260,6 +2283,46 @@ function loadWatchSeen(): Record<string, number> {
       .filter(([, t]) => typeof t === "number" && t > cutoff)) as Record<string, number>;
   } catch { return {}; }
 }
+/** Everybody's technique reels from Watch, in the Techniques tab. */
+function TechniqueReels({ query, inBook, addState, onAdd }: {
+  query: string; inBook: (url: string) => boolean;
+  addState: (url: string | null | undefined) => AddState;
+  onAdd: (url: string, title?: string) => void;
+}) {
+  const [reels, setReels] = useState<DiscoverReel[] | null>(null);
+  useEffect(() => {
+    let live = true;
+    fetch("/api/discover").then((r) => r.json())
+      .then((d) => { if (live) setReels(d.reels ?? []); })
+      .catch(() => { if (live) setReels([]); });
+    return () => { live = false; };
+  }, []);
+  const pool = (reels ?? []).filter((r) => reelThemeOf(r) === "Techniques"
+    && !inBook(r.url)
+    && (!query.trim() || `${r.title} ${r.creator}`.toLowerCase().includes(query.trim().toLowerCase())));
+  if (!pool.length) return null;
+  return (<>
+    <div className="section-head techniques-head"><h2>More techniques from everybody</h2></div>
+    <p className="count">{pool.length} technique reel{pool.length === 1 ? "" : "s"} — save one and it joins your techniques once added</p>
+    <section className="grid">
+      {pool.map((r) => (
+        <article key={r.shortcode} className="card technique-reel-card">
+          <div className="media">
+            <SafeImage src={r.thumbnailUrl ?? `https://www.instagram.com/p/${r.shortcode}/media/?size=l`}
+              className="card-img" label={r.title} loading="lazy" />
+          </div>
+          <p className="eyebrow">Technique reel</p>
+          <h3 className="recipe-title">{r.title}</h3>
+          <p className="meta byline">by {r.creator}</p>
+          {r.caption && <p className="headnote">{r.caption}</p>}
+          <div className="dialog-actions">
+            <a className="btn" href={r.url} target="_blank" rel="noreferrer">Watch</a>
+            <AddToBookButton url={r.url} title={r.title} state={addState(r.url)} onAdd={onAdd} />
+          </div>
+        </article>))}
+    </section>
+  </>);
+}
 function WatchFeed({ query, saved, onOpen, addState, onAdd, onOpenSaved, loggedIn, me, updateMe, onRequireLogin }: {
   query: string; saved: Recipe[]; onOpen: (id: number) => void;
   onOpenSaved: (url: string) => void;
@@ -2691,29 +2754,35 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
   const [links, setLinks] = useState<{ name: string; url: string }[]>([]);
   const [busy, setBusy] = useState(false);
   const [searched, setSearched] = useState("");
+  // Daily rotation + Refresh bumps: picks change every day and on
+  // demand instead of always leading with the same recipe.
+  const [seed, setSeed] = useState(() => new Date().toISOString().slice(0, 10));
 
   const loadSeq = useRef(0);
   const load = async (query: string) => {
     const seq = ++loadSeq.current;
     setBusy(true);
-    const params = new URLSearchParams({ q: query });
+    const params = new URLSearchParams({ q: query, seed });
     // Interests from her book: favorite categories/tags + pantry staples.
     params.set("pantry", [...pantry].slice(0, 30).join(","));
     params.set("favs", me.favs.join(","));
     if (interests.length) params.set("interests", interests.join(","));
     try {
-      const d = await (await fetch(`/api/bake-today?${params}`)).json();
+      const d = await (await fetch(`/api/bake-today?${params}`, { cache: "no-store" })).json();
       if (seq !== loadSeq.current) return; // stale response, newer search wins
       setResults(d.results ?? []); setLinks(d.searchLinks ?? []); setSearched(query);
     } catch { if (seq === loadSeq.current) setResults([]); }
     if (seq === loadSeq.current) setBusy(false);
   };
-  useEffect(() => { const t = setTimeout(() => load(q.trim()), 350); return () => clearTimeout(t); }, [q]); // eslint-disable-line
+  useEffect(() => { const t = setTimeout(() => load(q.trim()), 350); return () => clearTimeout(t); }, [q, seed]); // eslint-disable-line
 
   return (
     <section className="today-panel">
       <div className="section-head today-head">
         <h2>What do you want to bake?</h2>
+        <button type="button" className="btn" disabled={busy}
+          onClick={() => setSeed(`${new Date().toISOString().slice(0, 10)}-${Date.now()}`)}>
+          <Icon name="refresh" /> Show different picks</button>
       </div>
       {loggedIn && (() => {
         const picks = useItUp(recipes, me, 3).filter((x) => x.expiring.length);
@@ -2864,10 +2933,9 @@ function RecipeCard({ group, me, pantry, db, onOpen, onDeleteOwn, priority = fal
       onKeyDown={(e) => { if (e.target !== e.currentTarget) return;
         if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(); } }}>
       <div className={`media${r.embedUrl || r.imageUrl ? "" : " noembed"}`}>
-        {r.imageUrl
-          ? <SafeImage src={r.imageUrl} className="card-img" label={r.title} loading={priority ? "eager" : "lazy"} />
-          : r.embedUrl
-          ? <iframe src={r.embedUrl} title={r.title} loading="lazy" scrolling="no" tabIndex={-1} />
+        {r.imageUrl || igShortcode(r.sourceUrl) || igShortcode(r.embedUrl)
+          ? <SafeImage src={r.imageUrl ?? `https://www.instagram.com/p/${igShortcode(r.sourceUrl) ?? igShortcode(r.embedUrl)}/media/?size=l`}
+              className="card-img" label={r.title} loading={priority ? "eager" : "lazy"} />
           : <span className="media-initial">{r.title.charAt(0)}</span>}
         {/* One badge only: imported recipes carry category "imported",
             which used to stack a second identical badge under it. */}
@@ -5087,6 +5155,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
   };
 
   const doneCount = madeIds(me).length;
+  const favCount = new Set(me.favs).size;
   // Every photo of what I baked: gallery photos plus the photo
   // attached to each review, deduped, tied to its recipe, made date,
   // and rating. Own profile only — this is never shown for others
@@ -5205,20 +5274,20 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
     .sort((a, b) => bakeSort === "rating"
       ? b.stars - a.stars || b.date.localeCompare(a.date)
       : b.date.localeCompare(a.date));
-  const favorites = me.favs
+  const favorites = [...new Set(me.favs)]
     .map((id) => recipes.find((x) => x.id === id) ?? data.recipes.find((x) => x.id === id))
     .filter((r): r is Recipe => Boolean(r));
   // Uploaded = everything I added: direct uploads in my profile plus
   // my extractor-queue imports (which live in the queue, not in
   // me.imported, and used to be missing here with no way to delete).
-  const uploaded = [...(me.imported ?? []),
-      ...recipes.filter((r) => r.extractorId && r.ownerId === me.id
-        && !(me.imported ?? []).some((x) => x.id === r.id))]
+  const uploaded = [...new Map([...(me.imported ?? []),
+      ...recipes.filter((r) => r.extractorId && r.ownerId === me.id)]
     .filter((r) => !(me.deletedImportedIds ?? []).includes(r.id))
+    .map((r) => [r.id, r] as const)).values()]
     .slice().sort((a, b) => b.id - a.id);
   const statLine = [
     `${doneCount} made`,
-    me.favs.length ? `${me.favs.length} favorite${me.favs.length === 1 ? "" : "s"}` : "",
+    favCount ? `${favCount} favorite${favCount === 1 ? "" : "s"}` : "",
     rated.length ? `${avgRating} avg rating (${rated.length})` : "",
     photoCount ? `${photoCount} photo${photoCount === 1 ? "" : "s"}` : "",
     uploaded.length ? `${uploaded.length} uploaded` : "",

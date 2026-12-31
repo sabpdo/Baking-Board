@@ -122,6 +122,18 @@ export async function GET(req: Request) {
   const pantry = new Set((url.searchParams.get("pantry") ?? "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
   const favs = new Set((url.searchParams.get("favs") ?? "").split(",").map(Number).filter(Boolean));
   const qWords = words(q);
+  // Rotation seed: client sends the date (daily rotation) and bumps
+  // it on Refresh. Without it the same top-scored pick (caramelized
+  // banana tiramisu) led every visit, hard refresh included.
+  const seed = (url.searchParams.get("seed") ?? "").slice(0, 40);
+  const jitter = (id: string) => {
+    let h = 2166136261;
+    for (const c of `${seed}:${id}`) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619); }
+    return ((h >>> 0) % 1000) / 1000;
+  };
+  const rotate = <T extends { id: string; score: number }>(pool: T[], n: number) =>
+    q ? pool.slice(0, n)
+      : [...pool].sort((a, b) => (b.score + jitter(b.id) * 14) - (a.score + jitter(a.id) * 14)).slice(0, n);
 
   const saved: Result[] = [...(dataA as any).recipes, ...(dataB as any).recipes]
     .filter((r: any) => !isTechnique(r))
@@ -144,8 +156,8 @@ export async function GET(req: Request) {
       } as Result & { _qm: number };
     })
     .filter((r: any) => !qWords.length || r._qm > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, q ? 8 : 10);
+    .sort((a, b) => b.score - a.score);
+  const savedPicks = rotate(saved, q ? 8 : 10);
 
   const { reels } = await listReels(120).catch(() => ({ reels: [] as any[] }));
   const reelResults: Result[] = reels
@@ -162,18 +174,21 @@ export async function GET(req: Request) {
       } as Result & { _qm: number };
     })
     .filter((r: any) => !qWords.length || r._qm > 0)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, q ? 8 : 8);
+    .sort((a, b) => b.score - a.score);
+  const reelPicks = rotate(reelResults, 8);
 
   const [meal, spoonRes] = await Promise.all([mealDb(q), spoonacular(q)]);
   const spoon = spoonRes.results;
-  const web = [...spoon, ...meal]
+  const webPool = [...spoon, ...meal]
     .map((r) => ({ ...r, score: (r.rating ?? 0) * 2 + Math.min(6, (r.likes ?? 0) / 200) }))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 10);
+    .sort((a, b) => b.score - a.score);
+  const web = rotate(webPool, 10);
 
   const seen = new Set<string>();
-  const results = [...saved, ...reelResults, ...web].filter((r) => {
+  const interleaved: Result[] = [];
+  for (let i = 0; i < Math.max(savedPicks.length, reelPicks.length, web.length); i++)
+    for (const pool of [savedPicks, reelPicks, web]) if (pool[i]) interleaved.push(pool[i]);
+  const results = (q ? [...savedPicks, ...reelPicks, ...web] : interleaved).filter((r) => {
     const k = r.title.toLowerCase();
     if (seen.has(k)) return false;
     seen.add(k); return true;
@@ -191,7 +206,7 @@ export async function GET(req: Request) {
   return NextResponse.json({
     query: q,
     sources: {
-      saved: saved.length, reels: reelResults.length,
+      saved: savedPicks.length, reels: reelPicks.length,
       themealdb: meal.length, spoonacular: spoon.length,
       spoonacularConfigured: Boolean(process.env.SPOONACULAR_API_KEY),
       spoonacularStatus: spoonRes.status,

@@ -47,7 +47,7 @@ export function cleanReel(input: any): DiscoverReel | null {
     embedUrl: `https://www.instagram.com/reel/${shortcode}/embed/`,
     title: title || "Baking reel",
     creator: decodeEntities(String(input.creator ?? "")).trim().slice(0, 80),
-    caption, thumbnailUrl: thumb, videoUrl,
+    caption, thumbnailUrl: thumb ?? `https://www.instagram.com/p/${shortcode}/media/?size=l`, videoUrl,
     searchQuery: decodeEntities(String(input.searchQuery ?? "")).trim().slice(0, 120),
     discoveredAt: null,
   };
@@ -191,7 +191,7 @@ export async function listReels(limit = 240): Promise<{ configured: boolean; ree
     title: decodeEntities(r.title ?? ""),
     creator: decodeEntities(r.creator ?? ""),
     caption: cleanCaption(r.title ?? "", r.caption ?? ""),
-    thumbnailUrl: r.thumbnail_url,
+    thumbnailUrl: r.thumbnail_url ?? `https://www.instagram.com/p/${r.shortcode}/media/?size=l`,
     searchQuery: decodeEntities(r.search_query ?? ""),
     discoveredAt: r.discovered_at,
   }));

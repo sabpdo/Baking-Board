@@ -2968,3 +2968,14 @@ input.field-missing::placeholder,textarea.field-missing::placeholder{color:#b455
 /* Obvious Made button (Dec 30): rating also marks made. */
 .done-btn{min-height:44px;font-weight:800}
 .done-btn.on{background:var(--butter-yellow,#f6d365);border-color:var(--card-ink,#333)}
+
+/* Logo (Dec 30 redesign): whisk badge + wordmark. */
+.logo{display:flex;align-items:center;gap:.28em;margin:0}
+.logo-mark{width:.95em;height:.95em;flex:none;filter:drop-shadow(0 3px 8px rgba(90,50,10,.25))}
+.logo-badge{fill:var(--butter-yellow,#f6c945)}
+.logo-whisk{fill:none;stroke:#5b3a1a;stroke-width:3;stroke-linejoin:round}
+.logo-handle{stroke:#5b3a1a;stroke-width:4.5;stroke-linecap:round}
+.logo-cherry{fill:#c2432e}
+.logo-word{letter-spacing:-.02em}
+.logo-word em{font-style:italic;font-weight:600;color:var(--caramel-dark,#9a5a1e)}
+.hero-compact .logo-mark{width:1.1em;height:1.1em}
