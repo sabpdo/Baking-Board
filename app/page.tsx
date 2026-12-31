@@ -145,6 +145,16 @@ const WELCOME_KEY = "bakingHubWelcomeSeenV1";
 // refresh while the login sheet is up, cleared once queued/already.
 const PENDING_QUEUE_KEY = "bakingHubPendingQueueV1";
 const GUEST: Profile = { id: "guest", name: "Guest", emoji: "", pantry: [], favs: [], done: {}, ratings: {}, photos: {} };
+/** Rating/reviewing a recipe means you made it (Sabrina, Dec 30):
+ *  made = checked off OR rated/reviewed, everywhere — filter,
+ *  counts, badges, profile Bakes. Older ratings saved before
+ *  saveReview also wrote a done date count too. */
+const isMade = (p: Profile, id: number) => Boolean(p.done[id]
+  || (p.ratings[id]?.stars ?? 0) > 0
+  || p.ratings[id]?.review?.trim() || p.ratings[id]?.photo);
+const madeIds = (p: Profile) => [...new Set([
+  ...Object.keys(p.done).map(Number),
+  ...Object.keys(p.ratings).map(Number).filter((id) => isMade(p, id))])];
 /** Recipe/idea photo with a cream drawn placeholder on load failure, so
  *  an expired or blocked image URL never shows a broken-image icon. */
 function SafeImage({ src, alt = "", className, label, loading }: {
@@ -1145,7 +1155,7 @@ export default function Home() {
     const list = base.filter((r) =>
       (cat === "All" || r.category === cat) && (!tag || hasFlavor(r, tag)) &&
       matchesTime(r, timeFilter) && (!difficulty || difficultyOf(r) === difficulty) &&
-      (!favOnly || me.favs.includes(r.id)) && (!doneOnly || me.done[r.id]) &&
+      (!favOnly || me.favs.includes(r.id)) && (!doneOnly || isMade(me, r.id)) &&
       (!mineOnly || myUploadedIds.has(r.id)) &&
       (!query || `${r.title} ${r.groupLabel ?? ""} ${r.creator} ${r.tags.join(" ")} ${r.summary}`.toLowerCase().includes(query)));
     // Versions only for the same exact item (see lib/versions):
@@ -1226,7 +1236,7 @@ export default function Home() {
       if (dimension !== "time" && !matchesTime(r, timeFilter)) continue;
       if (dimension !== "difficulty" && difficulty && difficultyOf(r) !== difficulty) continue;
       if (!personal && favOnly && !me.favs.includes(r.id)) continue;
-      if (!personal && doneOnly && !me.done[r.id]) continue;
+      if (!personal && doneOnly && !isMade(me, r.id)) continue;
       if (!personal && mineOnly && !myUploadedIds.has(r.id)) continue;
       if (query && !`${r.title} ${r.groupLabel ?? ""} ${r.creator} ${r.tags.join(" ")} ${r.summary}`
         .toLowerCase().includes(query)) continue;
@@ -1247,7 +1257,7 @@ export default function Home() {
   // "Your uploaded" shows exactly uploadedCount cards, and Made /
   // Favorites keep showing their totals instead of collapsing.
   const favCount = loggedIn ? groupCount("fav", (r) => me.favs.includes(r.id)) : 0;
-  const madeCount = loggedIn ? groupCount("done", (r) => Boolean(me.done[r.id])) : 0;
+  const madeCount = loggedIn ? groupCount("done", (r) => isMade(me, r.id)) : 0;
   const uploadedCount = loggedIn ? groupCount("mine", (r) => myUploadedIds.has(r.id)) : 0;
   // Fresh ideas, organized: ranked shelves from favorites / made /
   // ratings / pantry when logged in, theme shelves for guests.
@@ -2879,7 +2889,7 @@ function RecipeCard({ group, me, pantry, db, onOpen, onDeleteOwn, priority = fal
         {missingTools.length > 0 && <span className="badge tools-badge"
           title={`Not in your pantry: ${missingTools.join(", ")}`}>
           Needs {missingTools[0]}{missingTools.length > 1 ? ` +${missingTools.length - 1}` : ""}</span>}
-        {me.done[r.id] && <span className="badge done-badge"><Icon name="check" /> Made it</span>}
+        {isMade(me, r.id) && <span className="badge done-badge"><Icon name="check" /> Made it</span>}
         {me.favs.includes(r.id) && <span className="badge fav-badge" aria-label="Favorite"><HeartIcon filled /></span>}
         </span>
         {r.imageUrl && r.sourceUrl && (
@@ -3072,10 +3082,15 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
     saveChecked(next);
   };
   const rating = avgRating(db, r.id);
-  const toggleDone = () => updateMe((p) => {
-    const done = { ...p.done }; if (done[r.id]) delete done[r.id]; else done[r.id] = new Date().toISOString().slice(0, 10);
-    return { ...p, done };
-  });
+  const toggleDone = () => {
+    if (!loggedIn) { onRequireLogin(); return; }
+    updateMe((p) => {
+      const done = { ...p.done };
+      if (done[r.id]) delete done[r.id];
+      else done[r.id] = new Date().toISOString().slice(0, 10);
+      return { ...p, done };
+    });
+  };
   const ownReview = me.ratings[r.id];
   // A review and its bake photo are one unit. Legacy reviews (no photo
   // field) link to that baker's first bake photo for the recipe.
@@ -3213,7 +3228,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
       <h2 className="recipe-title">{r.title}</h2>
       <p className="meta byline">by {r.creator}
         {rating && <span className="stars"> · <Stars value={Math.round(rating.avg)} /> {rating.avg.toFixed(1)} ({rating.n})</span>}
-        {me.done[r.id] && <span className="done-tag"> · made {me.done[r.id]}</span>}</p>
+        {isMade(me, r.id) && <span className="done-tag"> · made{me.done[r.id] ? ` ${me.done[r.id]}` : ""}</span>}</p>
       {r.summary && <p className="headnote">{plainSummary(r.summary)}</p>}
 
       <div className={`recipe-hero${r.embedUrl || r.imageUrl ? "" : " noembed"}`}>
@@ -3243,10 +3258,13 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
       <div className="action-bar no-print">
         <button className="btn btn-primary btn-bake" onClick={() => setBaking(true)}><Icon name="whisk" /> Start baking mode</button>
         <ListenButton recipe={r} />
-        <label className={`done-pill${me.done[r.id] ? " on" : ""}`}>
-          <input type="checkbox" checked={Boolean(me.done[r.id])} onChange={toggleDone} />
-          Made it{me.done[r.id] ? ` (${fmtDate(me.done[r.id])})` : ""}
-        </label>
+        <button type="button" aria-pressed={isMade(me, r.id)}
+          className={`btn done-btn${isMade(me, r.id) ? " on" : ""}`}
+          onClick={toggleDone}>
+          <Icon name="check" /> {isMade(me, r.id)
+            ? `Made${me.done[r.id] ? ` · ${fmtDate(me.done[r.id])}` : ""}`
+            : "I've made this"}
+        </button>
       </div>
 
       <div className="recipe-cols">
@@ -3522,6 +3540,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                     placeholder="https://…" /></label>
               </>)}
             <StarPicker value={draftStars} onChange={setDraftStars} />
+            <p className="auth-note">Saving a rating marks this as made.</p>
             <label className="field-label">Your review
               <textarea value={draftReview} onChange={(e) => setDraftReview(e.target.value)}
                 placeholder="Tweaks, timing, would you bake again?" rows={4} /></label>
@@ -5067,7 +5086,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
     onLogInLocal(p.id);
   };
 
-  const doneCount = Object.keys(me.done).length;
+  const doneCount = madeIds(me).length;
   // Every photo of what I baked: gallery photos plus the photo
   // attached to each review, deduped, tied to its recipe, made date,
   // and rating. Own profile only — this is never shown for others
@@ -5175,12 +5194,12 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
   const [deleteTarget, setDeleteTarget] = useState<Recipe | null>(null);
   const [favOnly, setFavOnly] = useState(false);
   const [showAllBakes, setShowAllBakes] = useState(false);
-  const allBakes = Object.entries(me.done)
-    .map(([id, date]) => ({ id: Number(id), date: String(date).slice(0, 10),
-      recipe: recipes.find((x) => x.id === Number(id))
-        ?? data.recipes.find((x) => x.id === Number(id)) ?? null,
-      stars: me.ratings[Number(id)]?.stars ?? 0,
-      favorite: me.favs.includes(Number(id)) }));
+  const allBakes = madeIds(me)
+    .map((id) => ({ id, date: me.done[id] ? String(me.done[id]).slice(0, 10) : "",
+      recipe: recipes.find((x) => x.id === id)
+        ?? data.recipes.find((x) => x.id === id) ?? null,
+      stars: me.ratings[id]?.stars ?? 0,
+      favorite: me.favs.includes(id) }));
   const bakes = allBakes
     .filter((b) => !favOnly || b.favorite)
     .sort((a, b) => bakeSort === "rating"
@@ -5399,7 +5418,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                         {favorite && <span className="kind-chip kind-fav">Favorite</span>}
                         {stars ? <span className="discover-stars">
                           <Stars value={stars} /></span> : null}
-                        {stars ? ` ${stars} / 5 · ` : ""}{fmtDate(date)}
+                        {stars ? ` ${stars} / 5` : ""}{date ? `${stars ? " · " : ""}${fmtDate(date)}` : ""}
                       </span>
                     </button>
                   ) : (
@@ -5436,7 +5455,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                   <span className="account-bake-title">{recipe.title}</span>
                   <span className="account-bake-meta">
                     {recipe.imported && <span className="kind-chip kind-imported">Imported</span>}
-                    {me.done[recipe.id]
+                    {isMade(me, recipe.id)
                       ? <span className="kind-chip kind-made">Made</span> : "Not made yet"}
                     {me.ratings[recipe.id]?.stars ? ` ${me.ratings[recipe.id].stars} / 5` : ""}
                   </span>
