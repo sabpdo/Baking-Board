@@ -1779,6 +1779,7 @@ function Icon({ name, filled = false }: { name: string; filled?: boolean }) {
       strokeLinecap="round" strokeLinejoin="round">{ICON_PATHS[name]}</svg>);
 }
 
+
 /** Plain one-sentence description for cards: first sentence only,
  *  filler adjectives stripped. Seed summaries are already written this
  *  way; this keeps imported/web/extractor summaries plain too. */
@@ -2050,7 +2051,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
                     : <span className="media-initial">{recipe.title.charAt(0)}</span>}
                   <span className="baker-tile-meta">
                     <strong>{recipe.title}</strong>
-                    {rating?.stars ? <span aria-hidden="true">{"★".repeat(rating.stars)}</span> : null}
+                    {rating?.stars ? <Stars value={rating.stars} /> : null}
                   </span>
                 </button>
                 <button type="button" className="baker-tile-save" onClick={() => saveRecipe(recipe)}
@@ -2069,9 +2070,8 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
                 <button key={recipe.id} type="button" className="baker-review"
                   onClick={() => onOpen(recipe.id)}>
                   <strong>{recipe.title}</strong>
-                  {rating?.stars ? <span className="discover-stars"
-                    aria-label={`${rating.stars} out of 5 stars`}>
-                    {"★".repeat(rating.stars)}{"☆".repeat(5 - rating.stars)}</span> : null}
+                  {rating?.stars ? <span className="discover-stars">
+                    <Stars value={rating.stars} /></span> : null}
                   <span className="discover-review">“{rating!.review.trim()}”</span>
                 </button>))}
             </div>)}
@@ -2127,8 +2127,8 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
                   <span className="feed-owner">
                     {bakerAvatar(owner)} {owner.name} baked</span>
                   <strong>{recipe.title}</strong>
-                  {rating?.stars ? <span className="discover-stars" aria-label={`${rating.stars} out of 5 stars`}>
-                    {"★".repeat(rating.stars)}{"☆".repeat(5 - rating.stars)}</span> : null}
+                  {rating?.stars ? <span className="discover-stars">
+                    <Stars value={rating.stars} /></span> : null}
                   {rating?.review?.trim() && <span className="discover-review">“{rating.review.trim()}”</span>}
                   {photos.length > 1 && <span>{photos.length} bake photos</span>}
                 </span>
@@ -2463,7 +2463,7 @@ function WatchFeed({ query, saved, onOpen, addState, onAdd, onOpenSaved, loggedI
             }}>Delete “{activeCollection.name}”</button>)}
           <form className="collection-new" onSubmit={(e) => { e.preventDefault(); createCollection(); }}>
             <input type="text" value={newCollection} onChange={(e) => setNewCollection(e.target.value)}
-              placeholder="New collection, e.g. Weekend bakes" aria-label="New collection name" />
+              placeholder="New collection" aria-label="New collection name, e.g. Weekend bakes" />
             <button type="submit" className="btn"><Icon name="plus" /> Create</button>
           </form>
           {(me.skippedReels?.length ?? 0) > 0 && tab === "discover" && (
@@ -5397,8 +5397,8 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                         {recipe.imported && <span className="kind-chip kind-imported">Imported</span>}
                         <span className="kind-chip kind-made">Made</span>
                         {favorite && <span className="kind-chip kind-fav">Favorite</span>}
-                        {stars ? <span className="discover-stars" aria-label={`${stars} out of 5 stars`}>
-                          {"★".repeat(stars)}{"☆".repeat(5 - stars)}</span> : null}
+                        {stars ? <span className="discover-stars">
+                          <Stars value={stars} /></span> : null}
                         {stars ? ` ${stars} / 5 · ` : ""}{fmtDate(date)}
                       </span>
                     </button>

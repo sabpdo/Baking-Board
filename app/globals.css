@@ -2936,3 +2936,31 @@ input.field-missing::placeholder,textarea.field-missing::placeholder{color:#b455
 .fresh-subhead h3{margin:0;font-size:1.3rem;font-weight:600}
 .fresh-subhead span{color:var(--muted);font-style:italic;font-family:var(--font-serif),Georgia,serif;font-size:.95rem}
 .idea-card .why{margin:2px 0 0}
+
+/* ===== audit fixes Dec 30, 2026 (mobile + laptop) ===== */
+/* Rating stars are drawn SVG icons everywhere now (no text glyphs). */
+.discover-stars .stars-row{vertical-align:-3px}
+/* Watch kind chips: on laptop there is room to show every kind,
+   including Techniques, instead of hiding the last chips off the
+   right edge of a 560px scroll row. Phones keep the scroll row,
+   with a fade at the right edge so the cut chip reads as scrollable. */
+@media(min-width:900px){
+  .watch-themes{flex-wrap:wrap;overflow-x:visible;width:min(920px,100%);
+    max-width:100%;justify-content:center}
+}
+@media(max-width:899px){
+  .watch-themes{mask-image:linear-gradient(to right,#000 92%,transparent)}
+}
+.collection-bar{width:min(680px,100%)}
+.collection-new{flex:1 1 300px}
+
+/* Watch chips wrap fix, Dec 30 2026: the audit wrap rule widened
+   .watch-themes to 920px, but .watch-wrap capped it at 560px, so
+   chips stacked 4 rows and pushed the reel 45px past a 900px
+   laptop viewport. Widen the wrap on laptop; keep the reel itself
+   at its 560px column, centered. */
+@media(min-width:900px){
+  .watch-wrap{max-width:920px}
+  .watch-feed{max-width:560px;margin-inline:auto}
+  .watch-footnote{max-width:560px;margin-inline:auto}
+}
