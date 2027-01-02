@@ -20,8 +20,8 @@ check("OG meta present", /property="og:title"/.test(homeText));
 check("canonical present", /rel="canonical"/.test(homeText));
 const csp = home.headers.get("content-security-policy") || "";
 check("CSP enforcing", csp.includes("default-src 'self'"));
-check("CSP connect-src tightened",
-  csp.includes("connect-src 'self' https://cdn.jsdelivr.net"));
+check("CSP connect-src tightened (OCR fully self-hosted)",
+  csp.includes("connect-src 'self'") && !csp.includes("jsdelivr"));
 check("CSP report collection kept", csp.includes("report-uri /api/csp-report"));
 check("nosniff", home.headers.get("x-content-type-options") === "nosniff");
 
