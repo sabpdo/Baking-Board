@@ -1,25 +1,50 @@
 import type { Idea, Profile, Recipe } from "./types.ts";
 import { cleanIngredient } from "./ingredients.ts";
+import { canonicalSourceUrl } from "./import-url.ts";
+import { canonicalQueueUrl } from "./deep-link-queue.ts";
 
 /** Personalized Fresh-ideas ranking.
  *
  * Taste signals come from the baker's own book: favorites weigh most,
  * then bakes they made and rated 4-5 stars, then their uploads. Terms
  * are tags, category, creator and distinctive ingredients of those
- * recipes. Pantry items named by an idea boost it (expiring ones most),
- * everyday staples do not. Ideas already in the book are dropped.
+ * recipes. Pantry items named by an idea boost it (expiring-soon ones
+ * most), everyday staples do not. Ideas already in the book — and
+ * duplicate ideas pointing at the same canonical URL — are dropped.
  * Sections partition the list — no idea appears twice — so the feed
  * reads as clear shelves instead of one scrambled grid. Guests (or a
  * baker with no signals yet) get the same ideas grouped by theme.
- */
+ *
+ * Audit item 30: pantry items past their listed date are separate —
+ * never boosted, never "use it before it expires" (it already has),
+ * and shelved under "Check dates first" instead of the top picks.
+ * Every ranked idea carries freshness + source fields for the UI. */
 
 export interface RankedIdea {
   idea: Idea;
   score: number;
   /** Plain-language reason, e.g. "Because you like matcha". */
   why: string | null;
+  /** Non-expired pantry items this idea uses. */
   pantryHits: string[];
   tasteHits: string[];
+  /** Pantry items past their listed date that this idea uses. */
+  expiredPantryHits: string[];
+  /** Pantry hits expiring within 7 days (not yet expired). */
+  expiringPantryHits: string[];
+  freshness: {
+    /** Soonest expiry among pantry hits, in whole days; null when
+     *  no hit carries a date. Negative = already past. */
+    expiresInDays: number | null;
+    expiringSoon: string[];
+    expired: string[];
+  };
+  source: {
+    url: string | null;
+    /** Hostname without www, e.g. "kingarthurbaking.com". */
+    host: string | null;
+    creator: string;
+  };
 }
 export interface IdeaSection { title: string; note: string; items: RankedIdea[] }
 
@@ -31,21 +56,68 @@ const STAPLES = new Set([
 ]);
 const STOP = new Set(["the", "and", "with", "cake", "cookies", "cookie", "bread", "easy", "best", "recipe"]);
 
-const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-const normUrl = (u: string | null | undefined) =>
-  (u ?? "").toLowerCase().replace(/^https?:\/\/(www\.)?/, "").replace(/\/$/, "");
+const norm = (s: string) => s.toLowerCase()
+  .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+  .replace(/[^a-z0-9]+/g, " ").trim();
+
+/** Canonical dedupe key: Instagram shortcodes collapse via the queue
+ *  canonicalizer; everything else loses www/tracking/trailing slash
+ *  and http-vs-https differences. */
+export function ideaUrlKey(u: string | null | undefined): string | null {
+  if (!u) return null;
+  const queued = canonicalQueueUrl(u);
+  return canonicalSourceUrl(queued ?? u) ?? norm(u) ?? null;
+}
+const hostOf = (u: string | null | undefined): string | null => {
+  if (!u) return null;
+  try { return new URL(u).hostname.toLowerCase().replace(/^www\./, ""); }
+  catch { return null; }
+};
 
 function ideaText(i: Idea) {
   return ` ${norm(`${i.title} ${i.summary} ${i.tags.join(" ")} ${i.creator}`)} `;
 }
-const mentions = (text: string, term: string) =>
-  term.length >= 3 && text.includes(` ${term} `) || text.includes(` ${term}s `);
+/** Whole-phrase mention, singular or simple plural. The word set
+ *  gates the substring check so ranking stays near-linear in the
+ *  number of taste terms (audit item 50). */
+const mentions = (text: string, words: Set<string>, term: string) => {
+  if (term.length < 3) return false;
+  const first = term.split(" ")[0];
+  if (!words.has(first) && !words.has(`${first}s`)) return false;
+  return text.includes(` ${term} `) || text.includes(` ${term}s `);
+};
+
+/** Whole days from today (local date) to a yyyy-mm-dd expiry;
+ *  null for missing/invalid dates. Negative = already expired. */
+export function expiryDays(expires: string | undefined, today: Date): number | null {
+  if (!expires) return null;
+  const m = expires.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return null;
+  const exp = Date.UTC(+m[1], +m[2] - 1, +m[3]);
+  const now = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+  return Math.round((exp - now) / 86400000);
+}
 
 export function rankIdeas(
   ideas: Idea[], recipes: Recipe[], me: Profile | null, today = new Date(),
 ): IdeaSection[] {
-  const savedUrls = new Set(recipes.map((r) => normUrl(r.sourceUrl)).filter(Boolean));
-  const pool = ideas.filter((i) => !savedUrls.has(normUrl(i.sourceUrl)));
+  const savedUrls = new Set<string>();
+  for (const r of recipes)
+    for (const u of [r.sourceUrl, r.embedUrl]) {
+      const k = ideaUrlKey(u);
+      if (k) savedUrls.add(k);
+    }
+  // Drop saved ideas and duplicate ideas (same canonical source or
+  // embed URL, tracking params/www/scheme aside); first wins.
+  const seenIdeaUrls = new Set<string>();
+  const pool = ideas.filter((idea) => {
+    const keys = [ideaUrlKey(idea.sourceUrl), ideaUrlKey(idea.embedUrl)]
+      .filter(Boolean) as string[];
+    if (keys.some((k) => savedUrls.has(k) || seenIdeaUrls.has(k)))
+      return false;
+    keys.forEach((k) => seenIdeaUrls.add(k));
+    return true;
+  });
   if (!pool.length) return [];
 
   // ---- taste weights from the baker's own book ----
@@ -57,9 +129,10 @@ export function rankIdeas(
     taste.set(t, Math.min(9, (taste.get(t) ?? 0) + w));
   };
   if (me) {
+    const favs = new Set(me.favs);
     for (const r of recipes) {
       let w = 0;
-      if (me.favs.includes(r.id)) w += 3;
+      if (favs.has(r.id)) w += 3;
       if (me.done[r.id]) w += 2;
       const stars = me.ratings[r.id]?.stars ?? 0;
       if (stars >= 4) w += 2; else if (stars > 0 && stars <= 2) w -= 2;
@@ -75,20 +148,37 @@ export function rankIdeas(
       if (cr) creators.set(cr, (creators.get(cr) ?? 0) + w);
     }
   }
-  const pantry = (me?.pantry ?? []).map(cleanIngredient).filter(Boolean);
-  const expiringSoon = new Set(pantry.filter((ing) => {
-    const exp = me?.pantryMeta?.[ing]?.expires;
-    return exp && (new Date(exp + "T12:00:00").getTime() - today.getTime()) / 86400000 <= 7;
+  const pantry = [...new Set((me?.pantry ?? []).map(cleanIngredient).filter(Boolean))];
+  // pantryMeta is keyed by cleaned name, but tolerate raw keys too.
+  const metaByClean = new Map<string, { expires?: string; quantity?: string }>();
+  for (const [k, v] of Object.entries(me?.pantryMeta ?? {}))
+    metaByClean.set(cleanIngredient(k), v);
+  const daysLeft = new Map<string, number | null>(pantry.map((ing) =>
+    [ing, expiryDays(metaByClean.get(ing)?.expires, today)]));
+  const expired = new Set(pantry.filter((ing) => {
+    const d = daysLeft.get(ing);
+    return d !== null && d !== undefined && d < 0;
   }));
-  const hasSignals = taste.size > 0 || pantry.some((p) => !STAPLES.has(p));
+  const expiringSoon = new Set(pantry.filter((ing) => {
+    const d = daysLeft.get(ing);
+    return d !== null && d !== undefined && d >= 0 && d <= 7;
+  }));
+  const usablePantry = pantry.filter((p) => !expired.has(p));
+  const hasSignals = taste.size > 0
+    || usablePantry.some((p) => !STAPLES.has(p) || expiringSoon.has(p));
+  const tasteEntries = [...taste.entries()];
 
   const ranked: RankedIdea[] = pool.map((idea) => {
     const text = ideaText(idea);
-    const tasteHits = [...taste.entries()]
-      .filter(([term]) => mentions(text, term))
+    const words = new Set(text.trim().split(" ").filter(Boolean));
+    const tasteHits = tasteEntries
+      .filter(([term]) => mentions(text, words, term))
       .sort((a, b) => b[1] - a[1]);
-    const pantryHits = pantry.filter((p) =>
-      (expiringSoon.has(p) || !STAPLES.has(p)) && mentions(text, norm(p)));
+    const pantryHits = usablePantry.filter((p) =>
+      (expiringSoon.has(p) || !STAPLES.has(p)) && mentions(text, words, norm(p)));
+    const expiredPantryHits = pantry.filter((p) =>
+      expired.has(p) && mentions(text, words, norm(p)));
+    const expiringPantryHits = pantryHits.filter((p) => expiringSoon.has(p));
     const creatorW = creators.get(norm(idea.creator)) ?? 0;
     const score =
       tasteHits.slice(0, 4).reduce((s, [, w]) => s + w, 0) +
@@ -96,14 +186,28 @@ export function rankIdeas(
       Math.min(4, creatorW);
     const whyParts: string[] = [];
     if (pantryHits.length)
-      whyParts.push(`Uses your ${pantryHits.slice(0, 2).join(" and ")}${expiringSoon.has(pantryHits[0]) ? " before it expires" : ""}`);
+      whyParts.push(`Uses your ${pantryHits.slice(0, 2).join(" and ")}${expiringPantryHits.length ? " before it expires" : ""}`);
     if (tasteHits.length)
       whyParts.push(`Because you like ${tasteHits.slice(0, 2).map(([t]) => t).join(" and ")}`);
+    if (!whyParts.length && expiredPantryHits.length)
+      whyParts.push(`Uses your ${expiredPantryHits[0]}, past its listed date — check it first`);
     if (!whyParts.length && creatorW > 0) whyParts.push(`More from ${idea.creator}`);
+    const dated = [...pantryHits, ...expiredPantryHits]
+      .map((p) => daysLeft.get(p)).filter((d): d is number => d != null);
     return {
-      idea, score, pantryHits,
+      idea, score, pantryHits, expiredPantryHits, expiringPantryHits,
       tasteHits: tasteHits.map(([t]) => t),
       why: whyParts.join(" · ") || null,
+      freshness: {
+        expiresInDays: dated.length ? Math.min(...dated) : null,
+        expiringSoon: expiringPantryHits,
+        expired: expiredPantryHits,
+      },
+      source: {
+        url: idea.sourceUrl ?? idea.embedUrl ?? null,
+        host: hostOf(idea.sourceUrl ?? idea.embedUrl),
+        creator: idea.creator,
+      },
     };
   }).sort((a, b) => b.score - a.score || a.idea.id - b.idea.id);
 
@@ -111,28 +215,42 @@ export function rankIdeas(
 
   const used = new Set<number>();
   const take = (pred: (r: RankedIdea) => boolean, n: number) => {
-    const out = ranked.filter((r) => !used.has(r.idea.id) && pred(r)).slice(0, n);
-    out.forEach((r) => used.add(r.idea.id));
+    const out: RankedIdea[] = [];
+    for (const r of ranked) {
+      if (out.length >= n) break;
+      if (!used.has(r.idea.id) && pred(r)) { out.push(r); used.add(r.idea.id); }
+    }
     return out;
   };
+  // Larger shelves when the pool allows (was 3/4/4): the feed is the
+  // point of Fresh Ideas, and partitioning still prevents repeats.
+  // Ideas using expired pantry are held out of the top shelves and
+  // shown separately, however strong their taste score.
+  const clean = (r: RankedIdea) => r.expiredPantryHits.length === 0;
   const sections: IdeaSection[] = [];
-  const top = take((r) => r.score > 0, 3);
+  const top = take((r) => clean(r) && r.score > 0, 6);
   if (top.length) sections.push({
     title: "Top picks for you",
     note: "Ranked from your favorites, bakes and pantry",
     items: top,
   });
-  const pantryPicks = take((r) => r.pantryHits.length > 0, 4);
+  const pantryPicks = take((r) => clean(r) && r.pantryHits.length > 0, 8);
   if (pantryPicks.length) sections.push({
     title: "Uses what's in your pantry",
     note: "Ingredients you already have on hand",
     items: pantryPicks,
   });
-  const likeYours = take((r) => r.tasteHits.length > 0, 4);
+  const likeYours = take((r) => clean(r) && r.tasteHits.length > 0, 8);
   if (likeYours.length) sections.push({
     title: "More like your favorites",
     note: "Flavors and bakes close to ones you loved",
     items: likeYours,
+  });
+  const expiredPicks = take((r) => r.expiredPantryHits.length > 0, 8);
+  if (expiredPicks.length) sections.push({
+    title: "Check dates first",
+    note: "These use pantry items past their listed date — only bake if they're still good",
+    items: expiredPicks,
   });
   // The rest is exploration: rotate daily so it feels fresh without
   // reshuffling on every load.

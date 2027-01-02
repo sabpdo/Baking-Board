@@ -3,6 +3,12 @@ import { listReels } from "@/lib/discover";
 import dataA from "@/public/data-a.json";
 import dataB from "@/public/data-b.json";
 import { decodeEntities, decodeEntitiesDeep } from "@/lib/import-sections";
+import { sessionBaker } from "@/lib/auth";
+import { tooManyRequests } from "@/lib/api-guard";
+import { rateLimit } from "@/lib/rate-limit";
+import { safeHttpsUrl } from "@/lib/validate";
+import { bakeTodayCacheKey, createResultCache } from "@/lib/result-cache";
+const bakeCache = createResultCache<any>({ ttlMs: 5 * 60_000, maxEntries: 64 });
 
 export const dynamic = "force-dynamic";
 
@@ -77,8 +83,8 @@ async function mealDb(q: string): Promise<Result[]> {
           creator: m.strArea ? `${m.strArea} · TheMealDB` : "TheMealDB",
           summary: `${m.strMeal}.`,
           tags: String(m.strTags ?? "").split(",").map((t: string) => t.trim()).filter(Boolean).slice(0, 4),
-          imageUrl: m.strMealThumb ?? null,
-          sourceUrl: m.strSource || `https://www.themealdb.com/meal/${m.idMeal}`,
+          imageUrl: safeHttpsUrl(m.strMealThumb),
+          sourceUrl: safeHttpsUrl(m.strSource) || `https://www.themealdb.com/meal/${m.idMeal}`,
           source: "TheMealDB", timeText: null, rating: null, ratingCount: null, likes: null, score: 0,
         });
       }
@@ -104,7 +110,7 @@ async function spoonacular(q: string): Promise<{ results: Result[]; status: "off
       creator: r.sourceName ?? "Spoonacular",
       summary: `${r.title}.`,
       tags: [...(r.dishTypes ?? []), ...(r.diets ?? [])].slice(0, 4),
-      imageUrl: r.image ?? null, sourceUrl: r.sourceUrl ?? null,
+      imageUrl: safeHttpsUrl(r.image), sourceUrl: safeHttpsUrl(r.sourceUrl),
       source: "Spoonacular",
       timeText: r.readyInMinutes ? `${r.readyInMinutes} min total` : null,
       rating: typeof r.spoonacularScore === "number" ? Math.round(r.spoonacularScore) / 20 : null,
@@ -116,16 +122,28 @@ async function spoonacular(q: string): Promise<{ results: Result[]; status: "off
 }
 
 export async function GET(req: Request) {
+  // Rate limited per IP (it fans out to external recipe APIs);
+  // Spoonacular is paid, so it only runs for a logged-in baker —
+  // guests still get saved/reel/TheMealDB picks.
+  const limit = await rateLimit(req, {
+    bucket: "bake-today:ip", limit: 120, windowSeconds: 3600,
+  });
+  if (limit.limited) return tooManyRequests(limit);
+  const me = await sessionBaker(req).catch(() => null);
   const url = new URL(req.url);
   const q = (url.searchParams.get("q") ?? "").trim().slice(0, 120);
   const interests = (url.searchParams.get("interests") ?? "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean).slice(0, 12);
-  const pantry = new Set((url.searchParams.get("pantry") ?? "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
-  const favs = new Set((url.searchParams.get("favs") ?? "").split(",").map(Number).filter(Boolean));
+  const pantry = new Set((url.searchParams.get("pantry") ?? "").slice(0, 2000).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean).slice(0, 200));
+  const favs = new Set((url.searchParams.get("favs") ?? "").slice(0, 4000).split(",").map(Number).filter(Boolean).slice(0, 500));
   const qWords = words(q);
   // Rotation seed: client sends the date (daily rotation) and bumps
   // it on Refresh. Without it the same top-scored pick (caramelized
   // banana tiramisu) led every visit, hard refresh included.
   const seed = (url.searchParams.get("seed") ?? "").slice(0, 40);
+  const cacheKey = bakeTodayCacheKey({ q, interests, pantry: [...pantry], favs: [...favs], seed })
+    + (me ? ":member" : ":guest");
+  const hit = bakeCache.get(cacheKey);
+  if (hit) return NextResponse.json(hit);
   const jitter = (id: string) => {
     let h = 2166136261;
     for (const c of `${seed}:${id}`) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619); }
@@ -177,7 +195,7 @@ export async function GET(req: Request) {
     .sort((a, b) => b.score - a.score);
   const reelPicks = rotate(reelResults, 8);
 
-  const [meal, spoonRes] = await Promise.all([mealDb(q), spoonacular(q)]);
+  const [meal, spoonRes] = await Promise.all([mealDb(q), me ? spoonacular(q) : Promise.resolve({ results: [] as Result[], status: "off" as const })]);
   const spoon = spoonRes.results;
   const webPool = [...spoon, ...meal]
     .map((r) => ({ ...r, score: (r.rating ?? 0) * 2 + Math.min(6, (r.likes ?? 0) / 200) }))
@@ -203,14 +221,16 @@ export async function GET(req: Request) {
     { name: "NYT Cooking", url: `https://cooking.nytimes.com/search?q=${enc}` },
   ];
 
-  return NextResponse.json({
+  const payload = {
     query: q,
     sources: {
       saved: savedPicks.length, reels: reelPicks.length,
       themealdb: meal.length, spoonacular: spoon.length,
-      spoonacularConfigured: Boolean(process.env.SPOONACULAR_API_KEY),
+      spoonacularConfigured: Boolean(process.env.SPOONACULAR_API_KEY) && Boolean(me),
       spoonacularStatus: spoonRes.status,
     },
     results: decodeEntitiesDeep(results), searchLinks,
-  });
+  };
+  bakeCache.set(cacheKey, payload);
+  return NextResponse.json(payload);
 }

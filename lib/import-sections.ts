@@ -15,12 +15,65 @@
  *  heading it sits under. If most ingredients don't match the page
  *  text, the flat list is returned untouched rather than guessed. */
 
+import { parseComponentHeading, splitHeadingPrefix } from "./component-heading.ts";
+
 const clean = (v: unknown) => decodeEntities(String(v ?? "")).replace(/\s+/g, " ").trim();
+
+/** Split one JSON-LD instruction string into steps, conservatively
+ *  (audit item 46): only explicit structure splits — line breaks,
+ *  numbered/bulleted markers, and component heading lines. A plain
+ *  paragraph stays one step; sentences are never split on periods
+ *  (abbreviations and temperatures make that guesswork). Heading
+ *  lines prefix their first step, matching HowToSection handling,
+ *  and a trailing heading with no step after it is preserved as its
+ *  own line rather than dropped. */
+export function splitInstructionString(raw: string): string[] {
+  const text = decodeEntities(raw).replace(/\r\n?/g, "\n").trim();
+  if (!text) return [];
+  // Inline numbered list in one paragraph: "1. Mix. 2. Bake." Split
+  // only on a full ascending sequence starting at 1.
+  if (!text.includes("\n")) {
+    const markers = [...text.matchAll(/(?:^|\s)(\d{1,2})[.)]\s+/g)];
+    const ascending = markers.length >= 2
+      && markers.every((m, i) => Number(m[1]) === i + 1);
+    if (ascending) {
+      const parts: string[] = [];
+      markers.forEach((m, i) => {
+        const start = (m.index ?? 0) + m[0].length;
+        const end = i + 1 < markers.length ? markers[i + 1].index : text.length;
+        const part = clean(text.slice(start, end));
+        if (part) parts.push(part);
+      });
+      if (parts.length >= 2) return parts;
+    }
+    return [clean(text)];
+  }
+  const out: string[] = [];
+  let pendingLabel: string | null = null;
+  for (const rawLine of text.split("\n")) {
+    const line = clean(rawLine.replace(/^\s*(?:\d{1,2}[.)]|[-•*])\s+/, ""));
+    if (!line) continue;
+    const heading = parseComponentHeading(line, { allowDecoratedBare: true });
+    // A heading line is short and is not itself an instruction; a
+    // long line that merely starts "For the frosting, beat…" is a step.
+    if (heading && line.split(/\s+/).length <= 7) {
+      if (pendingLabel) out.push(pendingLabel); // unmatched: preserve
+      pendingLabel = heading.label;
+      continue;
+    }
+    out.push(pendingLabel
+      ? `${pendingLabel}: ${line.charAt(0).toLowerCase()}${line.slice(1)}`
+      : line);
+    pendingLabel = null;
+  }
+  if (pendingLabel) out.push(pendingLabel); // trailing heading preserved
+  return out;
+}
 
 /** Flatten recipeInstructions, segmenting HowToSections. */
 export function methodFromInstructions(v: unknown): string[] {
   if (!v) return [];
-  if (typeof v === "string") return v.trim() ? [clean(v)] : [];
+  if (typeof v === "string") return splitInstructionString(v);
   if (Array.isArray(v)) return v.flatMap(methodFromInstructions);
   if (typeof v !== "object") return [];
   const o = v as Record<string, unknown>;
@@ -28,7 +81,13 @@ export function methodFromInstructions(v: unknown): string[] {
   if (steps !== undefined) {
     const inner = methodFromInstructions(steps);
     const name = clean(o.name).replace(/:$/, "");
-    if (!name || !inner.length) return inner;
+    if (!name) return inner;
+    if (!inner.length) {
+      // Unmatched heading (section with no steps): preserve it as a
+      // heading line instead of dropping the component entirely.
+      const heading = parseComponentHeading(name, { allowDecoratedBare: true });
+      return heading ? [heading.label] : [name];
+    }
     // Section heading prefixes its first step: "For the Earl Grey
     // Cake: preheat the oven…" — segmented, never a step of its own.
     // Bare component names ("Sponge", "Whipped Cream") get the
@@ -41,8 +100,8 @@ export function methodFromInstructions(v: unknown): string[] {
     return [`${label}: ${first.charAt(0).toLowerCase()}${first.slice(1)}`,
       ...inner.slice(1)];
   }
-  const text = clean(o.text ?? o.name);
-  return text ? [text] : [];
+  const text = typeof o.text === "string" ? o.text : clean(o.name);
+  return text ? splitInstructionString(text) : [];
 }
 
 /** Names of the method's HowToSections, for ingredient matching. */
@@ -77,14 +136,20 @@ const isHeading = (line: string, known: Set<string>) => {
   if (/^for (the|a|an)\b/i.test(t) && t.split(/\s+/).length <= 7) return t;
   if (/^(to serve|for serving|to assemble|assembling\b.*)$/i.test(t)
       && t.split(/\s+/).length <= 7) return t;
+  // Shared parser: bare common components ("Cake", "Frosting",
+  // "Whipped Cream") and "Make the dough" headings, even when the
+  // method named no matching section.
+  const shared = parseComponentHeading(t);
+  if (shared) return shared.label;
   return null;
 };
 
 /** Tag flat JSON-LD ingredients with the subsection heading each one
  *  sits under in the page text: "1 cup flour (for the cake)". The
  *  parenthetical is what the ingredient list groups by. Returns the
- *  original list unless at least two subsections were found and at
- *  least 80% of ingredients matched the page in order. */
+ *  original list unless at least one subsection was found (a single
+ *  component still gets its box) and at least 80% of ingredients
+ *  matched the page in order. */
 export function segmentIngredients(
   lines: string[], ingredients: string[], knownSections: string[] = [],
 ): string[] {
@@ -111,7 +176,7 @@ export function segmentIngredients(
     // between Sponge and Whipped Cream): short title-case line
     // directly followed by an amount line, only once the card has
     // already shown a known section heading.
-    if (!head && heading && known.size
+    if (!head && heading
         && line.split(/\s+/).length <= 4 && line.length <= 40
         && /^[A-Z][\p{L}\s&'-]*$/u.test(line)
         && /^[\d½⅓⅔¼¾⅛]/.test(cleanLines[i + 1] ?? ""))
@@ -143,7 +208,7 @@ export function segmentIngredients(
   }
   const matched = next;
   const distinct = new Set(assigned.filter(Boolean));
-  if (matched < Math.ceil(ingredients.length * 0.8) || distinct.size < 2)
+  if (matched < Math.ceil(ingredients.length * 0.8) || distinct.size < 1)
     return ingredients;
   return ingredients.map((ing, i) => {
     const h = assigned[i];
@@ -162,40 +227,61 @@ export function segmentIngredients(
 
 /** A method step's component heading, when extraction prefixed one:
  *  "For the Earl Grey Cake: preheat…" -> { label: "For the Earl Grey
- *  Cake", text: "preheat…" }; "Assembling the Cake: cut…" and
- *  "Make the frosting: beat…" likewise. Plain steps return null. */
+ *  Cake", text: "preheat…" }; "Assembling the Cake: cut…", "Make the
+ *  frosting: beat…" and bare "Frosting: beat…" likewise (shared
+ *  parser, audit item 25). Plain steps return null — "Bake: 25
+ *  minutes" is not a component. A standalone heading line returns
+ *  its label with empty text so grouping can preserve it. */
 export function methodHeading(step: string):
   { label: string; text: string } | null {
-  const m = step.match(
-    /^(For the [^:]{2,60}|Assembling(?:(?: the)? [^:]{2,50})?|Assembly|To (?:make|prepare) the [^:]{2,60}|To (?:assemble|finish)(?:(?: the)? [^:]{2,50})?|(?:Make|Prepare) the [^:]{2,60}|Finish(?:ing)?(?:(?: the)? [^:]{2,50})?):\s+/i);
-  if (!m) return null;
-  const label = m[1].trim();
-  // "Make the frosting" / "To make the cake" read as a component box
-  // titled like the ingredient boxes; assembly/finishing keep the
-  // source's own heading.
-  const shown = /^(?:to )?(?:make|prepare) the /i.test(label)
-    ? `For the ${label.replace(/^(?:to )?(?:make|prepare) the /i, "")}`
-    : label;
-  const rest = step.slice(m[0].length);
-  return { label: shown,
-    text: rest.charAt(0).toUpperCase() + rest.slice(1) };
+  const split = splitHeadingPrefix(step);
+  if (split)
+    return { label: split.heading.label,
+      text: split.text.charAt(0).toUpperCase() + split.text.slice(1) };
+  const alone = parseComponentHeading(step, { allowDecoratedBare: true });
+  if (alone && step.trim().split(/\s+/).length <= 7)
+    return { label: alone.label, text: "" };
+  return null;
 }
 
 /** Group method steps into component boxes. A headed step starts a
- *  new box; unheaded steps continue the current one. Row indexes are
- *  global so step numbering runs 1..N across boxes. */
+ *  new box; unheaded steps continue the current one. A standalone
+ *  heading (including a trailing/unmatched one) starts its box so
+ *  the component is preserved instead of dropped; following steps
+ *  land in it, and an unmatched heading stays as a visible row. Row indexes are global so step
+ *  numbering runs 1..N across boxes. A single component still gets
+ *  its one labelled box. */
 export function groupMethodSteps(steps: string[]):
   { label: string | null; rows: { text: string; raw: string; i: number }[] }[] {
   const groups: { label: string | null;
     rows: { text: string; raw: string; i: number }[] }[] = [];
+  let pendingHeading: { text: string; raw: string; i: number } | null = null;
+  const flushPending = () => {
+    // Unmatched/trailing heading: keep it as a visible row in its
+    // box (never an empty group — renderers read rows[0]).
+    const last = groups[groups.length - 1];
+    if (pendingHeading && last && !last.rows.length)
+      last.rows.push(pendingHeading);
+    pendingHeading = null;
+  };
   steps.forEach((raw, i) => {
     const head = methodHeading(raw);
     const last = groups[groups.length - 1];
+    if (head && !head.text) {
+      // Standalone heading: open its box (unless already in it).
+      flushPending();
+      if (!last || last.label !== head.label)
+        groups.push({ label: head.label, rows: [] });
+      pendingHeading = { text: head.label, raw, i };
+      return;
+    }
+    pendingHeading = null;
     const label = head ? head.label : last?.label ?? null;
     const row = { text: head ? head.text : raw, raw, i };
     if (last && last.label === label) last.rows.push(row);
     else groups.push({ label, rows: [row] });
   });
+  flushPending();
   return groups;
 }
 
@@ -309,17 +395,22 @@ export function decodeEntitiesDeep<T>(value: T): T {
 }
 
 /** schema.org duration -> labelled card time. Handles full ISO
- *  durations ("P0Y0M0DT2H10M0.000S" from Food Network). Total stays
- *  total; cook-only is bake, prep-only is prep. Never guessed. */
+ *  durations ("P0Y0M0DT2H10M0.000S" from Food Network), including
+ *  ISO weeks ("P2W" = 14 days, "P1W2D"). The label is preserved as
+ *  given: cookTime is "cook", never relabelled "bake" (audit item
+ *  46) — a stovetop custard does not bake. Never guessed. */
 export function labelledDuration(
-  value: unknown, label: "total" | "bake" | "prep"): string | null {
+  value: unknown, label: "total" | "bake" | "cook" | "prep"): string | null {
   const raw = String(value ?? "").trim();
   if (!raw) return null;
   const iso = raw.match(
     /^P(?:(\d+(?:\.\d+)?)Y)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)W)?(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$/i);
   if (iso && iso.slice(1).some(Boolean)) {
     const mins = Math.round(
-      parseFloat(iso[4] ?? "0") * 24 * 60
+      parseFloat(iso[1] ?? "0") * 365 * 24 * 60
+      + parseFloat(iso[2] ?? "0") * 30 * 24 * 60
+      + parseFloat(iso[3] ?? "0") * 7 * 24 * 60
+      + parseFloat(iso[4] ?? "0") * 24 * 60
       + parseFloat(iso[5] ?? "0") * 60
       + parseFloat(iso[6] ?? "0")
       + parseFloat(iso[7] ?? "0") / 60);
@@ -332,4 +423,17 @@ export function labelledDuration(
     return `${duration} ${label}`;
   }
   return /\b(total|bake|baking|cook|prep)\b/i.test(raw) ? raw : `${raw} ${label}`;
+}
+
+/** Card time from a JSON-LD recipe's duration fields, labels intact:
+ *  totalTime wins, then cookTime as "cook" (not "bake"), then
+ *  prepTime. Import route should call this instead of chaining
+ *  labelledDuration(..., "bake") for cookTime. */
+export function recipeTimeText(ld: {
+  totalTime?: unknown; cookTime?: unknown; prepTime?: unknown;
+} | null | undefined): string | null {
+  if (!ld) return null;
+  return labelledDuration(ld.totalTime, "total")
+    ?? labelledDuration(ld.cookTime, "cook")
+    ?? labelledDuration(ld.prepTime, "prep");
 }

@@ -41,6 +41,76 @@ import { ackMatches, applyPhotoReplacements, chunkItems, countsMatch,
   pendingKey, profileBackup, retryDelayMs, scanPending,
   splitProfile, type PhotoReplacement } from "@/lib/sync";
 
+/* ---- shared frontend guards (audit: https-only links/photos,
+   plain API errors, truncation warnings) ---- */
+/** Only https links are rendered as hrefs. Anything else (http,
+ *  javascript:, data:, protocol-relative) becomes no link at all. */
+const safeHttps = (u: string | null | undefined): string | null => {
+  if (!u) return null;
+  try { const url = new URL(u); return url.protocol === "https:" ? url.toString() : null; }
+  catch { return null; }
+};
+/** Photos: https, same-origin paths, blob previews, and the data-URL
+ *  bake/profile photos this app itself stores. Nothing else renders. */
+const safePhoto = (u: string | null | undefined): string | null => {
+  if (!u) return null;
+  if (/^data:image\/(png|jpe?g|webp|gif);/i.test(u)) return u;
+  if (u.startsWith("blob:")) return u;
+  if (u.startsWith("/") && !u.startsWith("//")) return u;
+  return safeHttps(u);
+};
+/** Plain words for the statuses the backend now returns: paid APIs
+ *  need login (401), a save can conflict (409), and rate limits are
+ *  a wait, not a failure (429). Server text is only a fallback. */
+const apiMsg = (status: number, d: any, fallback: string): string =>
+  status === 401 ? "Log in to do that — your draft and recipes stay as they are."
+  : status === 409 ? "That changed somewhere else first. Refresh, check it, then try again."
+  : status === 429 ? "Too many tries just now — wait a minute, then try again."
+  : (typeof d?.error === "string" && d.error.trim() ? d.error : fallback);
+/** Warnings the extractor/import APIs may attach (truncation, unread
+ *  bits). Shown plainly; never silently dropped. */
+const warningsOf = (d: any): string[] => {
+  const raw = [...(Array.isArray(d?.warnings) ? d.warnings : []),
+    ...(Array.isArray(d?.recipe?.warnings) ? d.recipe.warnings : [])];
+  const out = raw.filter((w: unknown) => typeof w === "string" && w.trim())
+    .map((w: string) => w.trim());
+  if (d?.truncated || d?.recipe?.truncated)
+    out.unshift("Part of the source was cut off before it could be read — check the end of the ingredients and method against the original.");
+  return [...new Set(out)];
+};
+const queueAge = (iso: string | null | undefined): string => {
+  if (!iso) return "";
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return "";
+  const mins = Math.max(0, Math.round((Date.now() - t) / 60000));
+  if (mins < 1) return "queued just now";
+  if (mins < 60) return `queued ${mins} min ago`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 24) return `queued ${hrs} hr ago`;
+  const days = Math.round(hrs / 24);
+  return `queued ${days} day${days === 1 ? "" : "s"} ago`;
+};
+/** /api/state may paginate profiles (nextCursor/hasMore). Follow it
+ *  (bounded) and hand callers one merged payload, same shape as before. */
+async function fetchAllState(): Promise<any> {
+  let url = "/api/state";
+  let merged: any = null;
+  for (let page = 0; page < 6; page++) {
+    const d = await (await fetch(url, { cache: "no-store" })).json().catch(() => null);
+    if (!d) return merged;
+    if (!merged) merged = { ...d, profiles: [...(d.profiles ?? [])] };
+    else {
+      const seen = new Set(merged.profiles.map((x: Profile) => x.id));
+      for (const prof of d.profiles ?? []) if (!seen.has(prof.id)) merged.profiles.push(prof);
+      if (d.me && !merged.me) merged.me = d.me;
+    }
+    const cursor = d.nextCursor ?? d.cursor ?? null;
+    if (!cursor || d.hasMore === false) break;
+    url = `/api/state?cursor=${encodeURIComponent(String(cursor))}`;
+  }
+  return merged;
+}
+
 /** Download a portable JSON backup of my profile (bakes, favorites,
  *  ratings, photos, uploads). The escape hatch if sync ever breaks:
  *  nothing here depends on the server answering. */
@@ -166,9 +236,11 @@ function SafeImage({ src, alt = "", className, label, loading }: {
   /* Card photos are served resized (WebP/AVIF) by the Next image
      optimizer instead of full-size originals; any optimizer failure
      falls back to the original URL before the placeholder. */
-  const optimizable = !useOriginal && /^https?:\/\//.test(src) && !src.includes("instagram.com/p/");
-  const opt = (w: number) => `/_next/image?url=${encodeURIComponent(src)}&w=${w}&q=75`;
-  if (failedSrc === src) {
+  const safeSrc = safePhoto(src);
+  const optimizable = !useOriginal && Boolean(safeSrc) && /^https:\/\//.test(safeSrc!)
+    && !safeSrc!.includes("instagram.com/p/");
+  const opt = (w: number) => `/_next/image?url=${encodeURIComponent(safeSrc!)}&w=${w}&q=75`;
+  if (!safeSrc || failedSrc === src) {
     return (
       <span className={`img-fallback${className ? ` ${className}` : ""}`}
         role="img" aria-label={alt || label || "Recipe photo unavailable"}>
@@ -184,7 +256,7 @@ function SafeImage({ src, alt = "", className, label, loading }: {
   }
   return (
     /* eslint-disable-next-line @next/next/no-img-element */
-    <img src={optimizable ? opt(640) : src}
+    <img src={optimizable ? opt(640) : safeSrc!}
       srcSet={optimizable ? `${opt(384)} 384w, ${opt(640)} 640w, ${opt(828)} 828w` : undefined}
       sizes={optimizable ? "(max-width: 700px) 50vw, 420px" : undefined}
       alt={alt} className={className} loading={loading ?? "lazy"} decoding="async"
@@ -375,6 +447,9 @@ export default function Home() {
   const { openManualTimer } = useTimers();
   const [data, setData] = useState<BoardData | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [loadSlow, setLoadSlow] = useState(false);
+  const [returning, setReturning] = useState(false);
+  const [viewAnnounce, setViewAnnounce] = useState("");
   const [db, setDb] = useState<ProfileDB | null>(null);
   const [q, setQ] = useState(""); const [cat, setCat] = useState("All");
   const [tag, setTag] = useState(""); const [favOnly, setFavOnly] = useState(false);
@@ -488,10 +563,19 @@ export default function Home() {
   }, [view]);
 
   useEffect(() => {
+    const t = setTimeout(() => setLoadSlow(true), 8000);
+    try {
+      // Compact hero after the first visit (welcome seen / visited).
+      setReturning(Boolean(localStorage.getItem(WELCOME_KEY)
+        || localStorage.getItem("bakingHubVisitedV1")));
+      localStorage.setItem("bakingHubVisitedV1", "1");
+    } catch { /* storage unavailable: full hero */ }
+    return () => clearTimeout(t);
+  }, []);
+  useEffect(() => {
     /* Start the account-state request alongside the recipe data instead
        of after it: the merge below is unchanged, only the waterfall goes. */
-    const stateP = fetch("/api/state", { cache: "no-store" })
-      .then((r) => r.json()).catch(() => null);
+    const stateP = fetchAllState().catch(() => null);
     Promise.all(["/data-a.json", "/data-b.json"].map((u) => fetch(u).then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })))
       .then(([a, b]) => {
         const d: BoardData = { recipes: [...a.recipes, ...b.recipes], ideas: b.ideas, pantry: b.pantry };
@@ -593,7 +677,7 @@ export default function Home() {
     if (queueToastTimerRef.current) clearTimeout(queueToastTimerRef.current);
     // Retry stays until tapped/dismissed; the rest fade on their own.
     if (action !== "retry")
-      queueToastTimerRef.current = setTimeout(() => setQueueToast(null), 8000);
+      queueToastTimerRef.current = setTimeout(() => setQueueToast(null), action ? 14000 : 9000);
   };
   const clearPendingQueue = () => {
     setPendingQueue(null);
@@ -644,7 +728,7 @@ export default function Home() {
         return;
       }
       if (!res.ok) {
-        showQueueToast(d.error ?? "Could not queue that link — try again.", "retry");
+        showQueueToast(apiMsg(res.status, d, "Could not queue that link — try again."), "retry");
         return;
       }
       if (d.duplicate) {
@@ -782,7 +866,7 @@ export default function Home() {
       // with this tab's edits (tombstones respected in mergeProfile),
       // then the effect re-saves the union. The richer tab wins;
       // nothing downgrades to the poorer copy.
-      const s = await (await fetch("/api/state", { cache: "no-store" })).json();
+      const s = await fetchAllState();
       const serverMine = (s.profiles as Profile[] | undefined)?.find((sp) => sp.id === meId);
       if (serverMine) {
         syncedRef.current = JSON.stringify(serverMine);
@@ -901,7 +985,7 @@ export default function Home() {
       // bakers' new reviews/photos show up without a reload.
       if (l && !cleanMine()) return;
       try {
-        const s = await (await fetch("/api/state", { cache: "no-store" })).json();
+        const s = await fetchAllState();
         if (!s.configured || !s.profiles?.length) return;
         if (l && s.me?.id !== id) return;
         const serverMine = l
@@ -1016,7 +1100,7 @@ export default function Home() {
     try { localStorage.setItem(SESSION_KEY, id); } catch { /* noop */ }
     setDb((prev) => prev && ({ ...prev, activeId: id }));
     try {
-      const s = await (await fetch("/api/state", { cache: "no-store" })).json();
+      const s = await fetchAllState();
       if (s.configured && s.profiles?.length) {
         const serverMine = (s.profiles as Profile[]).find((sp) => sp.id === id);
         syncedRef.current = serverMine ? JSON.stringify(serverMine) : null;
@@ -1187,7 +1271,7 @@ export default function Home() {
   }, [splitNoteKey]);
 
   const queueToastEl = queueToast && (
-    <div className="queue-toast" role="status">
+    <div className="queue-toast" role={/could not|failed|unavailable|too many|log in to/i.test(queueToast.msg) ? "alert" : "status"}>
       <span>{queueToast.msg}</span>
       {queueToast.action === "login" &&
         <button type="button" onClick={() => setSheet("profile")}>Log in</button>}
@@ -1201,13 +1285,40 @@ export default function Home() {
       <button type="button" aria-label="Dismiss" onClick={dismissQueueToast}>×</button>
     </div>);
   if (!data || !db || !me) return (<>
-    {loadFailed ? (
-      <div className="empty-state" role="alert">
-        <BakingIcons variant="empty" />
-        <p>Your recipes could not load. Check your connection and try again.</p>
-        <button className="btn btn-primary" onClick={() => window.location.reload()}>Try again</button>
+    {/* Loading shell, not a gate: the page shape (title, search,
+        tabs, card skeletons) is here from the first paint, with a
+        plain Retry if it takes too long or fails. */}
+    <header className="hero hero-compact">
+      <div className="hero-inner">
+        <h1 className="logo" aria-label="Baking Hub"><span className="logo-word">Baking <em>Hub</em></span></h1>
+        <div className="bar hero-search-bar" aria-hidden="true">
+          <span className="skeleton skeleton-search" />
+        </div>
       </div>
-    ) : <BakingLoader />}
+    </header>
+    <main aria-busy={!loadFailed}>
+      {loadFailed ? (
+        <div className="empty-state" role="alert">
+          <p>Your recipes could not load. Check your connection and try again.</p>
+          <button className="btn btn-primary" onClick={() => window.location.reload()}>Retry</button>
+        </div>
+      ) : (<>
+        <p className="count" role="status">Loading your recipes…</p>
+        <div className="grid" aria-hidden="true">
+          {[0, 1, 2, 3, 4, 5].map((i) => (
+            <div key={i} className="card skeleton-card">
+              <span className="skeleton skeleton-media" />
+              <span className="skeleton skeleton-line wide" />
+              <span className="skeleton skeleton-line" />
+            </div>))}
+        </div>
+        {loadSlow && (
+          <div className="empty-state" role="alert">
+            <p>This is taking longer than usual. Your recipes are still on their way.</p>
+            <button className="btn btn-primary" onClick={() => window.location.reload()}>Retry</button>
+          </div>)}
+      </>)}
+    </main>
     {queueToastEl}
     {welcomeOpen && <WelcomeScreen onClose={() => closeWelcome()}
       onLogin={() => closeWelcome(() => setSheet("profile"))} />}
@@ -1307,10 +1418,15 @@ export default function Home() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ url, notes: title ? `From Watch/Bake Today: ${title}` : undefined }) });
       const d = await res.json().catch(() => ({}));
-      if (!res.ok) setQueueStatus((prev) => { const n = { ...prev }; delete n[url]; return n; });
+      if (!res.ok) {
+        setQueueStatus((prev) => { const n = { ...prev }; delete n[url]; return n; });
+        showQueueToast(apiMsg(res.status, d, "Could not save that recipe — try again."),
+          res.status === 401 ? "login" : undefined);
+      }
       else if (d.duplicate) setQueueStatus((prev) => ({ ...prev, [url]: d.item?.status ?? "pending" }));
     } catch {
       setQueueStatus((prev) => { const n = { ...prev }; delete n[url]; return n; });
+      showQueueToast("Could not reach Baking Hub to save that — check your connection and try again.");
     }
   };
   const activeFilters: { key: string; label: string; clear: () => void }[] = [
@@ -1335,11 +1451,17 @@ export default function Home() {
     // cannot linger over a feed it does not apply to.
     if (v !== "recipes" && v !== "techniques") setShowTags(false);
     setView(v);
+    setViewAnnounce({ recipes: "Recipes", today: "Bake today", watch: "Watch",
+      discover: "Discover", techniques: "Techniques", add: "Add a recipe" }[v]);
     refreshRef.current?.(); // navigation never shows stale data
     // Double rAF: the hero shrinks on non-recipe views, so wait for
-    // that layout before measuring where the toolbar lands.
-    requestAnimationFrame(() => requestAnimationFrame(() =>
-      document.querySelector(".toolbar")?.scrollIntoView({ block: "start" })));
+    // that layout, then land keyboard/screen-reader focus on the
+    // new view heading instead of leaving it on the tab.
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      document.querySelector(".toolbar")?.scrollIntoView({ block: "start" });
+      document.querySelector<HTMLElement>("[data-view-heading]")
+        ?.focus({ preventScroll: true });
+    }));
   };
   const searchPlaceholder =
     view === "discover" ? "Search cookbooks and bakes…"
@@ -1349,7 +1471,7 @@ export default function Home() {
 
   return (
     <>
-      <header className={`hero${view !== "recipes" ? " hero-compact" : ""}`}>
+      <header className={`hero${view !== "recipes" || returning ? " hero-compact" : ""}`}>
         {heroIconsReady
           ? <BakingIcons variant="hero" />
           : <div className="baking-icons baking-icons-hero" aria-hidden="true" />}
@@ -1382,6 +1504,7 @@ export default function Home() {
         </div>
       </div></header>
 
+      <p className="sr-only" role="status" aria-live="polite">{viewAnnounce}</p>
       <div className="toolbar"><div className="toolbar-inner">
         <div className="nav-primary">
           <div className={`view-tabs-wrap${tabsHint.left ? " can-left" : ""}${tabsHint.right ? " can-right" : ""}`}>
@@ -1406,18 +1529,21 @@ export default function Home() {
             </button>
             {loggedIn ? (
               <div className={`account-menu${accountOpen ? " open" : ""}`}>
-                <button className="account-trigger" aria-haspopup="menu" aria-expanded={accountOpen}
-                  onClick={() => setAccountOpen(!accountOpen)}>
-                  <span className="monogram">{me.avatarUrl
-                    ? <img src={me.avatarUrl} alt="" /> : me.name.charAt(0)}</span>
+                <button className="account-trigger" aria-haspopup="true" aria-expanded={accountOpen}
+                  aria-label={`Account menu for ${me.name}`}
+                  onClick={() => setAccountOpen(!accountOpen)}
+                  onKeyDown={(e) => { if (e.key === "Escape") setAccountOpen(false); }}>
+                  <span className="monogram">{safePhoto(me.avatarUrl)
+                    ? <img src={safePhoto(me.avatarUrl)!} alt="" /> : me.name.charAt(0)}</span>
                   <span className="account-name">{me.name}</span>
                   <svg className="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
                 </button>
                 {accountOpen && (
-                  <div className="account-panel" role="menu" aria-label="Account">
-                    <button role="menuitem" onClick={() => { setAccountOpen(false); setSheet("profile"); }}>
+                  <div className="account-panel" aria-label={`Account for ${me.name}`}
+                    onKeyDown={(e) => { if (e.key === "Escape") setAccountOpen(false); }}>
+                    <button type="button" onClick={() => { setAccountOpen(false); setSheet("profile"); }}>
                       <Icon name="user" /> Profile</button>
-                    <button role="menuitem" onClick={() => { setAccountOpen(false); logOut(); }}>
+                    <button type="button" onClick={() => { setAccountOpen(false); logOut(); }}>
                       Log out</button>
                   </div>)}
               </div>
@@ -1432,7 +1558,8 @@ export default function Home() {
           toolbar so an open filter panel scrolls with the page instead
           of being trapped inside a taller-than-viewport sticky header. */}
       <div className="toolbar-extras"><div className="toolbar-inner">
-        {(view === "recipes" || view === "techniques") && <div className="nav-secondary">
+        <div className="nav-secondary">
+          {(view === "recipes" || view === "techniques") && (<>
           <nav aria-label="Recipe filters" className="nav-filters">
             <button className={showTags || groupedFilterCount ? "on" : ""} aria-expanded={showTags}
               onClick={() => setShowTags(!showTags)}><Icon name="sliders" /> Filters{groupedFilterCount ? <span className="n">{groupedFilterCount}</span> : null}</button>
@@ -1441,23 +1568,28 @@ export default function Home() {
             <button className={doneOnly ? "on" : ""} aria-pressed={doneOnly} onClick={() => setDoneOnly(!doneOnly)}><Icon name="check" /> Made{view === "recipes" ? <span className="n">{madeCount}</span> : null}</button>
             <button className={mineOnly ? "on" : ""} aria-pressed={mineOnly} onClick={() => setMineOnly(!mineOnly)}><Icon name="upload" /> {view === "techniques" ? "My techniques" : "Your uploaded"}<span className="n">{view === "techniques" ? myTechniqueCount : uploadedCount}</span></button>
             </>)}
-          </nav>
+          </nav></>)}
           <nav aria-label="My kitchen" className="nav-kitchen">
             <span className="nav-group-label">My kitchen</span>
             <button onClick={() => loggedIn ? setSheet("pantry") : setSheet("pantryGuest")}><Icon name="jar" /> Pantry{loggedIn && me.pantry.length ? <span className="n">{me.pantry.length}</span> : null}</button>
             <button onClick={() => setCookbookOpen(true)}><Icon name="printer" /> Cookbook</button>
             <button onClick={openManualTimer}><Icon name="clock" /> Timer</button>
           </nav>
-        </div>}
+        </div>
         {syncErrorMsg && (
-          <p className="account-split-note" role="status">
-            {syncErrorMsg} Counts in this tab may differ from other
-            tabs until it syncs. Do not clear browser data.
+          <div className="account-split-note" role="alert">
+            <p>Your changes are queued on this device and have not synced yet.
+              Counts in this tab may differ from other tabs until they do.
+              Do not clear browser data.</p>
+            <details className="tech-details">
+              <summary>Technical details</summary>
+              <p>{syncErrorMsg}</p>
+            </details>
             <button onClick={() => setSyncNonce((n) => n + 1)}>Retry now</button>
             {loggedIn && me && (
               <button onClick={() => downloadProfileBackup(me)}>
                 Download backup</button>)}
-          </p>)}
+          </div>)}
         {pendingOther && (
           <p className="account-split-note" role="status">
             Queued changes on this device for {pendingOther} have not
@@ -1588,13 +1720,14 @@ export default function Home() {
           <ExtractorPanel me={me} loggedIn={loggedIn} onRequireLogin={requireLogin} onOpen={openRecipe}
             onExtracted={(recipes) => setExtracted(recipes)} queueOnly />
         </>) : view === "watch" ? (
-          <WatchFeed query={q} saved={recipesOnly} onOpen={openRecipe} addState={addState} onAdd={addToBook} onOpenSaved={openSavedRecipe} loggedIn={loggedIn} me={me} updateMe={updateMe} onRequireLogin={requireLogin} />
+          <WatchFeed query={q} saved={recipesOnly} onOpen={openRecipe} addState={addState} onAdd={addToBook} onOpenSaved={openSavedRecipe} loggedIn={loggedIn} me={me} updateMe={updateMe} onRequireLogin={requireLogin} onClearSearch={() => setQ("")} />
         ) : view === "discover" ? (
           <DiscoverCookbooks query={q} db={db} me={me} recipes={allRecipes} loggedIn={loggedIn}
-            updateMe={updateMe} onRequireLogin={requireLogin} onOpen={openRecipe} />
+            updateMe={updateMe} onRequireLogin={requireLogin} onOpen={openRecipe}
+            onClearSearch={() => setQ("")} />
         ) : view === "techniques" ? (<>
           <div className="section-head techniques-head">
-            <h2>Techniques</h2>
+            <h2 tabIndex={-1} data-view-heading>Techniques</h2>
             <div className="segmented" role="group" aria-label="Whose techniques">
               <button type="button" aria-pressed={!mineOnly} className={!mineOnly ? "on" : ""}
                 onClick={() => setMineOnly(false)}>Everybody</button>
@@ -1609,17 +1742,39 @@ export default function Home() {
               onOpen={() => openRecipe(g[0].id)}
               onDeleteOwn={loggedIn ? setDeleteCardTarget : undefined} />)}
           </section>
-          {!groups.length && <div className="empty-state"><BakingIcons variant="empty" /><p>{mineOnly ? "No techniques of yours yet — favorite or upload one and it shows here." : "No techniques match those filters."}</p><button className="btn" onClick={clearFilters}>Clear all filters</button></div>}
-          {!mineOnly && <TechniqueReels query={q} inBook={inBook} addState={addState} onAdd={addToBook} />}
+          {!groups.length && <div className="empty-state"><BakingIcons variant="empty" />
+            <p>{mineOnly && !loggedIn ? "Log in to see your techniques."
+              : mineOnly ? "No techniques of yours yet — favorite or upload one and it shows here."
+              : q.trim() ? `No techniques match “${q.trim()}” — try a shorter search, or check the technique reels below.`
+              : "No techniques match those filters."}</p>
+            {mineOnly && !loggedIn
+              ? <button className="btn btn-primary" onClick={requireLogin}>Log in</button>
+              : <button className="btn" onClick={clearFilters}>Clear search and filters</button>}
+          </div>}
+          {!mineOnly && <TechniqueReels query={q} inBook={inBook} addState={addState} onAdd={addToBook}
+            onClearSearch={() => setQ("")} />}
         </>) : (<>
-        <p className="count">{extractedReady ? groups.length : " "} recipe{groups.length === 1 ? "" : "s"}{favOnly ? " · favorites" : ""}{doneOnly ? " · made" : ""}{mineOnly ? " · your uploaded" : ""}</p>
+        <div className="grid-head">
+          <h2 tabIndex={-1} data-view-heading>Recipes</h2>
+          <p className="count">{extractedReady ? groups.length : "…"} recipe{groups.length === 1 ? "" : "s"}{favOnly ? " · favorites" : ""}{doneOnly ? " · made" : ""}{mineOnly ? " · your uploaded" : ""}</p>
+        </div>
         <section className="grid">
           {groups.map((g, gi) => <RecipeCard key={g[0].id} group={g} me={me} pantry={pantry} db={db}
             priority={gi < 2}
             onOpen={() => openRecipe(g[0].id)}
             onDeleteOwn={loggedIn ? setDeleteCardTarget : undefined} />)}
         </section>
-        {!groups.length && <div className="empty-state"><BakingIcons variant="empty" /><p>Nothing matches those filters.</p><button className="btn" onClick={clearFilters}>Clear all filters</button></div>}
+        {!groups.length && <div className="empty-state"><BakingIcons variant="empty" />
+          <p>{favOnly ? "No favorites match — tap Save on a recipe and it will show here."
+            : doneOnly ? "Nothing made matches yet — bake one and tap “I've made this”."
+            : mineOnly ? "You have not uploaded a recipe that matches — add one and it shows here."
+            : q.trim() ? `Nothing matches “${q.trim()}” — try a flavor, a creator, or a shorter search.`
+            : "Nothing matches those filters."}</p>
+          <span className="empty-actions">
+            <button className="btn" onClick={clearFilters}>Clear search and filters</button>
+            {mineOnly && <button className="btn btn-primary" onClick={() => goView("add")}>Add a recipe</button>}
+          </span>
+        </div>}
 
         {!q && !favOnly && !doneOnly && !mineOnly && cat === "All" && !tag && !timeFilter && !difficulty && freshSections.length > 0 && (<>
         <div className="section-head"><h2>{loggedIn ? "Fresh ideas for you" : "Fresh ideas"}</h2>
@@ -1637,14 +1792,14 @@ export default function Home() {
                 {i.imageUrl && i.imageCredit && <span className="image-credit">Photo: {i.imageCredit}</span>}
               </div>
               <div className="body">
-              <h3>{i.title}</h3><p className="creator">{i.creator}</p>
+              <h3 className="card-title">{i.title}</h3><p className="creator">{i.creator}</p>
               {r.why && <p className="why">{r.why}</p>}
               {cardSummary(i.title, i.summary) && <p className="summary">{cardSummary(i.title, i.summary)}</p>}
               {cardTags(i.title, i.tags).length > 0 &&
                 <div className="chips">{cardTags(i.title, i.tags).map((t) => <span key={t} className="chip">{t}</span>)}</div>}
               <div className="idea-actions">
                 {i.sourceUrl && <AddToBookButton url={i.sourceUrl} title={i.title} state={addState(i.sourceUrl)} onAdd={addToBook} onOpenSaved={() => openSavedRecipe(i.sourceUrl)} compact />}
-                {i.sourceUrl && <a className="text-link" href={i.sourceUrl} target="_blank" rel="noreferrer">See the recipe <Icon name="external" /></a>}
+                {i.sourceUrl && <a className="text-link" href={safeHttps(i.sourceUrl) ?? undefined} target="_blank" rel="noreferrer">See the recipe <Icon name="external" /></a>}
               </div>
             </div></article>
               ); })}
@@ -1653,6 +1808,22 @@ export default function Home() {
         </>)}
         </>)}
       </main>
+      {/* Phone bottom tab bar: the five pinned destinations stay
+          reachable in every view, above the safe-area inset. */}
+      <nav className="mobile-tabbar" aria-label="Main">
+        <button type="button" aria-current={view === "discover" ? "page" : undefined}
+          className={view === "discover" ? "on" : ""} onClick={() => goView("discover")}>
+          <Icon name="compass" /><span>Discover</span></button>
+        <button type="button" aria-current={view === "techniques" ? "page" : undefined}
+          className={view === "techniques" ? "on" : ""} onClick={() => goView("techniques")}>
+          <Icon name="whisk" /><span>Techniques</span></button>
+        <button type="button" onClick={() => loggedIn ? setSheet("pantry") : setSheet("pantryGuest")}>
+          <Icon name="jar" /><span>Pantry</span></button>
+        <button type="button" onClick={() => setCookbookOpen(true)}>
+          <Icon name="printer" /><span>Cookbook</span></button>
+        <button type="button" onClick={openManualTimer}>
+          <Icon name="clock" /><span>Timer</span></button>
+      </nav>
       <InstallPrompt />
       <footer><p>Baking Hub</p><button type="button" className="footer-how" onClick={() => setWelcomeOpen(true)}>How it works</button></footer>
 
@@ -1803,6 +1974,7 @@ const ICON_PATHS: Record<string, React.ReactNode> = {
   upload: <><path d="M12 16V5m0 0L7.5 9.5M12 5l4.5 4.5" /><path d="M4.5 19.5h15" /></>,
   rotate: <><path d="M20 12a8 8 0 1 1-2.3-5.6" /><path d="M20.2 3.5v4h-4" /></>,
   search: <><circle cx="11" cy="11" r="6.5" /><path d="m20 20-3.8-3.8" /></>,
+  compass: <><circle cx="12" cy="12" r="8.5" /><path d="m15.5 8.5-2 5-5 2 2-5Z" /></>,
   mic: <><rect x="9" y="3.5" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" /></>,
 };
 function Icon({ name, filled = false }: { name: string; filled?: boolean }) {
@@ -1901,10 +2073,11 @@ const matchesText = (q: string, ...parts: (string | null | undefined)[]) => {
 // favorites, their uploaded recipes, and who they follow. Pantry,
 // done dates, checked ingredients, collections, and notes stay
 // private (the state API does not send them for other bakers).
-function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequireLogin, onOpen }: {
+function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequireLogin, onOpen, onClearSearch }: {
   query: string; db: ProfileDB; me: Profile; recipes: Recipe[]; loggedIn: boolean;
   updateMe: (fn: (p: Profile) => Profile) => void;
   onRequireLogin: () => void; onOpen: (id: number) => void;
+  onClearSearch?: () => void;
 }) {
   const [openCookbookId, setOpenCookbookId] = useState<string | null>(null);
   const [bakerTab, setBakerTab] = useState<"bakes" | "favorites" | "uploads">("bakes");
@@ -1914,17 +2087,26 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
     setOpenCookbookId(id);
   };
   const discoverQ = query;
-  const [counts, setCounts] = useState<Record<string, { followers: number; likes: number }>>({});
+  // null = still loading (skeleton, never a fake 0); error is its
+  // own state with Retry, also never shown as 0 followers.
+  const [counts, setCounts] =
+    useState<Record<string, { followers: number; likes: number }> | null>(null);
+  const [countsError, setCountsError] = useState(false);
+  const [countsNonce, setCountsNonce] = useState(0);
   const [toast, setToast] = useState("");
   useEffect(() => {
     let live = true;
-    fetch("/api/cookbooks").then((r) => r.json())
-      .then((d) => { if (live && d.counts) setCounts(d.counts); })
-      .catch(() => {});
+    setCountsError(false);
+    fetch("/api/cookbooks").then(async (r) => {
+      const d = await r.json().catch(() => ({}));
+      if (!live) return;
+      if (r.ok && d.counts) setCounts(d.counts);
+      else setCountsError(true);
+    }).catch(() => { if (live) setCountsError(true); });
     return () => { live = false; };
-  }, []);
+  }, [countsNonce]);
   const byId = useMemo(() => new Map(recipes.map((r) => [r.id, r])), [recipes]);
-  const cookbooks = db.profiles
+  const cookbooks = [...new Map(db.profiles.map((p) => [p.id, p] as const)).values()]
     .filter((p) => p.id !== "guest" && (!loggedIn || p.id !== me.id))
     .map((owner) => {
       const ids = [...new Set([
@@ -1940,9 +2122,9 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
         (b.rating?.stars ?? 0) - (a.rating?.stars ?? 0));
       const reviewCount = entries.filter((e) => e.rating?.review?.trim()).length;
       const photoCount = entries.reduce((n, e) => n + e.photos.length, 0);
-      const favorites = (owner.favs ?? [])
+      const favorites = [...new Set(owner.favs ?? [])]
         .map((id) => byId.get(id)).filter((r): r is Recipe => Boolean(r));
-      const uploads = (owner.imported ?? [])
+      const uploads = [...new Map((owner.imported ?? []).map((r) => [r.id, r] as const)).values()]
         .filter((r) => !(owner.deletedImportedIds ?? []).includes(r.id))
         .slice().sort((a, b) => b.id - a.id);
       // Cover from the recipe's own photo, never a user's uploaded bake
@@ -1961,7 +2143,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
           || [...c.favorites, ...c.uploads].some((r) => matchesText(discoverQ, r.title)))
     : cookbooks;
   const selected = cookbooks.find((c) => c.owner.id === openCookbookId) ?? null;
-  const showToast = (msg: string) => { setToast(msg); setTimeout(() => setToast(""), 2600); };
+  const showToast = (msg: string) => { setToast(msg); setTimeout(() => setToast(""), 6000); };
   const toggleList = (key: "followingCookbooks" | "likedCookbooks", id: string, label: string) => {
     if (!loggedIn) { onRequireLogin(); return; }
     const active = (me[key] ?? []).includes(id);
@@ -1969,6 +2151,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
       ? (p[key] ?? []).filter((x) => x !== id)
       : [...new Set([...(p[key] ?? []), id])] }));
     setCounts((prev) => {
+      if (!prev) return prev;
       const cur = prev[id] ?? { followers: 0, likes: 0 };
       const field = key === "followingCookbooks" ? "followers" : "likes";
       return { ...prev, [id]: { ...cur, [field]: Math.max(0, cur[field] + (active ? -1 : 1)) } };
@@ -1986,24 +2169,24 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
   const bakerAvatar = (owner: Profile, size: "sm" | "lg" = "sm") => (
     <span className={`baker-avatar baker-avatar-${size}`} aria-hidden="true">
       <span className="baker-avatar-inner">
-        {owner.avatarUrl
-          ? <img src={owner.avatarUrl} alt="" />
+        {safePhoto(owner.avatarUrl)
+          ? <img src={safePhoto(owner.avatarUrl)!} alt="" />
           : owner.name.trim().charAt(0).toUpperCase() || "B"}
       </span>
     </span>);
   const socialButtons = (owner: Profile) => {
     const following = (me.followingCookbooks ?? []).includes(owner.id);
     const liked = (me.likedCookbooks ?? []).includes(owner.id);
-    const c = counts[owner.id] ?? { followers: 0, likes: 0 };
+    const c = counts?.[owner.id];
     return (
       <div className="cookbook-social">
         <button type="button" className={`follow-btn${following ? " on" : ""}`} aria-pressed={following}
           onClick={() => toggleList("followingCookbooks", owner.id, "follow")}>
-          <Icon name="user" /> {following ? "Following" : "Follow"}{c.followers ? ` · ${c.followers}` : ""}
+          <Icon name="user" /> {following ? "Following" : "Follow"}{c?.followers ? ` · ${c.followers}` : ""}
         </button>
         <button type="button" className={`like-btn${liked ? " on" : ""}`} aria-pressed={liked}
           onClick={() => toggleList("likedCookbooks", owner.id, "like")}>
-          <HeartIcon filled={liked} /> {liked ? "Liked" : "Like"}{c.likes ? ` · ${c.likes}` : ""}
+          <HeartIcon filled={liked} /> {liked ? "Liked" : "Like"}{c?.likes ? ` · ${c.likes}` : ""}
         </button>
       </div>);
   };
@@ -2012,7 +2195,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
     const { owner } = selected;
     const entries = discoverQ.trim()
       ? selected.entries.filter((e) => entryMatches(e, owner.name)) : selected.entries;
-    const followers = counts[owner.id]?.followers ?? 0;
+    const followers = counts?.[owner.id]?.followers;
     const reviewed = entries.filter((e) => e.rating?.review?.trim());
     return (
       <section className="discover-wrap" aria-label={`${owner.name}'s cookbook`}>
@@ -2024,7 +2207,10 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
             <div><dd>{selected.entries.length}</dd><dt>{selected.entries.length === 1 ? "bake" : "bakes"}</dt></div>
             <div><dd>{selected.favorites.length}</dd><dt>{selected.favorites.length === 1 ? "favorite" : "favorites"}</dt></div>
             <div><dd>{selected.uploads.length}</dd><dt>{selected.uploads.length === 1 ? "upload" : "uploads"}</dt></div>
-            <div><dd>{followers}</dd><dt>{followers === 1 ? "follower" : "followers"}</dt></div>
+            <div><dd>{countsError ? "—" : followers === undefined
+              ? <span className="skeleton skeleton-count" role="status" aria-label="Loading follower count" />
+              : followers}</dd>
+              <dt>{followers === 1 ? "follower" : "followers"}</dt></div>
           </dl>
         </div>
         <div className="baker-profile-id">
@@ -2120,7 +2306,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
   // data model, so the feed leads with photo bakes, then top rated,
   // rather than pretending to be chronological.
   const followingIds = new Set(me.followingCookbooks ?? []);
-  const feedItems = cookbooks
+  const feedItemsRaw = cookbooks
     .filter((c) => followingIds.has(c.owner.id))
     .flatMap((c) => c.entries.map((e) => ({ owner: c.owner, ...e })))
     .filter((e) => !discoverQ.trim() || entryMatches(e, e.owner.name))
@@ -2128,6 +2314,8 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
       Number(Boolean(b.photos.length)) - Number(Boolean(a.photos.length)) ||
       (b.rating?.stars ?? 0) - (a.rating?.stars ?? 0) ||
       a.owner.name.localeCompare(b.owner.name));
+  const feedItems = [...new Map(feedItemsRaw.map((e) =>
+    [`${e.owner.id}-${e.recipe.id}`, e] as const)).values()];
   const feed = (
     <section className="follow-feed" aria-label="Bakes from bakers you follow">
       <div className="account-section-head">
@@ -2181,7 +2369,7 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
   return (
     <section className="discover-wrap" aria-label="Discover cookbooks">
       <div className="section-head discover-head">
-        <h2>Discover bakers</h2>
+        <h2 tabIndex={-1} data-view-heading>Discover bakers</h2>
       </div>
       {visibleCookbooks.length > 0 && (
         <div className="baker-stories" aria-label="Bakers">
@@ -2193,6 +2381,10 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
               <span>{owner.name}</span>
             </button>))}
         </div>)}
+      {countsError && (
+        <p className="account-empty" role="alert">Follower and like counts could not load.
+          <button type="button" className="text-link"
+            onClick={() => setCountsNonce((n) => n + 1)}>Retry</button></p>)}
       {feed}
       {toast && <p className="watch-toast" role="status">{toast}</p>}
       {discoverQ.trim() && (
@@ -2204,7 +2396,8 @@ function DiscoverCookbooks({ query, db, me, recipes, loggedIn, updateMe, onRequi
           <p>No other cookbooks yet. When another baker joins and shares a review or bake photo, it will show up here.</p></div>
       ) : !visibleCookbooks.length ? (
         <div className="empty-state"><BakingIcons variant="empty" />
-          <p>No bakes match “{discoverQ.trim()}” yet — try a shorter search.</p></div>
+          <p>No bakes match “{discoverQ.trim()}” yet — try a shorter search.</p>
+          {onClearSearch && <button className="btn" onClick={onClearSearch}>Clear search</button>}</div>
       ) : (
         <div className="cookbook-grid">
           {visibleCookbooks.map(({ owner, entries, favorites, uploads }) => (
@@ -2284,52 +2477,81 @@ function loadWatchSeen(): Record<string, number> {
   } catch { return {}; }
 }
 /** Everybody's technique reels from Watch, in the Techniques tab. */
-function TechniqueReels({ query, inBook, addState, onAdd }: {
+function TechniqueReels({ query, inBook, addState, onAdd, onClearSearch }: {
   query: string; inBook: (url: string) => boolean;
   addState: (url: string | null | undefined) => AddState;
   onAdd: (url: string, title?: string) => void;
+  onClearSearch?: () => void;
 }) {
   const [reels, setReels] = useState<DiscoverReel[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [nonce, setNonce] = useState(0);
   useEffect(() => {
     let live = true;
-    fetch("/api/discover").then((r) => r.json())
-      .then((d) => { if (live) setReels(d.reels ?? []); })
-      .catch(() => { if (live) setReels([]); });
+    setFailed(false);
+    fetch("/api/discover").then(async (r) => {
+      const d = await r.json().catch(() => ({}));
+      if (!live) return;
+      if (r.ok && Array.isArray(d.reels)) setReels(d.reels);
+      else { setFailed(true); setReels([]); }
+    }).catch(() => { if (live) { setFailed(true); setReels([]); } });
     return () => { live = false; };
-  }, []);
-  const pool = (reels ?? []).filter((r) => reelThemeOf(r) === "Techniques"
-    && !inBook(r.url)
-    && (!query.trim() || `${r.title} ${r.creator}`.toLowerCase().includes(query.trim().toLowerCase())));
-  if (!pool.length) return null;
+  }, [nonce]);
+  const q = query.trim().toLowerCase();
+  const all = [...new Map((reels ?? []).map((r) => [r.shortcode, r] as const)).values()]
+    .filter((r) => reelThemeOf(r) === "Techniques");
+  const pool = all.filter((r) => !inBook(r.url)
+    && (!q || `${r.title} ${r.creator} ${r.caption} ${r.searchQuery}`.toLowerCase().includes(q)));
   return (<>
     <div className="section-head techniques-head"><h2>More techniques from everybody</h2></div>
-    <p className="count">{pool.length} technique reel{pool.length === 1 ? "" : "s"} — save one and it joins your techniques once added</p>
-    <section className="grid">
-      {pool.map((r) => (
-        <article key={r.shortcode} className="card technique-reel-card">
-          <div className="media">
-            <SafeImage src={r.thumbnailUrl ?? `https://www.instagram.com/p/${r.shortcode}/media/?size=l`}
-              className="card-img" label={r.title} loading="lazy" />
-          </div>
-          <p className="eyebrow">Technique reel</p>
-          <h3 className="recipe-title">{r.title}</h3>
-          <p className="meta byline">by {r.creator}</p>
-          {r.caption && <p className="headnote">{r.caption}</p>}
-          <div className="dialog-actions">
-            <a className="btn" href={r.url} target="_blank" rel="noreferrer">Watch</a>
-            <AddToBookButton url={r.url} title={r.title} state={addState(r.url)} onAdd={onAdd} />
-          </div>
-        </article>))}
-    </section>
+    {reels === null ? (
+      <div className="empty-state" role="status">
+        <BakingTraceInline label="Loading technique reels" />
+        <p>Loading technique reels…</p></div>
+    ) : failed ? (
+      <div className="empty-state" role="alert">
+        <p>Technique reels could not load. Your saved techniques above still work.</p>
+        <button className="btn btn-primary" onClick={() => setNonce((n) => n + 1)}>Retry</button>
+      </div>
+    ) : !pool.length ? (
+      <div className="empty-state"><BakingIcons variant="empty" />
+        <p>{q ? `No technique reels match “${query.trim()}” — captions are searched too, so try a shorter word.`
+          : all.length ? "Every technique reel here is already in your book."
+          : "No technique reels right now — check back tomorrow."}</p>
+        {q && onClearSearch &&
+          <button className="btn" onClick={onClearSearch}>Clear search</button>}
+      </div>
+    ) : (<>
+      <p className="count">{pool.length} technique reel{pool.length === 1 ? "" : "s"} — save one and it joins your techniques once added</p>
+      <section className="grid">
+        {pool.map((r) => (
+          <article key={r.shortcode} className="card technique-reel-card">
+            <div className="media">
+              <SafeImage src={r.thumbnailUrl ?? `https://www.instagram.com/p/${r.shortcode}/media/?size=l`}
+                className="card-img" label={r.title} loading="lazy" />
+            </div>
+            <div className="body">
+              <p className="eyebrow">Technique reel</p>
+              <h3 className="card-title">{r.title}</h3>
+              <p className="meta byline">by {r.creator}</p>
+              {r.caption && <p className="headnote">{r.caption}</p>}
+              <div className="dialog-actions">
+                {safeHttps(r.url) && <a className="btn" href={safeHttps(r.url)!} target="_blank" rel="noreferrer">Watch</a>}
+                <AddToBookButton url={r.url} title={r.title} state={addState(r.url)} onAdd={onAdd} />
+              </div>
+            </div>
+          </article>))}
+      </section>
+    </>)}
   </>);
 }
-function WatchFeed({ query, saved, onOpen, addState, onAdd, onOpenSaved, loggedIn, me, updateMe, onRequireLogin }: {
+function WatchFeed({ query, saved, onOpen, addState, onAdd, onOpenSaved, loggedIn, me, updateMe, onRequireLogin, onClearSearch }: {
   query: string; saved: Recipe[]; onOpen: (id: number) => void;
   onOpenSaved: (url: string) => void;
   addState: (url: string | null | undefined) => AddState;
   onAdd: (url: string, title?: string) => void; loggedIn: boolean;
   me: Profile; updateMe: (fn: (p: Profile) => Profile) => void;
-  onRequireLogin: () => void;
+  onRequireLogin: () => void; onClearSearch?: () => void;
 }) {
   const [collectionFilter, setCollectionFilter] = useState("");
   const [saveTarget, setSaveTarget] = useState("");
@@ -2429,7 +2651,7 @@ function WatchFeed({ query, saved, onOpen, addState, onAdd, onOpenSaved, loggedI
     .filter((r) => matchesText(watchQ, r.title, r.creator, r.caption, r.searchQuery));
   const items = tab === "discover" ? discoverItems : savedItems;
 
-  const showToast = (msg: string) => { setToast(msg); setTimeout(() => setToast(""), 2600); };
+  const showToast = (msg: string) => { setToast(msg); setTimeout(() => setToast(""), 6000); };
   const assignToCollection = (url: string, collectionId: string) => {
     if (!collectionId) return;
     updateMe((p) => ({ ...p, reelCollections: (p.reelCollections ?? []).map((c) =>
@@ -2500,6 +2722,7 @@ function WatchFeed({ query, saved, onOpen, addState, onAdd, onOpenSaved, loggedI
 
   return (
     <section className="watch-wrap">
+      <h2 className="sr-only" tabIndex={-1} data-view-heading>Watch</h2>
       <div className="watch-head">
         <div className="segmented" role="tablist" aria-label="Watch feed">
           <button role="tab" aria-selected={tab === "discover"}
@@ -2552,7 +2775,15 @@ function WatchFeed({ query, saved, onOpen, addState, onAdd, onOpenSaved, loggedI
         <div className="empty-state"><BakingIcons variant="empty" />
           <p>{watchQ.trim() || themeFilter
               ? "No reels match that yet — try a shorter search or another kind."
-              : tab === "discover" ? "No new reels right now — check back tomorrow." : "No saved reels yet."}</p></div>
+              : tab === "discover" ? "No new reels right now — check back tomorrow."
+              : "No saved reels yet — save one from Discover and it lands here."}</p>
+          {(watchQ.trim() || themeFilter) &&
+            <button className="btn" onClick={() => { onClearSearch?.(); setThemeFilter(""); }}>
+              Clear search and kind</button>}
+          {tab === "saved" && !watchQ.trim() && !themeFilter &&
+            <button className="btn btn-primary" onClick={() => setTab("discover")}>
+              Browse Discover reels</button>}
+        </div>
       ) : (
         <div className="watch-feed" ref={feedRef} tabIndex={0} aria-label="Baking reels"
           onKeyDown={(e) => {
@@ -2601,9 +2832,9 @@ function WatchFeed({ query, saved, onOpen, addState, onAdd, onOpenSaved, loggedI
                 {drag?.key === reelKey && drag.dx < -24 && (
                   <span className="swipe-badge skip"><Icon name="x" /> Skip</span>)}
                 <div className="reel-media">
-                  {showPlayer && r.videoUrl
+                  {showPlayer && safeHttps(r.videoUrl)
                     ? <video key={reelKey} ref={videoRef} className="reel-video"
-                        src={r.videoUrl} poster={r.thumbnailUrl ?? undefined}
+                        src={safeHttps(r.videoUrl) ?? undefined} poster={safePhoto(r.thumbnailUrl) ?? undefined}
                         autoPlay muted={!soundOn} loop playsInline preload="auto"
                         aria-label={`${r.title} — tap to pause or play`}
                         onCanPlay={() => setLoadedFor(reelKey)}
@@ -2631,7 +2862,7 @@ function WatchFeed({ query, saved, onOpen, addState, onAdd, onOpenSaved, loggedI
                             ? <SafeImage src={r.thumbnailUrl} label={r.title} />
                             : <span className="media-initial">{r.title.charAt(0)}</span>}
                           <p>This reel could not be embedded here.</p>
-                          <a className="reel-fallback-open" href={r.url}
+                          <a className="reel-fallback-open" href={safeHttps(r.url) ?? undefined}
                             target="_blank" rel="noreferrer">
                             <Icon name="external" /> Open in Instagram</a>
                           <button type="button" className="reel-fallback-retry"
@@ -2684,7 +2915,7 @@ function WatchFeed({ query, saved, onOpen, addState, onAdd, onOpenSaved, loggedI
                           {collections.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
                         </select></label>)}
                   </div>
-                  <a className="reel-open-ig" href={r.url} target="_blank" rel="noreferrer"
+                  <a className="reel-open-ig" href={safeHttps(r.url) ?? undefined} target="_blank" rel="noreferrer"
                     onClick={(e) => e.stopPropagation()}>
                     <Icon name="external" /> Open in Instagram</a>
                   {!loggedIn && state === "add" && <span className="reel-login-note">Log in to save reels and collections</span>}
@@ -2699,7 +2930,7 @@ function WatchFeed({ query, saved, onOpen, addState, onAdd, onOpenSaved, loggedI
                       else setPausedFor(reelKey);
                     }}>
                     <Icon name={isPaused || !isActive ? "play" : "pause"} filled /></button>
-                  {isActive && r.videoUrl && (
+                  {isActive && safeHttps(r.videoUrl) && (
                     <button type="button" className="rail-btn" aria-pressed={soundOn}
                       aria-label={soundOn ? "Mute reel" : "Unmute reel"}
                       title={soundOn ? "Mute reel" : "Unmute reel"}
@@ -2725,7 +2956,7 @@ function WatchFeed({ query, saved, onOpen, addState, onAdd, onOpenSaved, loggedI
                   {tab === "saved" && (
                     <button type="button" className="rail-btn" aria-label="Open recipe" title="Open recipe"
                       onClick={() => { const id = Number(r.shortcode); if (Number.isFinite(id)) onOpen(id); else onOpenSaved(r.url); }}><Icon name="book" /></button>)}
-                  <a className="rail-btn" href={r.url} target="_blank" rel="noreferrer"
+                  <a className="rail-btn" href={safeHttps(r.url) ?? undefined} target="_blank" rel="noreferrer"
                     aria-label="Open in Instagram" title="Open in Instagram"><Icon name="external" /></a>
                 </div>
               </article>);
@@ -2754,6 +2985,8 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
   const [links, setLinks] = useState<{ name: string; url: string }[]>([]);
   const [busy, setBusy] = useState(false);
   const [searched, setSearched] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [fromCache, setFromCache] = useState(false);
   // Daily rotation + Refresh bumps: picks change every day and on
   // demand instead of always leading with the same recipe.
   const [seed, setSeed] = useState(() => new Date().toISOString().slice(0, 10));
@@ -2767,11 +3000,36 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
     params.set("pantry", [...pantry].slice(0, 30).join(","));
     params.set("favs", me.favs.join(","));
     if (interests.length) params.set("interests", interests.join(","));
+    // Client cache: yesterday's picks on this device show at once
+    // (and survive a failed refresh) instead of a blank panel.
+    const cacheKey = `bakingHubBakeTodayV1:${params.toString()}`;
     try {
-      const d = await (await fetch(`/api/bake-today?${params}`, { cache: "no-store" })).json();
+      const cached = JSON.parse(localStorage.getItem(cacheKey) ?? "null");
+      if (cached?.results?.length && seq === loadSeq.current) {
+        setResults(cached.results); setLinks(cached.links ?? []);
+        setSearched(query); setFromCache(true);
+      }
+    } catch { /* no cache */ }
+    try {
+      const res = await fetch(`/api/bake-today?${params}`, { cache: "no-store" });
+      const d = await res.json().catch(() => ({}));
       if (seq !== loadSeq.current) return; // stale response, newer search wins
+      if (!res.ok) {
+        setLoadError(apiMsg(res.status, d, "Picks could not load — try again."));
+        setResults((prev) => prev ?? []);
+        return;
+      }
+      setLoadError(""); setFromCache(false);
       setResults(d.results ?? []); setLinks(d.searchLinks ?? []); setSearched(query);
-    } catch { if (seq === loadSeq.current) setResults([]); }
+      try { localStorage.setItem(cacheKey, JSON.stringify(
+        { at: Date.now(), results: d.results ?? [], links: d.searchLinks ?? [] })); }
+      catch { /* storage full: picks still show */ }
+    } catch {
+      if (seq === loadSeq.current) {
+        setLoadError("Picks could not load — check your connection and try again.");
+        setResults((prev) => prev ?? []);
+      }
+    }
     if (seq === loadSeq.current) setBusy(false);
   };
   useEffect(() => { const t = setTimeout(() => load(q.trim()), 350); return () => clearTimeout(t); }, [q, seed]); // eslint-disable-line
@@ -2779,7 +3037,7 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
   return (
     <section className="today-panel">
       <div className="section-head today-head">
-        <h2>What do you want to bake?</h2>
+        <h2 tabIndex={-1} data-view-heading>What do you want to bake?</h2>
         <button type="button" className="btn" disabled={busy}
           onClick={() => setSeed(`${new Date().toISOString().slice(0, 10)}-${Date.now()}`)}>
           <Icon name="refresh" /> Show different picks</button>
@@ -2810,19 +3068,22 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
         {["brown butter cookies", "tiramisu", "matcha", "ube", "lemon cake", "banana bread"].map((c) => (
           <button key={c} type="button" className="chip-btn" onClick={() => onQuery(c)}>{c}</button>))}
       </div>
+      {loadError && (
+        <p className="account-empty" role="alert">{loadError}
+          {fromCache ? " Showing picks saved on this device." : ""}
+          <button type="button" className="text-link" onClick={() => void load(q.trim())}>Retry</button></p>)}
       {busy && results === null ? (
         <div className="empty-state"><BakingTraceInline label="Searching" /><p>Looking through recipes and reels…</p></div>
       ) : results && !results.length ? (
         <div className="empty-state"><BakingIcons variant="empty" />
-          <p>Nothing matched “{searched}”. Try a flavor or a bake — “matcha”, “cookies”, “lemon”.</p></div>
+          <p>{searched ? `Nothing matched “${searched}”. Try a flavor or a bake — “matcha”, “cookies”, “lemon”.`
+            : "No picks right now — try a flavor or a bake."}</p>
+          {searched && <button className="btn" onClick={() => onQuery("")}>Clear search</button>}</div>
       ) : (
         <section className="grid today-grid">
           {(results ?? []).map((r) => (
-            <article key={r.id} className="card today-card" tabIndex={0}
-              aria-label={r.title}
-              onClick={() => { if (r.kind === "saved" && r.recipeId) onOpen(r.recipeId); }}
-              onKeyDown={(e) => { if (e.target !== e.currentTarget) return;
-                if ((e.key === "Enter" || e.key === " ") && r.kind === "saved" && r.recipeId) { e.preventDefault(); onOpen(r.recipeId); } }}>
+            <article key={r.id} className="card today-card"
+              onClick={() => { if (r.kind === "saved" && r.recipeId) onOpen(r.recipeId); }}>
               <div className={`media${r.imageUrl ? "" : " noembed"}`}>
                 {r.imageUrl
                   ? <SafeImage src={r.imageUrl} className="card-img" label={r.title} loading="lazy" />
@@ -2830,7 +3091,11 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
                 <span className={`badge${r.kind === "reel" ? " badge-reel" : ""}`}>{r.kind === "saved" ? (loggedIn ? "Your book" : "Sabrina's pick") : r.kind === "reel" ? "Reel" : r.source}</span>
               </div>
               <div className="body">
-                <h3>{r.title}</h3>
+                <h3 className="card-title">{r.kind === "saved" && r.recipeId
+                  ? <button type="button" className="card-title-btn"
+                      aria-label={`${r.title}. ${[r.creator, cardTime(r.timeText).label].filter(Boolean).join(". ")}`}
+                      onClick={(e) => { e.stopPropagation(); onOpen(r.recipeId!); }}>{r.title}</button>
+                  : r.title}</h3>
                 <p className="meta">{[r.creator, cardTime(r.timeText).label].filter(Boolean).join(" · ")}
                   {r.rating ? ` · Score ${r.rating.toFixed(1)}/5${r.ratingCount ? ` (${r.ratingCount.toLocaleString()} reviews)` : ""}${r.likes ? ` · ${r.likes.toLocaleString()} likes` : ""}` : ""}</p>
                 {cardSummary(r.title, r.summary) && <p className="summary">{cardSummary(r.title, r.summary)}</p>}
@@ -2846,7 +3111,7 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
                         label="Save recipe" state={addState(r.sourceUrl)} onAdd={onAdd}
                         onOpenSaved={() => onOpenSaved(r.sourceUrl!)} />)}
                   {r.sourceUrl && r.kind !== "saved" && (
-                    <a className="text-link" href={r.sourceUrl} target="_blank" rel="noreferrer"
+                    <a className="text-link" href={safeHttps(r.sourceUrl) ?? undefined} target="_blank" rel="noreferrer"
                       onClick={(e) => e.stopPropagation()}>View source <Icon name="external" /></a>)}
                 </div>
                 {!loggedIn && r.kind !== "saved" && <p className="reel-login-note">Log in to add recipes.</p>}
@@ -2856,7 +3121,7 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
       {links.length > 0 && (
         <p className="today-links">Search more:
           {links.map((l) => (
-            <a key={l.name} href={l.url} target="_blank" rel="noreferrer">{l.name} <Icon name="external" /></a>))}
+            <a key={l.name} href={safeHttps(l.url) ?? undefined} target="_blank" rel="noreferrer">{l.name} <Icon name="external" /></a>))}
         </p>)}
     </section>
   );
@@ -2871,9 +3136,10 @@ function ConfirmDialog({ title, body, confirmLabel, onConfirm, onCancel }: {
   useEffect(() => { confirmRef.current?.focus(); }, []); // Cancel is first focus target below
   return (
     <div className="dialog-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onCancel(); }}>
-      <div className="dialog" role="alertdialog" aria-modal="true" aria-label={title}
+      <div className="dialog" role="alertdialog" aria-modal="true"
+        aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-body"
         onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); onCancel(); } trapTab(e, e.currentTarget); }}>
-        <h3>{title}</h3><p>{body}</p>
+        <h3 id="confirm-dialog-title">{title}</h3><p id="confirm-dialog-body">{body}</p>
         <div className="dialog-actions">
           <button type="button" ref={confirmRef} className="btn" onClick={onCancel}>Cancel</button>
           <button type="button" className="btn btn-danger" onClick={onConfirm}>
@@ -2885,12 +3151,18 @@ function ConfirmDialog({ title, body, confirmLabel, onConfirm, onCancel }: {
 
 function StarPicker({ value, onChange }: { value: number; onChange: (n: number) => void }) {
   return (
-    <div className="star-picker" role="radiogroup" aria-label="Your rating">
+    <div className="star-picker" role="radiogroup"
+      aria-label={value ? `Your rating: ${value} of 5 stars` : "Your rating: no stars"}>
       {[1, 2, 3, 4, 5].map((n) => (
         <button key={n} type="button" role="radio" aria-checked={value === n}
-          aria-label={`${n} star${n === 1 ? "" : "s"}`}
-          className={value >= n ? "lit" : ""} onClick={() => onChange(n)}>
+          aria-label={`${n} star${n === 1 ? "" : "s"}${value === n ? " — tap again for no stars" : ""}`}
+          className={value >= n ? "lit" : ""}
+          onClick={() => onChange(value === n ? 0 : n)}>
           <Icon name="star" filled={value >= n} /></button>))}
+      {value > 0 && (
+        <button type="button" className="mini-btn star-clear"
+          onClick={() => onChange(0)}>No stars</button>)}
+      {value === 0 && <span className="star-none">No stars — a review or photo alone is fine</span>}
     </div>);
 }
 function Stars({ value }: { value: number }) {
@@ -2927,11 +3199,14 @@ function RecipeCard({ group, me, pantry, db, onOpen, onDeleteOwn, priority = fal
   const rating = avgRating(db, r.id);
   const time = isTechnique(r) ? null : cardTime(r.timeText);
   const [revealed] = useState(false);
+  const metaText = [r.creator, time?.label, difficultyOf(r),
+    rating ? `${rating.avg.toFixed(1)} stars` : "",
+    group.length > 1 ? `${group.length} versions` : "",
+    isMade(me, r.id) ? "made" : "", me.favs.includes(r.id) ? "favorite" : "",
+    miss.length ? `need ${miss.length} ingredient${miss.length === 1 ? "" : "s"}` : "can make now",
+  ].filter(Boolean).join(". ");
   return (
-    <article className={`card${revealed ? " revealed" : ""}`} tabIndex={0} role="button"
-      aria-label={r.title} onClick={onOpen}
-      onKeyDown={(e) => { if (e.target !== e.currentTarget) return;
-        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(); } }}>
+    <article className={`card${revealed ? " revealed" : ""}`} onClick={onOpen}>
       <div className={`media${r.embedUrl || r.imageUrl ? "" : " noembed"}`}>
         {r.imageUrl || igShortcode(r.sourceUrl) || igShortcode(r.embedUrl)
           ? <SafeImage src={r.imageUrl ?? `https://www.instagram.com/p/${igShortcode(r.sourceUrl) ?? igShortcode(r.embedUrl)}/media/?size=l`}
@@ -2973,10 +3248,18 @@ function RecipeCard({ group, me, pantry, db, onOpen, onDeleteOwn, priority = fal
         </span>
       </div>
       <div className="body card-body-slim">
-        <h3>{r.title}</h3>
+        <h3 className="card-title">
+          <button type="button" className="card-title-btn"
+            aria-label={`${r.title}. ${metaText}`}
+            onClick={(e) => { e.stopPropagation(); onOpen(); }}>{r.title}</button>
+        </h3>
         <p className="meta card-meta-min">{r.creator}
           {time?.label ? ` · ${time.label}` : ""} · {difficultyOf(r)}
           {rating ? ` · ${rating.avg.toFixed(1)} stars` : ""}</p>
+        <p className={`card-pantry-fit${miss.length ? "" : " ok"}`}>
+          {miss.length
+            ? `Need ${miss.length}: ${miss.slice(0, 3).join(", ")}${miss.length > 3 ? ` +${miss.length - 3} more` : ""}`
+            : "Can make now — pantry has it all"}</p>
       </div>
     </article>
   );
@@ -2992,18 +3275,36 @@ function trapTab(e: React.KeyboardEvent, root: HTMLElement | null) {
   if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
   else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
 }
+let sheetScrollLocks = 0;
 function Backdrop({ onClose, children }: { onClose: () => void; children: React.ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   const prevFocus = useRef<Element | null>(null);
+  const [labelId, setLabelId] = useState<string | undefined>(undefined);
   useEffect(() => {
     prevFocus.current = document.activeElement;
     const sheet = ref.current?.querySelector<HTMLElement>(".sheet");
+    // Name the dialog from its own heading (aria-labelledby), so a
+    // screen reader announces "Sabrina's pantry", not just "dialog".
+    const heading = sheet?.querySelector<HTMLElement>("h2");
+    if (heading) {
+      if (!heading.id) heading.id = `sheet-title-${Math.random().toString(36).slice(2, 8)}`;
+      setLabelId(heading.id);
+    }
     if (sheet && !sheet.contains(document.activeElement)) {
       sheet.tabIndex = -1; sheet.focus({ preventScroll: true });
     }
-    return () => { (prevFocus.current as HTMLElement | null)?.focus?.({ preventScroll: true }); };
+    // Scroll lock (ref-counted: sheets can stack over a recipe).
+    sheetScrollLocks += 1;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      sheetScrollLocks = Math.max(0, sheetScrollLocks - 1);
+      if (!sheetScrollLocks) document.body.style.overflow = prevOverflow;
+      (prevFocus.current as HTMLElement | null)?.focus?.({ preventScroll: true });
+    };
   }, []);
   return <div ref={ref} className="sheet-backdrop" role="dialog" aria-modal="true"
+    aria-labelledby={labelId}
     onKeyDown={(e) => trapTab(e, ref.current)}
     onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>{children}</div>;
 }
@@ -3126,7 +3427,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
       .catch(() => {});
     return () => { live = false; };
   }, [r.sourceUrl]);
-  const [confirm, setConfirm] = useState<null | { kind: "review" } | { kind: "photo"; index: number } | { kind: "recipe" }>(null);
+  const [confirm, setConfirm] = useState<null | { kind: "review" } | { kind: "photo"; index: number } | { kind: "recipe" } | { kind: "made" }>(null);
   const [metric, setMetric] = useState(false); const [moreOpen, setMoreOpen] = useState(false); const [copied, setCopied] = useState(false);
   const [activeStep, setActiveStep] = useState<number | null>(null);
   const detail = detail0;
@@ -3150,14 +3451,25 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
     saveChecked(next);
   };
   const rating = avgRating(db, r.id);
+  // Made is explicit: the date mark is the toggle. A review/photo
+  // also counts as made, so removing Made when only a review holds
+  // it asks first and says the review goes too (photos stay).
+  const madeFromReview = !me.done[r.id] && isMade(me, r.id);
   const toggleDone = () => {
     if (!loggedIn) { onRequireLogin(); return; }
+    if (isMade(me, r.id)) { setConfirm({ kind: "made" }); return; }
+    updateMe((p) => ({ ...p,
+      done: { ...p.done, [r.id]: new Date().toISOString().slice(0, 10) } }));
+    onNotify("Marked as made. Tap Made again any time to remove it.");
+  };
+  const removeMade = () => {
     updateMe((p) => {
-      const done = { ...p.done };
-      if (done[r.id]) delete done[r.id];
-      else done[r.id] = new Date().toISOString().slice(0, 10);
-      return { ...p, done };
+      const done = { ...p.done }; delete done[r.id];
+      const ratings = { ...p.ratings }; delete ratings[r.id];
+      return { ...p, done, ratings };
     });
+    setConfirm(null);
+    onNotify("Made mark removed. Your bake photos are still here.");
   };
   const ownReview = me.ratings[r.id];
   // A review and its bake photo are one unit. Legacy reviews (no photo
@@ -3194,11 +3506,14 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
     const photo = draftPhoto
       ?? (/^https:\/\//.test(draftPhotoUrl.trim()) ? draftPhotoUrl.trim() : null);
     updateMe((p) => ({ ...p,
-      ratings: { ...p.ratings, [r.id]: { stars: draftStars, review: draftReview.trim(), photo: photo ?? "" } },
+      ratings: { ...p.ratings, [r.id]: { stars: draftStars || null, review: draftReview.trim(), photo: photo ?? "" } },
       photos: photo && !(p.photos[r.id] ?? []).includes(photo)
         ? { ...p.photos, [r.id]: [photo, ...(p.photos[r.id] ?? [])] } : p.photos,
       done: { ...p.done, [r.id]: p.done[r.id] ?? new Date().toISOString().slice(0, 10) } }));
     setReviewEdit(false);
+    onNotify(draftStars ? "Review saved — marked as made."
+      : draftReview.trim() ? "Review saved without stars — marked as made."
+      : "Photo saved — marked as made.");
   };
   const deleteReview = () => {
     // The pair goes together: review + its attached bake photo.
@@ -3287,7 +3602,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
               { rule: true },
               { text: `Baking Hub${r.sourceUrl ? ` · Source: ${r.sourceUrl}` : ""}`, size: 10 },
             ])}><Icon name="download" /> Download PDF</button>
-          {r.sourceUrl && <a className="icon-btn link-btn" href={r.sourceUrl} target="_blank" rel="noreferrer">Original <Icon name="external" /></a>}
+          {r.sourceUrl && <a className="icon-btn link-btn" href={safeHttps(r.sourceUrl) ?? undefined} target="_blank" rel="noreferrer">Original <Icon name="external" /></a>}
           </span>
         </div>
       </div>
@@ -3297,13 +3612,24 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
       <p className="meta byline">by {r.creator}
         {rating && <span className="stars"> · <Stars value={Math.round(rating.avg)} /> {rating.avg.toFixed(1)} ({rating.n})</span>}
         {isMade(me, r.id) && <span className="done-tag"> · made{me.done[r.id] ? ` ${me.done[r.id]}` : ""}</span>}</p>
-      {r.summary && <p className="headnote">{plainSummary(r.summary)}</p>}
+      {warningsOf(r as any).length > 0 && (
+        <div className="import-warnings" role="alert">
+          <strong>Check against the original:</strong>
+          <ul>{warningsOf(r as any).map((w, i) => <li key={i}>{w}</li>)}</ul>
+        </div>)}
+      {r.summary && <p className="headnote">
+        {(r as any).summaryDraft || (r as any).summaryIsDraft
+          ? <><span className="draft-label">Summary (draft)</span> {plainSummary(r.summary)}</>
+          : plainSummary(r.summary)}</p>}
 
       <div className={`recipe-hero${r.embedUrl || r.imageUrl ? "" : " noembed"}`}>
         {r.imageUrl
           ? <SafeImage src={r.imageUrl} alt={r.title} className="hero-img" label={r.title} loading="eager" />
-          : r.embedUrl
-          ? <iframe src={r.embedUrl} title={r.title} loading="lazy" scrolling="no" />
+          : safeHttps(r.embedUrl)
+          ? <iframe src={safeHttps(r.embedUrl)!} title={r.title} loading="lazy" scrolling="no"
+              sandbox="allow-scripts allow-same-origin allow-presentation"
+              referrerPolicy="strict-origin-when-cross-origin"
+              allow="encrypted-media; picture-in-picture; fullscreen" allowFullScreen />
           : <span className="media-initial">{r.title.charAt(0)}</span>}
       </div>
 
@@ -3327,12 +3653,17 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
         <button className="btn btn-primary btn-bake" onClick={() => setBaking(true)}><Icon name="whisk" /> Start baking mode</button>
         <ListenButton recipe={r} />
         <button type="button" aria-pressed={isMade(me, r.id)}
+          aria-label={isMade(me, r.id)
+            ? "Made — tap to remove the made mark" : "Mark as made"}
           className={`btn done-btn${isMade(me, r.id) ? " on" : ""}`}
           onClick={toggleDone}>
-          <Icon name="check" /> {isMade(me, r.id)
-            ? `Made${me.done[r.id] ? ` · ${fmtDate(me.done[r.id])}` : ""}`
+          <Icon name="check" /> {me.done[r.id]
+            ? `Made · ${fmtDate(me.done[r.id])}`
+            : madeFromReview ? "Made · from your review"
             : "I've made this"}
         </button>
+        {isMade(me, r.id) && (
+          <span className="made-note">Tap Made to remove it.</span>)}
       </div>
 
       <div className="recipe-cols">
@@ -3487,7 +3818,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
             </section>)}
           {r.sourceUrl && (
             <p className="source-credit">From {r.creator} ·{" "}
-              <a href={r.sourceUrl} target="_blank" rel="noreferrer">
+              <a href={safeHttps(r.sourceUrl) ?? undefined} target="_blank" rel="noreferrer">
                 {(() => { try { return new URL(r.sourceUrl).hostname.replace(/^www\./, ""); } catch { return "original"; } })()}
                 {" "}<Icon name="external" /></a></p>)}
         </section>
@@ -3508,16 +3839,18 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
             <button type="button" className="btn" onClick={onRequireLogin}>
               <Icon name="user" /> Log in to review</button>)}
         </div>
-        {db.profiles.filter((p) => p.ratings[r.id]?.review || p.ratings[r.id]?.stars).length === 0 && (
-          <p className="empty-note">No reviews yet — bake it and be the first to rate it.</p>)}
-        {db.profiles.filter((p) => p.ratings[r.id]?.review || p.ratings[r.id]?.stars).map((p) => {
+        {db.profiles.filter((p) => p.ratings[r.id]?.review || p.ratings[r.id]?.stars || p.ratings[r.id]?.photo).length === 0 && (
+          <p className="empty-note">No reviews yet — bake it, then add stars, words, a photo, or any mix.</p>)}
+        {db.profiles.filter((p) => p.ratings[r.id]?.review || p.ratings[r.id]?.stars || p.ratings[r.id]?.photo).map((p) => {
           const mine = loggedIn && p.id === me.id;
           return (
           <div key={p.id} className="review">
             <div className="rhead">
               <span><span className="monogram">{p.name.charAt(0)}</span> {p.name}{mine ? " (you)" : ""}</span>
               <span className="review-actions">
-                <Stars value={p.ratings[r.id].stars} />
+                {(p.ratings[r.id].stars ?? 0) > 0
+                  ? <Stars value={p.ratings[r.id].stars!} />
+                  : <span className="no-stars">No stars</span>}
                 {mine && <>
                   <button type="button" className="mini-btn" onClick={openReviewEditor}>
                     <Icon name="pencil" /> Edit</button>
@@ -3530,9 +3863,9 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
               {reviewPhotoOf(p) && (
                 <button type="button" className="review-photo" aria-label={`Enlarge ${p.name}'s bake photo`}
                   onClick={() => setPhotoView({ src: reviewPhotoOf(p)!, name: p.name,
-                    stars: p.ratings[r.id].stars, review: p.ratings[r.id].review })}>
+                    stars: p.ratings[r.id].stars ?? undefined, review: p.ratings[r.id].review })}>
                   {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={reviewPhotoOf(p)!} alt={`${p.name}'s bake`} />
+                  <img src={safePhoto(reviewPhotoOf(p)) ?? undefined} alt={`${p.name}'s bake`} />
                 </button>)}
               {p.ratings[r.id].review && <p>{p.ratings[r.id].review}</p>}
             </div>
@@ -3543,9 +3876,9 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
             <figure key={`${p.id}-${src.slice(0, 64)}`} className="bake-photo">
               <button type="button" className="bake-photo-open" aria-label={`View ${p.name}'s bake photo${p.ratings[r.id] ? " and review" : ""}`}
                 onClick={() => setPhotoView({ src, name: p.name,
-                  stars: p.ratings[r.id]?.stars, review: p.ratings[r.id]?.review })}>
+                  stars: p.ratings[r.id]?.stars ?? undefined, review: p.ratings[r.id]?.review })}>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={src} alt={`${p.name}'s bake`} loading="lazy" />
+                <img src={safePhoto(src) ?? undefined} alt={`${p.name}'s bake`} loading="lazy" />
               </button>
               {loggedIn && p.id === me.id && (
                 <button type="button" className="photo-delete" aria-label="Delete this photo"
@@ -3569,11 +3902,11 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
       {reviewEdit && createPortal(
         <div className="dialog-backdrop review-backdrop" onClick={(e) => { if (e.target === e.currentTarget) setReviewEdit(false); }}>
           <div className="dialog review-dialog" role="dialog" aria-modal="true"
-            aria-label={ownReview ? "Edit your review" : "Write a review"}
+            aria-labelledby="review-dialog-title"
             onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setReviewEdit(false); } trapTab(e, e.currentTarget); }}>
             <span className="sheet-handle" aria-hidden="true" />
             <div className="review-dialog-head">
-              <h3>{ownReview ? "Edit your review" : "Write a review"}</h3>
+              <h3 id="review-dialog-title">{ownReview ? "Edit your review" : "Write a review"}</h3>
               <button type="button" className="photo-btn review-close" autoFocus
                 aria-label="Close review editor" onClick={() => setReviewEdit(false)}>
                 <Icon name="x" /></button>
@@ -3584,7 +3917,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                 onDrop={(e) => { e.preventDefault(); const f = e.dataTransfer.files?.[0];
                   if (f) fileToPhoto(f, setDraftPhoto); }}>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={draftPhoto} alt="Your bake" />
+                <img src={safePhoto(draftPhoto) ?? undefined} alt="Your bake" />
                 <div className="draft-photo-actions">
                   <label className="mini-btn upload-label">
                     <Icon name="camera" /> Replace photo
@@ -3608,13 +3941,15 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                     placeholder="https://…" /></label>
               </>)}
             <StarPicker value={draftStars} onChange={setDraftStars} />
-            <p className="auth-note">Saving a rating marks this as made.</p>
+            <p className="auth-note">Stars are optional — save words only, a photo only, or any mix. Saving marks this as made; tap Made on the recipe to remove that mark.</p>
             <label className="field-label">Your review
               <textarea value={draftReview} onChange={(e) => setDraftReview(e.target.value)}
                 placeholder="Tweaks, timing, would you bake again?" rows={4} /></label>
             <div className="dialog-actions">
               <button type="button" className="btn" onClick={() => setReviewEdit(false)}>Cancel</button>
-              <button type="button" className="btn btn-primary" disabled={!draftStars && !draftReview.trim()}
+              <button type="button" className="btn btn-primary"
+                disabled={!draftStars && !draftReview.trim() && !draftPhoto
+                  && !/^https:\/\//.test(draftPhotoUrl.trim())}
                 onClick={saveReview}><Icon name="check" /> Save review</button>
             </div>
           </div>
@@ -3623,11 +3958,11 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
         <div className="dialog-backdrop review-backdrop"
           onClick={(e) => { if (e.target === e.currentTarget) setRecipeEdit(false); }}>
           <div className="dialog review-dialog recipe-edit-dialog" role="dialog" aria-modal="true"
-            aria-label="Edit your imported recipe"
+            aria-labelledby="recipe-edit-title"
             onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setRecipeEdit(false); } trapTab(e, e.currentTarget); }}>
             <span className="sheet-handle" aria-hidden="true" />
             <div className="review-dialog-head">
-              <h3>Edit recipe</h3>
+              <h3 id="recipe-edit-title">Edit recipe</h3>
               <button type="button" className="photo-btn review-close" autoFocus
                 aria-label="Close recipe editor" onClick={() => setRecipeEdit(false)}>
                 <Icon name="x" /></button>
@@ -3661,7 +3996,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
             {editDraft.imageUrl ? (
               <div className="draft-photo">
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={editDraft.imageUrl} alt="Recipe" />
+                <img src={safePhoto(editDraft.imageUrl) ?? undefined} alt="Recipe" />
                 <div className="draft-photo-actions">
                   <label className="mini-btn upload-label">
                     <Icon name="camera" /> Replace photo
@@ -3713,6 +4048,13 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
             }
             updateMe((p) => deleteOwnImported(p, r.id)); onClose(); })(); }}
           onCancel={() => setConfirm(null)} />)}
+      {confirm?.kind === "made" && (
+        <ConfirmDialog title="Remove the made mark?"
+          body={ownReview
+            ? "This recipe counts as made because of your review. Removing Made also removes your stars and review words. Your bake photos stay."
+            : "This recipe will no longer count as made. Your bake photos stay."}
+          confirmLabel="Remove made mark" onConfirm={removeMade}
+          onCancel={() => setConfirm(null)} />)}
       {confirm?.kind === "review" && (
         <ConfirmDialog title="Delete your review?"
           body={ownReviewPhoto
@@ -3731,10 +4073,10 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
           <div className="photo-view" role="dialog" aria-modal="true" aria-label={`${photoView.name}'s bake photo`}
             onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setPhotoView(null); } trapTab(e, e.currentTarget); }}>
             {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src={photoView.src} alt={`${photoView.name}'s bake`} />
+            <img src={safePhoto(photoView.src) ?? undefined} alt={`${photoView.name}'s bake`} />
             <div className="photo-view-meta">
               <span><span className="monogram">{photoView.name.charAt(0)}</span> {photoView.name}</span>
-              {photoView.stars ? <Stars value={photoView.stars} /> : null}
+              {photoView.stars ? <Stars value={photoView.stars} /> : <span className="no-stars">No stars</span>}
             </div>
             {photoView.review && <p className="photo-view-review">{photoView.review}</p>}
             <button type="button" className="btn photo-view-close" onClick={() => setPhotoView(null)} autoFocus>
@@ -4059,8 +4401,11 @@ function Assistant({ recipe: r, step, go, setTimerMins }: {
     try {
       const res = await fetch("/api/ai", { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ question: q, recipe: r, step }) });
-      const d = await res.json();
-      if (d.configured && d.answer) {
+      const d = await res.json().catch(() => ({}));
+      if (res.status === 401 || res.status === 429) {
+        setAiMode(apiMsg(res.status, d, "Answers from this recipe"));
+        setMsgs((m) => [...m, { who: "ai", text: local.text }]); speakText(local.text, 1);
+      } else if (d.configured && d.answer) {
         setAiMode(null);
         setMsgs((m) => [...m, { who: "ai", text: d.answer }]); speakText(d.answer, 1);
       } else {
@@ -4167,7 +4512,9 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
   const [dragId, setDragId] = useState<string | null>(null);
   const [draft, setDraft] = useState<null | { title: string; creator: string; summary: string;
     ingredients: string; method: string; imageUrl: string | null; sourceUrl: string | null;
-    timeText: string | null; yieldText: string | null; tools?: string }>(null);
+    timeText: string | null; yieldText: string | null; tools?: string;
+    warnings?: string[]; summaryDraft?: boolean }>(null);
+  const [pdfRange, setPdfRange] = useState("");
   // A guest's draft survives the login prompt (and a refresh): it is kept
   // on this device until it is saved to an account or replaced.
   const [draftRestored, setDraftRestored] = useState(false);
@@ -4203,34 +4550,48 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
     for (const p of photosRef.current) if (p.previewUrl) URL.revokeObjectURL(p.previewUrl);
   }, []);
 
-  const addPdf = async (file: File) => {
-    setBusy(true); setStatus(`Reading ${file.name}…`);
-    try {
-      const result = await readPdf(file);
-      if (result.kind === "text") {
-        const p = parsePasted(result.text);
-        const { timeText, yieldText } = labeledTimeYield(result.text);
-        setDraft({ title: p.title, creator: "PDF import", summary: "",
-          ingredients: p.ingredients.join("\n"), method: p.method.join("\n"),
-          tools: p.tools.join("\n"),
-          imageUrl: null, sourceUrl: null, timeText, yieldText });
-        setStatus(`Read ${result.pageCount} page${result.pageCount === 1 ? "" : "s"} from the PDF — ` +
-          "check it over below. Anything the PDF didn't show is highlighted, not guessed.");
-      } else {
-        setStatus("That PDF is scanned images, so its pages were added as photos below — " +
-          "check the order, then read the recipe from them.");
-        addFiles(result.pages);
+  const addPdfs = async (files: File[]) => {
+    setBusy(true);
+    const notes: string[] = [];
+    const texts: string[] = [];
+    const scanned: File[] = [];
+    const warnings: string[] = [];
+    for (const file of files) {
+      setStatus(`Reading ${file.name}…`);
+      try {
+        const result = await readPdf(file, { pageRange: pdfRange });
+        if (result.pagesRead < result.pageCount)
+          warnings.push(`${file.name}: read ${result.pagesRead} of ${result.pageCount} pages. ` +
+            "The rest were not read — add a page range below and add the PDF again if the recipe continues there.");
+        else notes.push(`${file.name}: read all ${result.pageCount} page${result.pageCount === 1 ? "" : "s"}.`);
+        if (result.kind === "text") texts.push(result.text);
+        else scanned.push(...result.pages);
+      } catch (e) {
+        notes.push(e instanceof PdfImportError ? e.message
+          : `${file.name} could not be read here. Screenshot the recipe pages and add those photos instead.`);
       }
-    } catch (e) {
-      setStatus(e instanceof PdfImportError ? e.message
-        : "That PDF couldn't be read here. Screenshot the recipe pages and add those photos instead.");
     }
+    if (texts.length) {
+      const joined = texts.join("\n");
+      const parsed = parsePasted(joined);
+      const { timeText, yieldText } = labeledTimeYield(joined);
+      setDraft({ title: parsed.title, creator: "PDF import", summary: "",
+        ingredients: parsed.ingredients.join("\n"), method: parsed.method.join("\n"),
+        tools: parsed.tools.join("\n"), warnings,
+        imageUrl: null, sourceUrl: null, timeText, yieldText });
+    }
+    if (scanned.length) addFiles(scanned);
+    setStatus([...notes, ...warnings,
+      texts.length ? "Check it over below. Anything the PDF did not show is highlighted, not guessed."
+        : scanned.length ? "Scanned pages were added as photos below — check the order, then read the recipe from them."
+        : ""].filter(Boolean).join(" "));
     setBusy(false);
   };
   const addFiles = (files: File[]) => {
     const pdfs = files.filter(isPdfFile);
     if (pdfs.length) {
-      void addPdf(pdfs[0]);
+      // Every PDF is read, in order — never just the first one.
+      void addPdfs(pdfs);
       files = files.filter((f) => !isPdfFile(f));
       if (!files.length) return;
     }
@@ -4316,6 +4677,10 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
    *  misreads stay visible in the draft next to the photo previews. */
   const readOnDevice = async (ready: PhotoItem[]): Promise<boolean> => {
     try {
+      /* OCR integrity note: tesseract.js loads its worker, core and
+         English data from a CDN by default. Self-hosting those three
+         assets (with pinned hashes) is the fix; until then on-device
+         OCR needs network for its first run and says so on failure. */
       const { createWorker } = await import("tesseract.js");
       let pageNo = 0;
       const worker = await createWorker("eng", undefined, {
@@ -4350,6 +4715,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
       setDraft({ title: p.title, creator: "Photo import", summary: "",
         ingredients: p.ingredients.join("\n"), method: p.method.join("\n"),
           tools: p.tools.join("\n"),
+        warnings: ["Read on this device — amounts can be misread. Check every number against your photos."],
         imageUrl: null, sourceUrl: null, timeText, yieldText });
       setStatus("Read on this device — check every amount against your photos above, then save. " +
         "Anything the photo didn't show was left blank, not guessed.");
@@ -4383,19 +4749,25 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ imageDataUrls }) });
       const d = await res.json().catch(() => ({}));
-      if (d.configured && d.recipe) {
+      if (res.status === 401 || res.status === 429) {
+        setPhotoStatus(ready.map((p) => p.id), "ready");
+        setStatus(apiMsg(res.status, d, "Photo reading needs login.") +
+          " Your photos are kept above.");
+        if (res.status === 401) onRequireLogin();
+      } else if (d.configured && d.recipe) {
+        const warnings = warningsOf(d);
         setDraft({ title: d.recipe.title ?? "", creator: "Photo import", summary: d.recipe.summary ?? "",
           ingredients: (d.recipe.ingredients ?? []).join("\n"), method: (d.recipe.method ?? []).join("\n"),
+          warnings, summaryDraft: Boolean(d.recipe.summary),
           imageUrl: null, sourceUrl: null, timeText: d.recipe.timeText ?? null, yieldText: d.recipe.yieldText ?? null });
         setPhotoStatus(ready.map((p) => p.id), "done");
-        const warnings: string[] = d.recipe.warnings ?? [];
         setStatus("Read from photo — check it against your photos above, then save." +
           (warnings.length ? ` Couldn't read: ${warnings.join(" ")}` : ""));
       } else if (d.configured === false) {
         await readOnDevice(ready);
       } else {
         // Vision failed on these photos; on-device OCR may still work.
-        setStatus(`${d.error ?? "Photo reading failed."} Trying on this device…`);
+        setStatus(`${apiMsg(res.status, d, "Photo reading failed.")} Trying on this device…`);
         await readOnDevice(ready);
       }
     } catch {
@@ -4424,7 +4796,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
         setStatus(q.ok
           ? (qd.duplicate ? "Already in the queue — it will be extracted for you."
             : "Queued — it will be extracted for you and appear in your book. Paste the caption below if you want it now.")
-          : (qd.error ?? "Could not queue that link — paste the caption/text below instead."));
+          : apiMsg(q.status, qd, "Could not queue that link — paste the caption/text below instead."));
       } catch { setStatus("Could not reach the queue — try again, or paste the caption/text below."); }
       setBusy(false);
       return;
@@ -4446,23 +4818,28 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
           setStatus(q.ok
             ? (qd.duplicate ? "That site blocked the import, and this link is already in the queue — it will be extracted for you."
               : "That site blocked the import, so I queued it — it will be extracted for you and appear in your book. You can also paste the caption/text below to add it now.")
-            : `${d.error ?? "Import failed."} Queueing did not work either (${qd.error ?? "try again"}) — paste the caption/text below instead.`);
+            : `${apiMsg(res.status, d, "Import failed.")} Queueing did not work either (${apiMsg(q.status, qd, "try again")}) — paste the caption/text below instead.`);
         } else if (d.blocked) {
-          setStatus(`${d.error ?? "That site blocked the import."} Log in and import again and it will be queued for extraction, or paste the caption/text below.`);
+          setStatus(`${apiMsg(res.status, d, "That site blocked the import.")} Log in and import again and it will be queued for extraction, or paste the caption/text below.`);
         } else {
-          setStatus(d.error ?? "Import failed — paste the text below instead.");
+          setStatus(apiMsg(res.status, d, "Import failed — paste the text below instead."));
+          if (res.status === 401) onRequireLogin();
         }
         setBusy(false); return;
       }
       const r = d.recipe;
       const parsed = r.ingredients.length || r.method.length ? null : parsePasted(r.rawText || "");
+      const warnings = warningsOf(d);
       setDraft({ title: r.title, creator: r.creator, summary: r.summary ?? "",
         ingredients: (r.ingredients.length ? r.ingredients : parsed?.ingredients ?? []).join("\n"),
         method: (r.method.length ? r.method : parsed?.method ?? []).join("\n"),
         tools: (r.tools?.length ? r.tools : parsed?.tools ?? []).join("\n"),
-        imageUrl: r.imageUrl, sourceUrl: r.sourceUrl, timeText: r.timeText, yieldText: r.yieldText });
-      setStatus(d.structured ? "Found the recipe — check it over, then save."
-        : "No structured recipe on that page — I prefilled what I could; edit before saving.");
+        warnings, summaryDraft: Boolean(r.summary),
+        imageUrl: safePhoto(r.imageUrl), sourceUrl: safeHttps(r.sourceUrl),
+        timeText: r.timeText, yieldText: r.yieldText });
+      setStatus((d.structured ? "Found the recipe — check it over, then save."
+        : "No structured recipe on that page — I prefilled what I could; edit before saving.")
+        + (warnings.length ? ` ${warnings.join(" ")}` : ""));
     } catch { setStatus("Couldn't fetch that link — paste the caption/text below instead."); }
     setBusy(false);
   };
@@ -4510,7 +4887,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
     };
     updateMe((p) => ({ ...p, imported: [...(p.imported ?? []), recipe],
       ratings: importStars > 0 || personalPhotos.length
-        ? { ...p.ratings, [id]: { stars: importStars, review: "",
+        ? { ...p.ratings, [id]: { stars: importStars || null, review: "",
             photo: personalPhotos[0] ?? "" } }
         : p.ratings,
       photos: personalPhotos.length
@@ -4535,12 +4912,18 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
   const readyCount = photos.filter((p) => p.status === "ready" || p.status === "done").length;
   return (
     <section className="import-panel">
-      <h2>Add a recipe</h2>
+      <h2 tabIndex={-1} data-view-heading>Add a recipe</h2>
       <p className="sub">Paste a reel, TikTok or recipe link, drop a photo of a recipe card or cookbook page, or paste the text. Reel links are extracted for you and land in the queue below.</p>
       <PhotoDropZone onFiles={addFiles} disabled={busy}
-        accept="image/*,.heic,.heif,application/pdf,.pdf"
-        label="Add recipe photos or a PDF"
-        hint={`Drag photos or a PDF here, paste a screenshot, or tap to choose — up to ${MAX_PHOTOS} photo pages, in reading order`} />
+        accept="image/*,.heic,.heif,application/pdf,.pdf" multiple
+        label="Add recipe photos or PDFs"
+        hint={`Drag photos or PDFs here, paste a screenshot, or tap to choose — up to ${MAX_PHOTOS} photo pages, in reading order. More than one PDF is fine; each is read in order.`} />
+      <label className="field-label pdf-range">PDF pages (optional)
+        <input type="text" value={pdfRange} onChange={(e) => setPdfRange(e.target.value)}
+          placeholder="All pages, or e.g. 2-4, 7" inputMode="text"
+          aria-label="PDF page range, for example 2 to 4" />
+        <span className="field-hint">Applies to every PDF you add. Long PDFs read the first
+          pages and warn you if the rest were not read.</span></label>
       {photos.length > 0 && (
         <>
           <ul className="photo-list" aria-label="Recipe photos to read">
@@ -4632,13 +5015,18 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
         return (
         <div className="import-draft">
           <h3>Preview — edit anything</h3>
+          {(draft.warnings?.length ?? 0) > 0 && (
+            <div className="import-warnings" role="alert">
+              <strong>Not fully read — check these:</strong>
+              <ul>{draft.warnings!.map((w, i) => <li key={i}>{w}</li>)}</ul>
+            </div>)}
           <MissingFieldsNote missing={missing} />
           {draft.imageUrl &&
             <SafeImage src={draft.imageUrl} className="import-img" label={draft.title} />}
           <label>Title<input className={missingClass(missing, "title")} value={draft.title}
             placeholder="Missing — add the title" onChange={(e) => setDraft({ ...draft, title: e.target.value })} /></label>
           <label>Creator / source<input value={draft.creator} onChange={(e) => setDraft({ ...draft, creator: e.target.value })} /></label>
-          <label>Summary<textarea rows={2} className={missingClass(missing, "summary")} value={draft.summary}
+          <label>{draft.summaryDraft ? "Summary (draft — check it says only what the source shows)" : "Summary"}<textarea rows={2} className={missingClass(missing, "summary")} value={draft.summary}
             placeholder="Missing — one plain sentence" onChange={(e) => setDraft({ ...draft, summary: e.target.value })} /></label>
           <div className="edit-row">
             <label>Time (as shown)<input className={missingClass(missing, "time")}
@@ -4682,7 +5070,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
                 {personalPhotos.map((src, i) => (
                   <li key={i}>
                     {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src={src} alt={`Your bake photo ${i + 1}`} />
+                    <img src={safePhoto(src) ?? undefined} alt={`Your bake photo ${i + 1}`} />
                     <button type="button" className="mini-btn"
                       aria-label={`Remove your photo ${i + 1}`}
                       onClick={() => setPersonalPhotos(personalPhotos.filter((_, j) => j !== i))}>
@@ -4760,6 +5148,9 @@ function PantryScan({ data, me, updateMe }: {
     setBusy(true); setProgress(0); setCandidates(null); setRawText("");
     setStatus("Reading your photo on this device… the first scan takes a little longer.");
     try {
+      /* Same OCR integrity note as Import: tesseract.js fetches its
+         worker/core/language data from a CDN by default; self-host
+         with pinned hashes to remove that dependency. */
       const { default: Tesseract } = await import("tesseract.js");
       // Grayscale + contrast-stretched + upscaled render reads far
       // better than the raw photo; fall back to the file itself.
@@ -4856,6 +5247,7 @@ function PantrySheet({ data, me, recipes, updateMe, onClose, onOpen, backLabel }
 }) {
   const [custom, setCustom] = useState("");
   const [customTool, setCustomTool] = useState("");
+  const [pantryFilter, setPantryFilter] = useState("");
   const myTools = me.tools ?? [];
   const toggleTool = (tool: string) => updateMe((p) => {
     const owned = p.tools ?? [];
@@ -4888,11 +5280,26 @@ function PantrySheet({ data, me, recipes, updateMe, onClose, onOpen, backLabel }
     .map((x) => ({ ...x, days: Math.ceil((new Date(x.exp + "T12:00:00").getTime() - Date.now()) / 86400000) }))
     .filter((x) => x.days <= 7)
     .sort((a, b) => a.days - b.days);
+  const customOwned = [...new Set(mine.filter((ing) =>
+    !all.some(([known]) => known === ing)))].sort((a, b) => a.localeCompare(b));
+  const chipRows: [string, number | null][] = [
+    ...customOwned.map((ing) => [ing, null] as [string, number | null]),
+    ...[...all].sort((a, b) =>
+      Number(mine.includes(b[0])) - Number(mine.includes(a[0])) || b[1] - a[1]),
+  ].filter(([ing]) => !pantryFilter.trim()
+    || ing.includes(pantryFilter.trim().toLowerCase()));
   return (
     <Backdrop onClose={onClose}><div className="sheet">
-      <button className="btn" onClick={onClose}>{backLabel}</button>
+      <div className="sheet-top">
+        <button className="btn" onClick={onClose}>{backLabel}</button>
+        <button type="button" className="icon-btn sheet-close" aria-label="Close pantry"
+          onClick={onClose}><Icon name="x" /> Close</button>
+      </div>
       <h2 style={{ fontFamily: "Fraunces,serif" }}>{me.name}&apos;s pantry</h2>
-      <PantryScan data={data} me={me} updateMe={updateMe} />
+      <details className="pantry-scan-details">
+        <summary>Scan a receipt or pantry photo</summary>
+        <PantryScan data={data} me={me} updateMe={updateMe} />
+      </details>
 
       {soon.length > 0 && (
         <p className="pantry-soon" role="status">
@@ -4919,12 +5326,26 @@ function PantrySheet({ data, me, recipes, updateMe, onClose, onOpen, backLabel }
           </div>
         </section>)}
 
-      <h3 className="pantry-subhead">What you have</h3>
-      <div className="variant-row">{all.map(([ing, n]) => (
+      <h3 className="pantry-subhead">What you have
+        <span className="pantry-owned-count"> · {mine.length} owned</span></h3>
+      {mine.length === 0 && (
+        <p className="pantry-note">Nothing in your pantry yet — tap ingredients below,
+          add your own, or scan a receipt. Recipes then show what you can make now.</p>)}
+      <label className="field-label pantry-filter">Find an ingredient
+        <input type="search" value={pantryFilter}
+          onChange={(e) => setPantryFilter(e.target.value)}
+          placeholder="Filter ingredients…" aria-label="Filter pantry ingredients" /></label>
+      {chipRows.length ? (
+      <div className="variant-row">{chipRows.map(([ing, n]) => (
         <button key={ing} type="button" aria-pressed={mine.includes(ing)}
           aria-label={`${mine.includes(ing) ? "Remove" : "Add"} ${ing} ${mine.includes(ing) ? "from" : "to"} pantry`}
           className={`pantry-chip${mine.includes(ing) ? " on owned" : ""}`} onClick={() => toggle(ing)}>
-          {mine.includes(ing) && <Icon name="check" />}{ing} <span className="pantry-chip-n">{n}</span></button>))}</div>
+          {mine.includes(ing) && <Icon name="check" />}{ing}
+          {n === null ? <span className="pantry-chip-n">yours</span>
+            : <span className="pantry-chip-n">{n}</span>}</button>))}</div>
+      ) : (
+        <p className="pantry-note">No ingredient matches “{pantryFilter.trim()}”.
+          Add it below and it becomes one of your chips.</p>)}
       <form onSubmit={(e) => { e.preventDefault(); const ing = cleanIngredient(custom); if (ing && !mine.includes(ing)) toggle(ing); setCustom(""); }}
         className="pantry-add">
         <input type="text" value={custom} onChange={(e) => setCustom(e.target.value)} placeholder="Add ingredient…"
@@ -5095,7 +5516,11 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
         headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) {
-        if (d.code !== "unclaimed") setStatus(d.error ?? "That did not work — try again.");
+        if (d.code === "claim-code-required" || d.code === "claim_code_required" || d.needsClaimCode || d.requireClaimCode) {
+          setNeedsClaimCode(true);
+          setStatus("Enter the claim code for this account, then try again.");
+        } else if (d.code !== "unclaimed")
+          setStatus(apiMsg(res.status, d, "That did not work — try again."));
         return d;
       }
       return d;
@@ -5121,6 +5546,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
       else if (d?.code === "unclaimed") {
         // Existing profile with no password yet: set one to claim it.
         setMode("claim"); setConfirm("");
+        if (d.needsClaimCode || d.requireClaimCode) setNeedsClaimCode(true);
         setStatus("");
       }
       return;
@@ -5135,6 +5561,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
       const local = db.profiles.find((p) => p.name.trim().toLowerCase() === user.toLowerCase());
       const d = await authCall({ action: "claim", username: user,
         profileId: local?.id, password, snapshot: local,
+        ...(claimCode.trim() ? { claimCode: claimCode.trim(), code: claimCode.trim() } : {}),
         ...(email ? { email } : {}) });
       if (d?.me) { setPassword(""); setConfirm(""); onAuth(d.me.id); }
     } else {
@@ -5250,19 +5677,22 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
       setPhotoStatus("That photo couldn't be read here — try a JPG or PNG screenshot of it.");
     }
   };
-  const rated = Object.values(me.ratings).filter((r) => r.stars > 0);
-  const avgRating = rated.length ? (rated.reduce((a, r) => a + r.stars, 0) / rated.length).toFixed(1) : "—";
+  const rated = Object.values(me.ratings).filter((r) => (r.stars ?? 0) > 0);
+  const avgRating = rated.length ? (rated.reduce((a, r) => a + (r.stars ?? 0), 0) / rated.length).toFixed(1) : "—";
   // Made recipes can come from anywhere in the book — seed recipes,
   // imported ones, and extractor-queue recipes. Looking only in
   // data.recipes (the seed set) made this list show empty while the
   // "recipes made" count above it was non-zero. Rows whose recipe is
   // truly gone stay visible as such instead of silently vanishing.
   const [bakeSort, setBakeSort] = useState<"recent" | "rating">("recent");
-  const [profileTab, setProfileTab] = useState<"bakes" | "uploaded" | "photos" | "following">("bakes");
+  const [profileTab, setProfileTab] = useState<"bakes" | "favorites" | "uploaded" | "photos" | "following">("bakes");
   const [showAllPhotos, setShowAllPhotos] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Recipe | null>(null);
   const [favOnly, setFavOnly] = useState(false);
   const [showAllBakes, setShowAllBakes] = useState(false);
+  const [showAllFavorites, setShowAllFavorites] = useState(false);
+  const [claimCode, setClaimCode] = useState("");
+  const [needsClaimCode, setNeedsClaimCode] = useState(false);
   const allBakes = madeIds(me)
     .map((id) => ({ id, date: me.done[id] ? String(me.done[id]).slice(0, 10) : "",
       recipe: recipes.find((x) => x.id === id)
@@ -5294,10 +5724,12 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
   ].filter(Boolean).join(" · ");
   return (
     <Backdrop onClose={onClose}><div className="sheet account-sheet">
-      <div className="account-top">
+      <div className="account-top sheet-top">
         <button className="btn" onClick={onClose}>{backLabel}</button>
         <span className="account-top-actions">
           {loggedIn && <button className="btn" onClick={onLogOut}>Log out</button>}
+          <button type="button" className="icon-btn sheet-close" aria-label="Close profile"
+            onClick={onClose}><Icon name="x" /> Close</button>
         </span>
       </div>
 
@@ -5309,8 +5741,8 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
             onDragLeave={() => setAvatarDrag(false)}
             onDrop={(e) => { e.preventDefault(); setAvatarDrag(false);
               const f = e.dataTransfer.files?.[0]; if (f) void setProfilePhoto(f); }}>
-            {me.avatarUrl
-              ? <img src={me.avatarUrl} alt="" />
+            {safePhoto(me.avatarUrl)
+              ? <img src={safePhoto(me.avatarUrl)!} alt="" />
               : me.name.trim().charAt(0).toUpperCase() || "B"}
             <span className="account-avatar-cam" aria-hidden="true"><Icon name="camera" /></span>
             <input type="file" accept="image/*" className="visually-hidden"
@@ -5397,6 +5829,12 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                   autoComplete={mode === "login" ? "current-password" : "new-password"}
                   onChange={(e) => { setPassword(e.target.value); setStatus(""); }}
                   placeholder={mode === "login" ? "Your password" : "At least 8 characters"} /></label>)}
+            {mode === "claim" && needsClaimCode && (
+              <label>Claim code
+                <input type="text" value={claimCode} autoComplete="one-time-code"
+                  autoCapitalize="characters"
+                  onChange={(e) => { setClaimCode(e.target.value); setStatus(""); }}
+                  placeholder="Code you were given for this account" /></label>)}
             {(mode === "register" || mode === "claim") && (<>
               <label>Password again
                 <input type="password" value={confirm} autoComplete="new-password"
@@ -5449,6 +5887,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
       {loggedIn && (
         <div className="profile-tabs" role="group" aria-label="Your profile">
           {([["bakes", "Bakes", allBakes.length],
+             ["favorites", "Favorites", favorites.length],
              ["uploaded", "Uploaded", uploaded.length],
              ["photos", "Photos", photoCount],
              ["following", "Following", following.length]] as const)
@@ -5511,14 +5950,15 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
           )}
         </section>)}
 
-      {loggedIn && profileTab === "bakes" && favorites.length > 0 && (
+      {loggedIn && profileTab === "favorites" && (
         <section className="account-section" aria-labelledby="account-favorites">
           <div className="account-section-head">
             <h3 id="account-favorites">Favorites</h3>
             <span>{favorites.length} saved</span>
           </div>
+          {favorites.length ? (<>
           <ul className="account-bakes">
-            {favorites.slice(0, 6).map((recipe) => (
+            {(showAllFavorites ? favorites : favorites.slice(0, 6)).map((recipe) => (
               <li key={recipe.id}>
                 <button type="button" onClick={() => onOpen(recipe.id)}>
                   <span className="account-bake-title">{recipe.title}</span>
@@ -5531,6 +5971,13 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                 </button>
               </li>))}
           </ul>
+          {favorites.length > 6 && (
+            <button type="button" className="btn ghost small" aria-expanded={showAllFavorites}
+              onClick={() => setShowAllFavorites(!showAllFavorites)}>
+              {showAllFavorites ? "Show fewer" : `Show all ${favorites.length} favorites`}</button>)}
+          </>) : (
+            <p className="account-empty">No favorites yet — tap Save on a recipe
+              and it will show here.</p>)}
         </section>)}
 
       {loggedIn && profileTab === "uploaded" && (
@@ -5756,7 +6203,7 @@ function durationSeconds(m: RegExpMatchArray): number {
  *  modal can default to the midpoint and offer either end. */
 function durationRange(m: RegExpMatchArray): { low: number; high: number } {
   const g = m.groups ?? {};
-  const cap = (n: number) => Math.min(6 * 3600, Math.round(n));
+  const cap = (n: number) => Math.min(48 * 3600, Math.round(n)); // over 6 hr is allowed; the timer panel warns first
   if (g.ch) { const s = cap(parseFloat(g.ch) * 3600 + parseFloat(g.cm) * 60);
     return { low: s, high: s }; }
   const unit = (g.ru ?? g.u ?? "").toLowerCase();
@@ -5847,13 +6294,13 @@ function GlobalSearch({ recipes, techniques, ideas, onClose, onOpenRecipe, onWat
     .slice(0, query ? 8 : 5)
     .map((r) => ({ key: `d${r.shortcode}`, title: r.title,
       sub: `${r.creator} · reel`, img: r.thumbnailUrl,
-      act: () => { onWatch(); window.open(r.url, "_blank", "noreferrer"); } }));
+      act: () => { onWatch(); const u = safeHttps(r.url); if (u) window.open(u, "_blank", "noreferrer"); } }));
   const ideaHits: SearchHit[] = ideas
     .filter((i) => match(i.title, i.creator, i.tags.join(" "), i.summary))
     .slice(0, 4)
     .map((i) => ({ key: `i${i.id}`, title: i.title, sub: `${i.creator} · fresh idea`,
       img: i.imageUrl ?? null,
-      act: () => { if (i.sourceUrl) window.open(i.sourceUrl, "_blank", "noreferrer"); onClose(); } }));
+      act: () => { const u = safeHttps(i.sourceUrl); if (u) window.open(u, "_blank", "noreferrer"); onClose(); } }));
   const groups: { label: string; hits: SearchHit[] }[] = [
     { label: "Recipes", hits: recipeHits },
     { label: "Techniques", hits: techniqueHits },
@@ -5864,7 +6311,8 @@ function GlobalSearch({ recipes, techniques, ideas, onClose, onOpenRecipe, onWat
   useEffect(() => { setCursor(0); }, [q]);
   return (
     <div className="dialog-backdrop search-backdrop" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="global-search" role="dialog" aria-modal="true" aria-label="Search everything" onKeyDown={(e) => trapTab(e, e.currentTarget)}>
+      <div className="global-search" role="dialog" aria-modal="true" aria-labelledby="global-search-title" onKeyDown={(e) => trapTab(e, e.currentTarget)}>
+        <h2 id="global-search-title" className="sr-only">Search everything</h2>
         <label className="global-search-box">
           <Icon name="search" />
           <input ref={inputRef} type="search" value={q} onChange={(e) => setQ(e.target.value)}
@@ -5959,7 +6407,11 @@ function CookbookSheet({ recipes, me, loggedIn, onClose, backLabel }: {
   };
   return (
     <Backdrop onClose={onClose}><div className="sheet cookbook-sheet">
-      <button className="btn" onClick={onClose}>{backLabel}</button>
+      <div className="sheet-top">
+        <button className="btn" onClick={onClose}>{backLabel}</button>
+        <button type="button" className="icon-btn sheet-close" aria-label="Close cookbook"
+          onClick={onClose}><Icon name="x" /> Close</button>
+      </div>
       <h2>Make a cookbook</h2>
       <div className="cookbook-controls">
         <label className="field-label">Book title
@@ -5999,7 +6451,14 @@ function CookbookSheet({ recipes, me, loggedIn, onClose, backLabel }: {
             </label>
           </li>))}
       </ul>
-      {!shown.length && <p className="empty-note">No recipes match that search.</p>}
+      {!shown.length && <p className="empty-note">{quick === "favs"
+          ? "No favorites to pick yet — save a recipe first, or clear this filter."
+          : quick === "made" ? "Nothing made to pick yet — clear this filter to see every recipe."
+          : filter.trim() ? `No recipes match “${filter.trim()}” — try a shorter search.`
+          : "No recipes here yet."}
+          {(quick || filter.trim()) &&
+            <button type="button" className="text-link"
+              onClick={() => { setQuick(""); setFilter(""); }}>Clear filters</button>}</p>}
       <div className="cookbook-foot">
         <span>{chosen.length} recipe{chosen.length === 1 ? "" : "s"} picked</span>
         <button type="button" className="btn btn-primary" disabled={!chosen.length} onClick={make}>
@@ -6014,6 +6473,9 @@ type QueueItem = {
   notes: string; submittedByName: string;
   status: "pending" | "processing" | "done" | "failed";
   resultRecipe: Recipe | null; error: string | null; createdAt: string;
+  updatedAt?: string | null; attempts?: number;
+  canCancel?: boolean; canRetry?: boolean;
+  cancellable?: boolean; retryable?: boolean;
 };
 
 function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted, queueOnly }: {
@@ -6028,14 +6490,48 @@ function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted, que
   const [items, setItems] = useState<QueueItem[]>([]);
   const [configured, setConfigured] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false); const [status, setStatus] = useState("");
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [queueError, setQueueError] = useState("");
 
-  const refresh = async () => {
+  const refresh = async (cursor?: string) => {
     try {
-      const d = await (await fetch("/api/extractor")).json();
+      const res = await fetch(cursor
+        ? `/api/extractor?cursor=${encodeURIComponent(cursor)}` : "/api/extractor");
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setQueueError(apiMsg(res.status, d, "The queue could not load — try again."));
+        if (res.status === 401) onRequireLogin();
+        return;
+      }
+      setQueueError("");
       setConfigured(Boolean(d.configured));
-      setItems(d.items ?? []);
-      if (d.configured) onExtracted(d.recipes ?? []);
-    } catch { setConfigured(false); }
+      setNextCursor(d.hasMore === false ? null
+        : (d.nextCursor ?? d.cursor ?? null) ? String(d.nextCursor ?? d.cursor) : null);
+      setItems((prev) => cursor
+        ? [...new Map([...prev, ...(d.items ?? [])].map((i: QueueItem) => [i.id, i] as const)).values()]
+        : (d.items ?? []));
+      if (d.configured && !cursor) onExtracted(d.recipes ?? []);
+    } catch { setConfigured(false); setQueueError("The queue could not load — check your connection."); }
+  };
+  const queueAction = async (item: QueueItem, action: "cancel" | "retry") => {
+    setBusy(true); setStatus("");
+    try {
+      const res = await fetch("/api/extractor", { method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action, id: item.id, queueId: item.id }) });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStatus(apiMsg(res.status, d,
+          action === "cancel" ? "That could not be cancelled — it may already be running."
+            : "That could not be retried — try again in a little while."));
+        if (res.status === 401) onRequireLogin();
+      } else {
+        setStatus(action === "cancel" ? "Cancelled — it will not be extracted."
+          : "Queued again — it will appear in Recipes when it is ready.");
+        await refresh();
+      }
+    } catch { setStatus("Could not reach the queue — try again in a moment."); }
+    setBusy(false);
   };
   useEffect(() => { refresh(); }, []); // eslint-disable-line
 
@@ -6046,8 +6542,11 @@ function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted, que
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ url: url.trim() || undefined, text: text.trim() || undefined,
           photoUrl: photoUrl.trim() || undefined, notes: notes.trim() || undefined }) });
-      const d = await res.json();
-      if (!res.ok) { setStatus(d.error ?? "Could not queue that — check the link and try again."); }
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStatus(apiMsg(res.status, d, "Could not queue that — check the link and try again."));
+        if (res.status === 401) onRequireLogin();
+      }
       else {
         setStatus(d.message ?? "Queued — it will appear in Recipes when it is ready.");
         setUrl(""); setText(""); setPhotoUrl(""); setNotes("");
@@ -6080,7 +6579,7 @@ function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted, que
           <button className="btn btn-primary" onClick={() => loggedIn ? submit() : onRequireLogin()}
             disabled={busy || (loggedIn && (configured === false || (!url.trim() && !text.trim() && !photoUrl.trim())))}>
             {busy ? <><BakingTraceInline label="Queueing" /> Queueing</> : loggedIn ? "Add to my recipe book" : "Log in to add"}</button>
-          <button className="btn" onClick={refresh} disabled={busy}><Icon name="refresh" /> Refresh</button>
+          <button className="btn" onClick={() => void refresh()} disabled={busy}><Icon name="refresh" /> Refresh</button>
         </div>
         {configured === false && <p className="import-status" role="status">
           Saving is unavailable right now — try again in a little while.</p>}
@@ -6089,7 +6588,12 @@ function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted, que
 
       <div className="account-section-head extractor-queue-head">
         <h3>Queue</h3><span>{items.length ? `${items.length} submitted` : "Nothing queued yet"}</span>
+        <button type="button" className="btn" onClick={() => void refresh()} disabled={busy}>
+          <Icon name="refresh" /> Refresh queue</button>
       </div>
+      {queueError && <p className="import-status" role="alert">{queueError}
+        <button type="button" className="text-link" onClick={() => void refresh()}>Retry</button></p>}
+      {status && queueOnly && <p className="import-status" role="status">{status}</p>}
       {items.length ? (
         <ul className="extractor-queue">
           {items.map((item) => (
@@ -6102,17 +6606,33 @@ function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted, que
                   : <span className="extractor-item-title">
                       {item.url ?? item.photoUrl ?? (item.text ? item.text.slice(0, 90) : "Untitled submission")}</span>}
                 <span className="extractor-item-meta">
-                  {item.submittedByName} · {new Date(item.createdAt).toLocaleDateString()}
+                  {item.submittedByName} · {queueAge(item.createdAt)}
+                  {item.attempts ? ` · ${item.attempts} attempt${item.attempts === 1 ? "" : "s"}` : ""}
                   {item.notes ? ` · ${item.notes}` : ""}
-                  {item.status === "failed" && item.error ? ` · ${item.error}` : ""}
                 </span>
+                {item.status === "failed" && item.error && (
+                  <details className="tech-details">
+                    <summary>Why it failed</summary><p>{item.error}</p>
+                  </details>)}
+                {((item.canCancel || item.cancellable) && item.status !== "done") && (
+                  <button type="button" className="btn" disabled={busy}
+                    onClick={() => void queueAction(item, "cancel")}>Cancel</button>)}
+                {((item.canRetry || item.retryable) && item.status === "failed") && (
+                  <button type="button" className="btn" disabled={busy}
+                    onClick={() => void queueAction(item, "retry")}>Retry</button>)}
               </span>
             </li>
           ))}
         </ul>
       ) : (
-        <p className="account-empty">Nothing queued yet.{loggedIn ? " Paste a reel above to add it." : " Log in to add a reel of your own."}</p>
+        <p className="account-empty">Nothing queued yet.{loggedIn
+          ? " Paste a reel link above and it will be extracted for you."
+          : " Log in to add a reel of your own."}
+          {!loggedIn && <button type="button" className="text-link" onClick={onRequireLogin}>Log in</button>}</p>
       )}
+      {nextCursor && (
+        <button type="button" className="btn" disabled={busy}
+          onClick={() => void refresh(nextCursor)}>Load more of the queue</button>)}
     </section>
   );
 }

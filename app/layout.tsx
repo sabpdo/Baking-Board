@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Fraunces, Inter } from "next/font/google";
 import "./globals.css";
 import TimerProvider from "./TimerSystem";
+import { KeepAwakeProvider } from "./keepAwake";
 
 const fraunces = Fraunces({ subsets: ["latin"], style: ["normal", "italic"], variable: "--font-serif", display: "swap" });
 const inter = Inter({ subsets: ["latin"], variable: "--font-sans", display: "swap" });
@@ -43,7 +44,7 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en" className={`${fraunces.variable} ${inter.variable}`}>
-      <body><TimerProvider>{children}</TimerProvider></body>
+      <body><KeepAwakeProvider><TimerProvider>{children}</TimerProvider></KeepAwakeProvider></body>
     </html>
   );
 }

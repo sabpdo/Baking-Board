@@ -26,7 +26,9 @@ export interface BoardData { recipes: Recipe[]; ideas: Idea[]; pantry: string[];
  *  bake photo URL (also present in Profile.photos). Undefined = legacy
  *  review (first bake photo is treated as attached); "" = explicitly
  *  no photo. */
-export interface Rating { stars: number; review: string; photo?: string }
+/** stars is null for a review-only entry (written review, no star
+ *  rating); older clients only ever send 1-5. */
+export interface Rating { stars: number | null; review: string; photo?: string }
 /** Per-ingredient pantry detail for use-it-up suggestions. */
 export interface PantryMeta { expires?: string; quantity?: string }
 export interface ReelCollection { id: string; name: string; urls: string[] }
@@ -56,7 +58,9 @@ export interface Profile {
   avatarUrl?: string | null;
   /** Short public caption under the baker's name (profile + Discover). */
   caption?: string;
-  /** True once the profile has a password (claimed); set by the server. */
+  /** Own profile only: true once it has a password. Public profiles
+   *  always report claimed:true so unclaimed accounts cannot be
+   *  enumerated as claim targets. */
   claimed?: boolean;
   /** Server sync version (own profile only); stale saves conflict. */
   syncVersion?: number;

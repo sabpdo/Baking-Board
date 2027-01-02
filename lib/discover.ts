@@ -1,6 +1,7 @@
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import seed from "@/lib/discover-seed.json";
 import { decodeEntities } from "@/lib/import-sections";
+import { safeDiscoverMediaUrl } from "@/lib/validate";
 
 export interface DiscoverReel {
   shortcode: string; url: string; embedUrl: string; title: string;
@@ -37,10 +38,10 @@ export function cleanReel(input: any): DiscoverReel | null {
   const title = decodeEntities(String(input.title ?? "")).trim().slice(0, 140);
   const caption = cleanCaption(title, String(input.caption ?? ""));
   if (!BAKING.test(`${title} ${caption} ${input.searchQuery ?? ""}`)) return null;
-  const thumb = typeof input.thumbnailUrl === "string" && /^https:\/\//.test(input.thumbnailUrl)
-    ? input.thumbnailUrl : null;
-  const videoUrl = typeof input.videoUrl === "string" && /^https:\/\//.test(input.videoUrl)
-    ? input.videoUrl : null;
+  // Stored media URLs are allowlisted to Instagram CDNs: a cron
+  // payload cannot plant an arbitrary https thumbnail/video host.
+  const thumb = safeDiscoverMediaUrl(input.thumbnailUrl);
+  const videoUrl = safeDiscoverMediaUrl(input.videoUrl);
   return {
     shortcode,
     url: `https://www.instagram.com/reel/${shortcode}/`,
@@ -98,6 +99,7 @@ export function varietyOrder(reels: DiscoverReel[], day = watchDayKey()): Discov
     jitter: hashStr(`${day}:${r.shortcode}`),
     themeSpin: hashStr(`${day}:theme:${reelTheme(r)}`),
   }));
+  pool.sort((a, b) => (a.jitter * 2 + a.themeSpin) - (b.jitter * 2 + b.themeSpin));
   const out: typeof pool = [];
   const themeN = new Map<string, number>(), queryN = new Map<string, number>(),
     creatorN = new Map<string, number>();
@@ -106,7 +108,10 @@ export function varietyOrder(reels: DiscoverReel[], day = watchDayKey()): Discov
     const pos = out.length;
     const prev = out[out.length - 1];
     let best = -1, bestScore = Infinity;
-    for (let k = 0; k < pool.length; k++) {
+    // Bounded scan window (pool presorted by jitter below): keeps
+    // ordering near-linear instead of O(n^2) on large seeds.
+    const scan = Math.min(pool.length, 90);
+    for (let k = 0; k < scan; k++) {
       const c = pool[k];
       // Hard caps early: no theme floods the first screenfuls.
       if (pos < 20 && (queryN.get(c.query) ?? 0) >= 2) continue;
@@ -191,7 +196,7 @@ export async function listReels(limit = 240): Promise<{ configured: boolean; ree
     title: decodeEntities(r.title ?? ""),
     creator: decodeEntities(r.creator ?? ""),
     caption: cleanCaption(r.title ?? "", r.caption ?? ""),
-    thumbnailUrl: r.thumbnail_url ?? `https://www.instagram.com/p/${r.shortcode}/media/?size=l`,
+    thumbnailUrl: safeDiscoverMediaUrl(r.thumbnail_url) ?? `https://www.instagram.com/p/${r.shortcode}/media/?size=l`,
     searchQuery: decodeEntities(r.search_query ?? ""),
     discoveredAt: r.discovered_at,
   }));

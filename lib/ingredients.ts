@@ -32,20 +32,121 @@ export function displayIngredient(raw: string): { name: string; note: string | n
     return { name: parts[0], note: parts.slice(1).join(", ") };
   return { name: cleaned, note: null };
 }
+/** Pantry identity (audit item 26): an ingredient is "had" only when
+ *  the pantry holds that exact ingredient, a true synonym, or an
+ *  explicitly listed substitution. Substring matching used to say
+ *  pantry "sugar" covers "brown sugar", "cream" covers "cream
+ *  cheese", and "flour" covers "almond flour" — all false. Generic
+ *  names cover only their plain form ("flour" = all-purpose flour,
+ *  "sugar" = granulated sugar), never a qualified variant. */
+const SYNONYMS: Record<string, string> = {
+  "granulated sugar": "sugar", "white sugar": "sugar",
+  "white granulated sugar": "sugar",
+  "confectioners sugar": "powdered sugar",
+  "confectioner sugar": "powdered sugar", "icing sugar": "powdered sugar",
+  "all purpose flour": "flour", "plain flour": "flour",
+  "ap flour": "flour",
+  "heavy whipping cream": "heavy cream",
+  "bicarbonate of soda": "baking soda", "bicarb soda": "baking soda",
+  "cornflour": "cornstarch", "corn starch": "cornstarch",
+  "cocoa": "cocoa powder",
+  "caster sugar": "caster sugar", // distinct from granulated; see subs
+  "superfine sugar": "caster sugar",
+  "kosher salt": "salt", "sea salt": "salt", "table salt": "salt",
+  "fine salt": "salt",
+  "whole milk": "milk",
+  "large egg": "egg", "egg": "egg",
+  "vanilla essence": "vanilla extract",
+  "double cream": "double cream", // richer than heavy; not a synonym
+};
+/** Explicit substitutions: needed -> pantry items that may stand in.
+ *  Deliberately short and one-directional; anything not listed here
+ *  (brown sugar for sugar, cream cheese for cream, almond flour for
+ *  flour) is missing, not assumed. */
+export const PANTRY_SUBSTITUTIONS: Record<string, string[]> = {
+  "sugar": ["caster sugar"],
+  "caster sugar": ["sugar"],
+  "butter": ["unsalted butter", "salted butter"],
+  "unsalted butter": ["butter"],
+  "salted butter": ["butter"],
+  "milk": ["whole milk", "2% milk", "skim milk", "low fat milk"],
+  "egg": ["large egg"],
+  "egg yolk": ["egg"],
+  "egg white": ["egg"],
+  "lemon juice": ["lemon"],
+  "lime juice": ["lime"],
+  "orange juice": ["orange"],
+  "lemon zest": ["lemon"],
+  "lime zest": ["lime"],
+  "orange zest": ["orange"],
+};
+const SIZE_WORDS = /^(large|medium|small|extra large|jumbo)\s+/;
+const AMOUNT_PREFIX = /^[\d½⅓⅔¼¾⅛⅜⅝⅞][\d\s/.,½⅓⅔¼¾⅛⅜⅝⅞-]*\s*(cups?|tbsp|tablespoons?|tsp|teaspoons?|g|grams?|kg|ml|l|liters?|litres?|oz|ounces?|lbs?|pounds?|cloves?|cans?|sticks?|pinch(?:es)?)?\s+/i;
+
+/** Canonical identity of an ingredient name for pantry matching:
+ *  amounts, component/prep parentheticals and size words stripped,
+ *  accents folded, conservative singular, synonyms folded. */
+export function ingredientIdentity(raw: string): string {
+  let s = cleanIngredient(raw)
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s*\([^)]*\)\s*/g, " ")
+    .replace(/['’]/g, "")
+    .replace(/[^a-z0-9%]+/g, " ")
+    .replace(/\s+/g, " ").trim();
+  s = s.replace(AMOUNT_PREFIX, "").replace(SIZE_WORDS, "").trim();
+  // "2 eggs" / amountless "eggs": identity is the singular item.
+  s = s.split(" ").map((w) =>
+    w.length > 3 && w.endsWith("ies") ? w.slice(0, -3) + "y"
+    : w.length > 3 && /(ches|shes|sses|xes|zes|oes)$/.test(w) ? w.slice(0, -2)
+    : w.length > 3 && w.endsWith("s") && !/(ss|us|is)$/.test(w)
+      && w !== "hummus" && w !== "couscous" && w !== "molasses"
+      ? w.slice(0, -1) : w).join(" ");
+  return SYNONYMS[s] ?? s;
+}
+
+export interface PantryMatch {
+  status: "have" | "substitute" | "missing";
+  /** Pantry entry that matched, as written; null when missing. */
+  matched: string | null;
+  /** Presence says nothing about amount: true whenever matched
+   *  (the pantry stores names, not verified quantities), so UIs
+   *  must not claim "enough" — only "in your pantry". */
+  quantityUnknown: boolean;
+  note: string | null;
+}
+
+/** How one needed ingredient stands against the pantry list. */
+export function pantryMatch(clean: string, pantryClean: string[]): PantryMatch {
+  const need = ingredientIdentity(clean);
+  if (!need) return { status: "missing", matched: null, quantityUnknown: true, note: null };
+  const subs = new Set(PANTRY_SUBSTITUTIONS[need] ?? []);
+  let substitute: string | null = null;
+  for (const pc of pantryClean) {
+    if (!pc) continue;
+    const have = ingredientIdentity(pc);
+    if (have === need)
+      return { status: "have", matched: pc, quantityUnknown: true, note: null };
+    if (subs.has(have) && !substitute) substitute = pc;
+  }
+  if (substitute)
+    return { status: "substitute", matched: substitute, quantityUnknown: true,
+      note: `Your ${substitute} can stand in for ${need}` };
+  return { status: "missing", matched: null, quantityUnknown: true, note: null };
+}
+
 export function pantryHas(clean: string, pantryClean: string[]): boolean {
-  const words = (x: string) => ` ${x.replace(/[^a-z0-9]+/g, " ").trim()} `;
-  return pantryClean.some((pc) => pc && (words(clean).includes(words(pc)) || words(pc).includes(words(clean))));
+  return pantryMatch(clean, pantryClean).status !== "missing";
 }
 export function missingIngredients(ingredients: string[], pantry: Set<string>): string[] {
+  const pantryClean = [...pantry].map(cleanIngredient);
   const seen = new Set<string>(); const out: string[] = [];
   for (const raw of ingredients) {
     const clean = cleanIngredient(raw);
     if (!clean || seen.has(clean)) continue;
     seen.add(clean);
-    // Whole-word phrase match only: pantry "egg" must not cover
-    // "eggplant", and "milk" must not cover "buttermilk".
-    const have = pantryHas(clean, [...pantry].map(cleanIngredient));
-    if (!have) out.push(clean);
+    // Identity match only: pantry "egg" must not cover "eggplant",
+    // "milk" must not cover "buttermilk", "sugar" not "brown sugar".
+    if (!pantryHas(clean, pantryClean)) out.push(clean);
   }
   return out;
 }

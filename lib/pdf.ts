@@ -8,6 +8,56 @@ export type PdfLine = { text?: string; size?: number; bold?: boolean; italic?: b
   gap?: number; rule?: boolean; pageBreak?: boolean; center?: boolean; spacer?: number };
 type Line = PdfLine;
 
+/** PDF *import* truncation data (audit item 24).
+ *
+ *  The reader (app/pdf-client.ts) caps how many pages it reads —
+ *  text layer or rendered scans — so a long cookbook PDF used to
+ *  import silently truncated. These helpers expose pages read /
+ *  total plus plain-language warnings for the UI to show; the
+ *  reader should return this plan alongside its text/pages. */
+export const MAX_PDF_TEXT_PAGES = 12;
+export const MAX_PDF_RENDER_PAGES = 6;
+
+export interface PdfReadPlan {
+  /** Pages actually read/rendered. */
+  pagesRead: number;
+  /** Pages in the document. */
+  totalPages: number;
+  /** True when pagesRead < totalPages. */
+  truncated: boolean;
+  /** User-facing warnings; empty when the whole PDF was read. */
+  warnings: string[];
+}
+
+export function pdfReadPlan(
+  totalPages: number,
+  opts: { kind?: "text" | "scanned"; maxPages?: number; pagesRead?: number } = {},
+): PdfReadPlan {
+  const total = Math.max(0, Math.floor(totalPages) || 0);
+  const cap = opts.maxPages
+    ?? (opts.kind === "scanned" ? MAX_PDF_RENDER_PAGES : MAX_PDF_TEXT_PAGES);
+  const read = Math.max(0, Math.min(total,
+    Math.floor(opts.pagesRead ?? Math.min(total, cap)) || 0));
+  const truncated = read < total;
+  const warnings: string[] = [];
+  if (total === 0)
+    warnings.push("That PDF has no pages that could be read.");
+  else if (truncated)
+    warnings.push(
+      `Only the first ${read} of ${total} pages were read — ` +
+      "the rest of the PDF was not imported. " +
+      "If the recipe continues past that, add those pages as photos or paste the remaining text.");
+  return { pagesRead: read, totalPages: total, truncated, warnings };
+}
+
+/** Warnings for a read that already happened (pagesRead known). */
+export function pdfTruncationWarnings(
+  pagesRead: number, totalPages: number,
+  kind: "text" | "scanned" = "text",
+): string[] {
+  return pdfReadPlan(totalPages, { kind, pagesRead }).warnings;
+}
+
 const TRANSLITERATE: Record<string, string> = {
   "½": "1/2", "⅓": "1/3", "⅔": "2/3", "¼": "1/4", "¾": "3/4", "⅛": "1/8",
   "—": "-", "–": "-", "‘": "'", "’": "'", "“": '"', "”": '"',

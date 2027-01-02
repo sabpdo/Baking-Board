@@ -1,71 +1,58 @@
 import { NextResponse } from "next/server";
-import { timingSafeEqual } from "crypto";
+import { randomUUID, timingSafeEqual } from "crypto";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { sessionBaker } from "@/lib/auth";
 import { normalizeExtractorRecipe } from "@/lib/extractor-recipe";
-import { canonicalQueueUrl, sameQueueUrl } from "@/lib/deep-link-queue";
+import { canonicalQueueUrl, queueShortcode } from "@/lib/deep-link-queue";
 import { sendRecipeLoadedPush } from "@/lib/push";
+import { jsonError, readJsonBody, serverError, tooManyRequests } from "@/lib/api-guard";
+import { rateLimit, rateLimitUserAndIp } from "@/lib/rate-limit";
+import { validatePublicUrl } from "@/lib/ssrf";
+import {
+  clip, extractorTransitionAllowed, safeHttpsUrl, sanitizeRecipeUrls,
+  validateRecipePayload,
+} from "@/lib/validate";
+import { deleteUnreferencedBlobs } from "@/lib/photo-storage";
 
 export const dynamic = "force-dynamic";
 
 /**
  * Extractor queue — paste a reel/URL/text/photo link, Crystal's cron
- * processes it into a standardized recipe.
+ * processes it into a standardized recipe (every 10 minutes).
  *
- * GET  /api/extractor            -> { configured, items[], recipes[] }
- *      items: the logged-in baker's own queue rows (guests see none);
- *      recipes: result_recipe of done items, merged into the Recipes
- *      grid by the client (finished recipes are public).
- *      With header x-extractor-token === EXTRACTOR_ADMIN_TOKEN, items
- *      is every pending row, oldest first (cron processing view).
- * POST /api/extractor            -> enqueue. Body: { url?, text?,
- *      photoUrl?, notes? }. Login required (session cookie); the
- *      submitter is taken from the session, never from the body.
- *      URLs validated http(s), 10 submissions/hour/IP. A URL already
- *      pending/processing/done (shortcode/tracking variants included)
- *      returns { duplicate: true, item: { id, status } } instead of a
- *      second queue row — this is what makes the ?queue= deep link
- *      (and double-taps) safe to fire once per load.
- * DELETE /api/extractor          -> delete my own finished import.
- *      Body: { extractorId } or { recipeId }. Login required; only
- *      the baker who submitted it can delete it. The row stays as a
- *      'deleted' tombstone with its recipe cleared, so no stale feed
- *      or late cron update can bring it back.
- * PATCH /api/extractor           -> cron processing update. Requires
- *      header x-extractor-token === EXTRACTOR_ADMIN_TOKEN (Vercel env).
- *      Body: { id, status, resultRecipe?, error? }.
- *      Without the token set, PATCH is disabled (503) — the cron can
- *      instead update extractor_queue directly in Neon. See README.
+ * GET  /api/extractor            -> { configured, items[], recipes[], nextCursor }
+ *      items: ONLY the logged-in baker's own queue rows (SQL-filtered;
+ *      guests see none, nobody sees another baker's source text).
+ *      recipes: finished recipes from a separate done-only query
+ *      (never crowded out by newer pending rows), cursor-paginated
+ *      with ?limit=&cursor= (default limit 500).
+ *      With header x-extractor-token === EXTRACTOR_ADMIN_TOKEN, this
+ *      CLAIMS up to ?limit= (default 20, max 50) pending/stale rows:
+ *      each comes back status=processing with a claimToken and a
+ *      15-minute lease. Stale processing rows (lease expired) are
+ *      reclaimable, so a dead processor never wedges the queue.
+ * POST /api/extractor            -> enqueue (login required, DB rate
+ *      limits). A canonical URL already pending/processing/done
+ *      dedupes via the indexed canonical_url column; another baker
+ *      queueing the same URL becomes a follower (notified on done)
+ *      instead of being blocked or creating a second row.
+ *      { action: "private-copy", extractorId } copies a finished
+ *      recipe into the caller's own imported recipes (new unique id).
+ * PATCH /api/extractor           -> admin processing update (token),
+ *      or owner edit with a session: { extractorId, resultRecipe }
+ *      edits the caller's own finished recipe in place.
+ *      Admin body: { id, status, resultRecipe?, error?, claimToken? }.
+ *      Transitions are validated; done can never be un-finished or
+ *      have its recipe nulled; processing->processing is a heartbeat
+ *      that extends the lease. Claimed rows require their claimToken.
+ * DELETE /api/extractor          -> delete my own finished import and
+ *      its dependents (favorites/done/ratings/photos/followers).
  */
 
 const STATUSES = ["pending", "processing", "done", "failed"] as const;
 type Status = (typeof STATUSES)[number] | "deleted";
+const LEASE_MINUTES = 15;
 
-// Best-effort per-instance rate limit (serverless instances are ephemeral;
-// this blunts casual abuse, it is not a hard guarantee).
-const hits = new Map<string, number[]>();
-function rateLimited(ip: string): boolean {
-  const now = Date.now();
-  const recent = (hits.get(ip) ?? []).filter((t) => now - t < 3_600_000);
-  recent.push(now);
-  hits.set(ip, recent);
-  return recent.length > 10;
-}
-
-function validUrl(value: unknown): string | null {
-  if (typeof value !== "string" || !value.trim()) return null;
-  try {
-    const u = new URL(value.trim());
-    return u.protocol === "http:" || u.protocol === "https:" ? u.toString() : null;
-  } catch {
-    return null;
-  }
-}
-
-const clip = (v: unknown, max: number) =>
-  typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null;
-
-/** True only when the request carries the cron admin token. */
 function extractorAdmin(req: Request): boolean {
   const token = process.env.EXTRACTOR_ADMIN_TOKEN;
   const given = req.headers.get("x-extractor-token");
@@ -75,181 +62,411 @@ function extractorAdmin(req: Request): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+const rowToItem = (r: any) => ({
+  id: r.id, url: r.url, text: r.source_text, photoUrl: r.photo_url,
+  notes: r.notes ?? "", submittedById: r.submitted_by_id,
+  submittedByName: r.submitted_by_name, status: r.status as Status,
+  resultRecipe: r.result_recipe
+    ? sanitizeRecipeUrls(normalizeExtractorRecipe(r.result_recipe)) : null,
+  error: r.error ?? null,
+  createdAt: r.created_at, updatedAt: r.updated_at,
+  ...(r.claim_token ? { claimToken: r.claim_token } : {}),
+  attempts: r.attempts ?? 0,
+  canCancel: r.status === "pending" || r.status === "failed",
+  canRetry: r.status === "failed",
+  ...(r.lease_expires_at ? { leaseExpiresAt: r.lease_expires_at } : {}),
+});
+
 export async function GET(req: Request) {
   if (!dbConfigured()) return NextResponse.json({ configured: false, items: [], recipes: [] });
-  // A token header that does not match is an auth failure, never a
-  // silent fallthrough to the public view.
   if (req.headers.get("x-extractor-token") && !extractorAdmin(req))
-    return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
+    return jsonError("Unauthorized.", 401);
   try {
     await ensureSchema();
     const q = sql();
-    const admin = extractorAdmin(req);
-    const rows = admin
-      ? await q`
-          SELECT id, url, source_text, photo_url, notes,
-                 submitted_by_id, submitted_by_name, status,
-                 result_recipe, error,
-                 created_at::text AS created_at, updated_at::text AS updated_at
-          FROM extractor_queue WHERE status = 'pending'
-          ORDER BY created_at ASC LIMIT 100`
-      : await q`
-          SELECT id, url, source_text, photo_url, notes,
-                 submitted_by_id, submitted_by_name, status,
-                 result_recipe, error,
-                 created_at::text AS created_at, updated_at::text AS updated_at
-          FROM extractor_queue ORDER BY created_at DESC LIMIT 500`;
-    const items = rows.map((r: any) => ({
-      id: r.id, url: r.url, text: r.source_text, photoUrl: r.photo_url,
-      notes: r.notes ?? "", submittedById: r.submitted_by_id,
-      submittedByName: r.submitted_by_name, status: r.status as Status,
-      resultRecipe: r.result_recipe ? normalizeExtractorRecipe(r.result_recipe) : null, error: r.error ?? null,
-      createdAt: r.created_at, updatedAt: r.updated_at,
-    }));
-    if (admin)
+    const params = new URL(req.url).searchParams;
+    if (extractorAdmin(req)) {
+      const limit = Math.min(50, Math.max(1, Number(params.get("limit")) || 20));
+      // Atomic claim: pending rows plus stale processing rows whose
+      // lease expired (dead processor recovery), oldest first.
+      const rows = await q`
+        UPDATE extractor_queue SET
+          status = 'processing',
+          claim_token = md5(random()::text || id || clock_timestamp()::text),
+          lease_expires_at = now() + (${LEASE_MINUTES} || ' minutes')::interval,
+          heartbeat_at = now(), attempts = attempts + 1, updated_at = now()
+        WHERE id IN (
+          SELECT id FROM extractor_queue
+          WHERE status = 'pending'
+             OR (status = 'processing'
+                 AND (lease_expires_at < now()
+                      OR (lease_expires_at IS NULL
+                          AND updated_at < now() - interval '30 minutes')))
+          ORDER BY created_at ASC LIMIT ${limit}
+          FOR UPDATE SKIP LOCKED)
+        RETURNING id, url, source_text, photo_url, notes,
+          submitted_by_id, submitted_by_name, status, result_recipe,
+          error, claim_token,
+          lease_expires_at::text AS lease_expires_at,
+          created_at::text AS created_at, updated_at::text AS updated_at`;
+      const items = (rows as any[]).map(rowToItem)
+        .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
       return NextResponse.json({ configured: true, admin: true, items, recipes: [] });
+    }
     const me = await sessionBaker(req);
+    const recipeLimit = Math.min(500, Math.max(1, Number(params.get("limit")) || 500));
+    const cursor = params.get("cursor");
+    const cursorTime = cursor && /^\d{4}-\d{2}-\d{2}/.test(cursor) ? cursor : null;
+    const [ownRows, doneRows] = await Promise.all([
+      me ? q`
+        SELECT id, url, source_text, photo_url, notes,
+               submitted_by_id, submitted_by_name, status,
+               result_recipe, error, attempts,
+               created_at::text AS created_at, updated_at::text AS updated_at
+        FROM extractor_queue
+        WHERE submitted_by_id = ${me.id} AND status <> 'deleted'
+        ORDER BY created_at DESC LIMIT 200`
+        : Promise.resolve([]),
+      // Finished recipes: their own query, so a flood of newer
+      // pending rows can never push finished recipes out.
+      cursorTime
+        ? q`
+          SELECT id, submitted_by_id, result_recipe,
+                 updated_at::text AS updated_at
+          FROM extractor_queue
+          WHERE status = 'done' AND result_recipe IS NOT NULL
+            AND updated_at < ${cursorTime}::timestamptz
+          ORDER BY updated_at DESC LIMIT ${recipeLimit + 1}`
+        : q`
+          SELECT id, submitted_by_id, result_recipe,
+                 updated_at::text AS updated_at
+          FROM extractor_queue
+          WHERE status = 'done' AND result_recipe IS NOT NULL
+          ORDER BY updated_at DESC LIMIT ${recipeLimit + 1}`,
+    ]);
+    const done = doneRows as any[];
+    const page = done.slice(0, recipeLimit);
     return NextResponse.json({
       configured: true,
-      items: me ? items.filter((i) => i.submittedById === me.id && i.status !== "deleted") : [],
-      // Finished recipes are public; each carries its queue id and
-      // submitter so the importer (and only the importer) gets a
-      // Delete button for it.
-      recipes: items.filter((i) => i.status === "done" && i.resultRecipe)
-        .map((i) => ({ ...i.resultRecipe, extractorId: i.id, ownerId: i.submittedById })),
+      items: (ownRows as any[]).map(rowToItem),
+      recipes: page.map((r) => ({
+        ...sanitizeRecipeUrls(normalizeExtractorRecipe(r.result_recipe)),
+        extractorId: r.id, ownerId: r.submitted_by_id,
+      })),
+      nextCursor: done.length > recipeLimit
+        ? page[page.length - 1]?.updated_at ?? null : null,
     });
   } catch (e) {
-    return NextResponse.json({ configured: true, error: String(e), items: [], recipes: [] }, { status: 500 });
+    return serverError("extractor_get_failed", e, "The recipe queue is unavailable right now.");
   }
 }
 
 export async function POST(req: Request) {
   if (!dbConfigured())
-    return NextResponse.json({ configured: false, error: "Saving is unavailable right now — try again in a little while." }, { status: 503 });
-  const ip = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
-  if (rateLimited(ip))
-    return NextResponse.json({ error: "Too many submissions this hour — try again later." }, { status: 429 });
-
+    return jsonError("Saving is unavailable right now — try again in a little while.", 503);
   const me = await sessionBaker(req);
-  if (!me)
-    return NextResponse.json({ error: "Log in to add recipes to your book." }, { status: 401 });
-  const body = await req.json().catch(() => ({}));
-  const profileId = me.id;
-  const profileName = me.name;
+  if (!me) return jsonError("Log in to add recipes to your book.", 401);
+  const limit = await rateLimitUserAndIp(req, {
+    bucket: "extractor-submit", userId: me.id,
+    userLimit: 30, ipLimit: 60, windowSeconds: 3600,
+  });
+  if (limit.limited) return tooManyRequests(limit);
+  const body = await readJsonBody(req, 200_000);
+  if (!body) return jsonError("Bad request.", 400);
+  try {
+    await ensureSchema();
+    const q = sql();
 
-  // Canonical form (Instagram shortcode URL, tracking params off) so
-  // the same reel queued from two different share links dedupes.
-  const url = body.url ? canonicalQueueUrl(body.url) : null;
-  const photoUrl = body.photoUrl ? validUrl(body.photoUrl) : null;
-  if (body.url && !url) return NextResponse.json({ error: "That link does not look like a valid http(s) URL." }, { status: 400 });
-  if (body.photoUrl && !photoUrl) return NextResponse.json({ error: "That photo link does not look like a valid http(s) URL." }, { status: 400 });
-  const text = clip(body.text, 20000);
-  const notes = clip(body.notes, 1000) ?? "";
-  if (!url && !text && !photoUrl)
-    return NextResponse.json({ error: "Paste a reel/recipe link, recipe text, or a photo link first." }, { status: 400 });
+    if (body.action === "cancel" || body.action === "retry") {
+      const queueId = clip(body.queueId ?? body.id, 120);
+      if (!queueId) return jsonError("queueId is required.", 400);
+      const rows = body.action === "cancel"
+        ? await q`UPDATE extractor_queue SET status = 'deleted', updated_at = now()
+            WHERE id = ${queueId} AND submitted_by_id = ${me.id}
+              AND status IN ('pending','failed') RETURNING id, status`
+        : await q`UPDATE extractor_queue SET status = 'pending', error = NULL,
+              claim_token = NULL, lease_expires_at = NULL, updated_at = now()
+            WHERE id = ${queueId} AND submitted_by_id = ${me.id}
+              AND status = 'failed' RETURNING id, status`;
+      if (!rows.length)
+        return jsonError(body.action === "cancel"
+          ? "That item can no longer be cancelled."
+          : "That item can no longer be retried.", 409);
+      return NextResponse.json({ configured: true, item: rows[0] });
+    }
 
-  await ensureSchema();
-  const q = sql();
-  if (url) {
-    // Dedupe against pending/processing AND done, across URL variants
-    // (reel vs p, ?igsh= tracking, trailing slash): older rows were
-    // stored uncanonicalized, so compare in JS, not just by equality.
-    // Failed/deleted rows do not block a fresh submission.
-    const candidates = await q`
-      SELECT id, url, status FROM extractor_queue
-      WHERE url IS NOT NULL AND status IN ('pending','processing','done')
-      ORDER BY created_at DESC LIMIT 300`;
-    const rank = (s: string) => s === "done" ? 0 : s === "processing" ? 1 : 2;
-    const dup = (candidates as any[])
-      .filter((r) => sameQueueUrl(r.url, url))
-      .sort((a, b) => rank(a.status) - rank(b.status))[0];
-    if (dup)
-      return NextResponse.json({ configured: true, duplicate: true,
-        item: { id: dup.id, status: dup.status },
-        message: dup.status === "done"
-          ? "Already in your book — that recipe is already here."
-          : "Already in the queue — Crystal will get to it." });
+    if (body.action === "private-copy") {
+      const extractorId = clip(body.extractorId, 120);
+      if (!extractorId) return jsonError("extractorId is required.", 400);
+      const rows = await q`SELECT result_recipe FROM extractor_queue
+        WHERE id = ${extractorId} AND status = 'done' AND result_recipe IS NOT NULL`;
+      if (!rows.length) return jsonError("That recipe is not available to copy.", 404);
+      const copy = sanitizeRecipeUrls(normalizeExtractorRecipe(rows[0].result_recipe));
+      // Fresh unique id: the copy is independent of the original
+      // (editing/deleting one never touches the other).
+      copy.id = Date.now() + Math.floor(Math.random() * 100000);
+      delete (copy as any).extractorId;
+      delete (copy as any).ownerId;
+      await q`INSERT INTO imported_recipes (baker_id, recipe_id, recipe)
+        VALUES (${me.id}, ${copy.id}, ${JSON.stringify(copy)}::jsonb)
+        ON CONFLICT (baker_id, recipe_id) DO NOTHING`;
+      return NextResponse.json({ configured: true, recipe: copy }, { status: 201 });
+    }
+
+    const url = body.url ? canonicalQueueUrl(body.url) : null;
+    if (body.url && !url)
+      return jsonError("That link does not look like a valid http(s) URL.", 400);
+    if (url) {
+      try { validatePublicUrl(url); }
+      catch { return jsonError("Only public http(s) links can be queued.", 400); }
+    }
+    const photoUrl = body.photoUrl ? safeHttpsUrl(body.photoUrl) : null;
+    if (body.photoUrl && !photoUrl)
+      return jsonError("That photo link does not look like a valid https URL.", 400);
+    const text = clip(body.text, 20000);
+    const notes = clip(body.notes, 1000) ?? "";
+    if (!url && !text && !photoUrl)
+      return jsonError("Paste a reel/recipe link, recipe text, or a photo link first.", 400);
+
+    if (url) {
+      const shortcode = queueShortcode(url);
+      // Indexed canonical dedupe; legacy rows without canonical_url
+      // still match by exact URL or Instagram shortcode.
+      const candidates = await q`
+        SELECT id, status, submitted_by_id FROM extractor_queue
+        WHERE status IN ('pending','processing','done')
+          AND (canonical_url = ${url} OR url = ${url}
+               OR (${shortcode}::text IS NOT NULL AND url LIKE ${`%/${shortcode}/%`}))
+        ORDER BY CASE status WHEN 'done' THEN 0
+          WHEN 'processing' THEN 1 ELSE 2 END, created_at ASC
+        LIMIT 5`;
+      const dup = (candidates as any[])[0];
+      if (dup) {
+        let following = false;
+        if (dup.status !== "done" && dup.submitted_by_id !== me.id) {
+          // Another baker's pending row does not block this baker:
+          // follow it and get the same done notification.
+          await q`INSERT INTO extractor_followers (queue_id, baker_id)
+            VALUES (${dup.id}, ${me.id}) ON CONFLICT DO NOTHING`;
+          following = true;
+        }
+        return NextResponse.json({ configured: true, duplicate: true, following,
+          item: { id: dup.id, status: dup.status },
+          message: dup.status === "done"
+            ? "Already in your book — that recipe is already here."
+            : "Already in the queue — Crystal will get to it." });
+      }
+    }
+    const id = `ex_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
+    await q`
+      INSERT INTO extractor_queue
+        (id, url, canonical_url, source_text, photo_url, notes,
+         submitted_by_id, submitted_by_name, status)
+      VALUES (${id}, ${url}, ${url}, ${text}, ${photoUrl}, ${notes},
+        ${me.id}, ${me.name}, 'pending')`;
+    return NextResponse.json({ configured: true, item: { id, status: "pending" as Status } }, { status: 201 });
+  } catch (e) {
+    return serverError("extractor_post_failed", e, "Saving is unavailable right now — try again in a little while.");
   }
-  const id = `ex_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  await q`
-    INSERT INTO extractor_queue
-      (id, url, source_text, photo_url, notes, submitted_by_id, submitted_by_name, status)
-    VALUES (${id}, ${url}, ${text}, ${photoUrl}, ${notes}, ${profileId}, ${profileName}, 'pending')`;
-  return NextResponse.json({ configured: true, item: { id, status: "pending" as Status } }, { status: 201 });
 }
 
 export async function PATCH(req: Request) {
-  const token = process.env.EXTRACTOR_ADMIN_TOKEN;
-  if (!token)
-    return NextResponse.json({ error: "EXTRACTOR_ADMIN_TOKEN is not set in Vercel; update extractor_queue directly in Neon instead." }, { status: 503 });
-  if (!extractorAdmin(req))
-    return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
   if (!dbConfigured()) return NextResponse.json({ configured: false }, { status: 503 });
+  const body = await readJsonBody(req, 500_000);
+  if (!body) return jsonError("Bad request.", 400);
+  try {
+    await ensureSchema();
+    const q = sql();
 
-  const body = await req.json().catch(() => ({}));
-  const id = clip(body.id, 120);
-  const status = STATUSES.includes(body.status) ? (body.status as Status) : null;
-  if (!id || !status)
-    return NextResponse.json({ error: "id and a valid status are required." }, { status: 400 });
-  const resultRecipe = body.resultRecipe ? normalizeExtractorRecipe(body.resultRecipe) : null;
-  if (status === "done" && (!resultRecipe || typeof resultRecipe !== "object" || !resultRecipe.title))
-    return NextResponse.json({ error: "Done items need a resultRecipe with at least a title." }, { status: 400 });
+    // Owner edit (session, no admin token): the importer can fix
+    // their own finished recipe in place. Id and ownership stay.
+    if (!req.headers.get("x-extractor-token")) {
+      const me = await sessionBaker(req);
+      if (!me) return jsonError("Log in first.", 401);
+      const limit = await rateLimitUserAndIp(req, {
+        bucket: "extractor-edit", userId: me.id,
+        userLimit: 60, ipLimit: 120, windowSeconds: 3600,
+      });
+      if (limit.limited) return tooManyRequests(limit);
+      const extractorId = clip(body.extractorId, 120) ?? clip(body.id, 120);
+      const edited = validateRecipePayload(body.resultRecipe);
+      if (!extractorId || !edited)
+        return jsonError("A recipe with at least a title is required.", 400);
+      const rows = await q`
+        SELECT result_recipe FROM extractor_queue
+        WHERE id = ${extractorId} AND submitted_by_id = ${me.id}
+          AND status = 'done'`;
+      if (!rows.length)
+        return jsonError("That imported recipe is not yours to edit.", 404);
+      const merged = sanitizeRecipeUrls(normalizeExtractorRecipe({
+        ...rows[0].result_recipe, ...edited,
+        id: rows[0].result_recipe.id,
+      }));
+      await q`UPDATE extractor_queue
+        SET result_recipe = ${JSON.stringify(merged)}::jsonb, updated_at = now()
+        WHERE id = ${extractorId} AND submitted_by_id = ${me.id}
+          AND status = 'done'`;
+      return NextResponse.json({ configured: true,
+        item: { id: extractorId, status: "done" }, recipe: merged });
+    }
 
-  await ensureSchema();
-  const q = sql();
-  const before = await q`
-    SELECT status, submitted_by_id FROM extractor_queue WHERE id = ${id}`;
-  const rows = await q`
-    UPDATE extractor_queue
-    SET status = ${status},
-        result_recipe = ${resultRecipe ? JSON.stringify(resultRecipe) : null}::jsonb,
-        error = ${clip(body.error, 2000)},
-        updated_at = now()
-    WHERE id = ${id} AND status <> 'deleted'
-    RETURNING id, status`;
-  if (!rows.length) return NextResponse.json({ error: "Queue item not found (or deleted by its importer)." }, { status: 404 });
-  // Notify the baker who queued it, once: only on the transition
-  // into done (a re-PATCH of an already-done row stays silent).
-  // Push reaches subscribed devices even with the app closed; the
-  // in-app popup covers an open tab. Never fail the PATCH for it.
-  let notified: { sent: number; failed: number } | undefined;
-  if (status === "done" && before[0] && before[0].status !== "done") {
-    notified = await sendRecipeLoadedPush(
-      before[0].submitted_by_id, resultRecipe?.title ?? null, id)
-      .catch(() => ({ sent: 0, failed: 1 }));
+    if (!process.env.EXTRACTOR_ADMIN_TOKEN)
+      return jsonError("Extractor processing is not configured.", 503);
+    if (!extractorAdmin(req)) return jsonError("Unauthorized.", 401);
+    const limit = await rateLimit(req, {
+      bucket: "extractor-admin:ip", limit: 600, windowSeconds: 3600,
+    });
+    if (limit.limited) return tooManyRequests(limit);
+
+    const id = clip(body.id, 120);
+    const status = (STATUSES as readonly string[]).includes(body.status as string)
+      ? (body.status as Status) : null;
+    if (!id || !status) return jsonError("id and a valid status are required.", 400);
+    const validated = body.resultRecipe
+      ? validateRecipePayload(body.resultRecipe) : null;
+    if (body.resultRecipe && !validated)
+      return jsonError("resultRecipe needs at least a title.", 400);
+    const resultRecipe = validated
+      ? sanitizeRecipeUrls(normalizeExtractorRecipe(validated)) : null;
+
+    const before = await q`
+      SELECT status, submitted_by_id, claim_token, result_recipe
+      FROM extractor_queue WHERE id = ${id}`;
+    if (!before.length) return jsonError("Queue item not found.", 404);
+    const current = before[0];
+    if (!extractorTransitionAllowed(current.status, status))
+      return jsonError(
+        `Cannot move a ${current.status} item to ${status}.`, 409);
+    // Claimed rows only accept updates from their claim holder.
+    // (Unclaimed pending rows still accept the legacy direct PATCH;
+    // the admin token is required either way.)
+    if (current.claim_token && current.status === "processing"
+        && body.claimToken !== current.claim_token)
+      return jsonError("This item is claimed by another processor.", 409);
+
+    if (status === "done") {
+      const recipe = resultRecipe ?? current.result_recipe;
+      if (!recipe || !recipe.title)
+        return jsonError("Done items need a resultRecipe with at least a title.", 400);
+      // Unique recipe ids across the queue: a colliding id gets a
+      // fresh one instead of shadowing another finished recipe.
+      if (Number.isFinite(recipe.id)) {
+        const clash = await q`SELECT id FROM extractor_queue
+          WHERE id <> ${id} AND status = 'done'
+            AND result_recipe->>'id' = ${String(Math.trunc(recipe.id))} LIMIT 1`;
+        if (clash.length)
+          recipe.id = Date.now() + Math.floor(Math.random() * 100000);
+      } else {
+        recipe.id = Date.now() + Math.floor(Math.random() * 100000);
+      }
+      const rows = await q`
+        UPDATE extractor_queue
+        SET status = 'done',
+            result_recipe = ${JSON.stringify(recipe)}::jsonb,
+            error = NULL, claim_token = NULL, lease_expires_at = NULL,
+            updated_at = now()
+        WHERE id = ${id} AND status IN ('pending','processing','done')
+        RETURNING id, status`;
+      if (!rows.length) return jsonError("Queue item not found (or deleted by its importer).", 404);
+      let notified: { sent: number; failed: number } | undefined;
+      if (current.status !== "done") {
+        notified = await sendRecipeLoadedPush(
+          current.submitted_by_id, recipe.title ?? null, id)
+          .catch(() => ({ sent: 0, failed: 1 }));
+      }
+      return NextResponse.json({ configured: true, item: rows[0], notified });
+    }
+
+    if (status === "processing") {
+      // Claim or heartbeat: (re)stamp lease + token, never touch a
+      // finished recipe.
+      const token = clip(body.claimToken, 120) ?? current.claim_token
+        ?? randomUUID();
+      const rows = await q`
+        UPDATE extractor_queue
+        SET status = 'processing', claim_token = ${token},
+            lease_expires_at = now() + (${LEASE_MINUTES} || ' minutes')::interval,
+            heartbeat_at = now(), updated_at = now()
+        WHERE id = ${id} AND status IN ('pending','processing','failed')
+        RETURNING id, status, claim_token,
+          lease_expires_at::text AS lease_expires_at`;
+      if (!rows.length) return jsonError("Queue item not found (or deleted by its importer).", 404);
+      return NextResponse.json({ configured: true,
+        item: { id: rows[0].id, status: rows[0].status,
+          claimToken: rows[0].claim_token,
+          leaseExpiresAt: rows[0].lease_expires_at } });
+    }
+
+    // pending (retry/requeue) or failed: clear claim, keep any
+    // existing result_recipe untouched (never null a recipe here).
+    const rows = await q`
+      UPDATE extractor_queue
+      SET status = ${status},
+          error = ${status === "failed" ? clip(body.error, 2000) : null},
+          claim_token = NULL, lease_expires_at = NULL, updated_at = now()
+      WHERE id = ${id} AND status IN ('pending','processing','failed')
+      RETURNING id, status`;
+    if (!rows.length) return jsonError("Queue item not found (or deleted by its importer).", 404);
+    return NextResponse.json({ configured: true, item: rows[0] });
+  } catch (e) {
+    return serverError("extractor_patch_failed", e, "The recipe queue is unavailable right now.");
   }
-  return NextResponse.json({ configured: true, item: rows[0], notified });
 }
 
 export async function DELETE(req: Request) {
   if (!dbConfigured())
-    return NextResponse.json({ configured: false, error: "Deleting is unavailable right now — try again in a little while." }, { status: 503 });
+    return jsonError("Deleting is unavailable right now — try again in a little while.", 503);
   const me = await sessionBaker(req);
-  if (!me)
-    return NextResponse.json({ error: "Log in to delete your imported recipes." }, { status: 401 });
-  const body = await req.json().catch(() => ({}));
+  if (!me) return jsonError("Log in to delete your imported recipes.", 401);
+  const body = await readJsonBody(req, 20_000);
+  if (!body) return jsonError("Bad request.", 400);
   const extractorId = clip(body.extractorId, 120);
-  const recipeId = Number.isFinite(body.recipeId) ? String(Math.trunc(body.recipeId)) : null;
+  const recipeId = Number.isFinite(body.recipeId)
+    ? String(Math.trunc(body.recipeId as number)) : null;
   if (!extractorId && !recipeId)
-    return NextResponse.json({ error: "extractorId or recipeId is required." }, { status: 400 });
-  await ensureSchema();
-  const q = sql();
-  // Owner-only, enforced in the WHERE clause: another baker's import
-  // matches no row here. The row is kept as a tombstone (recipe
-  // cleared) so the deletion sticks everywhere.
-  const rows = extractorId
-    ? await q`
-        UPDATE extractor_queue
-        SET status = 'deleted', result_recipe = NULL, error = NULL, updated_at = now()
-        WHERE id = ${extractorId} AND submitted_by_id = ${me.id} AND status <> 'deleted'
-        RETURNING id`
-    : await q`
-        UPDATE extractor_queue
-        SET status = 'deleted', result_recipe = NULL, error = NULL, updated_at = now()
-        WHERE submitted_by_id = ${me.id} AND status <> 'deleted'
-          AND result_recipe ->> 'id' = ${recipeId}
-        RETURNING id`;
-  if (!rows.length)
-    return NextResponse.json({ error: "That imported recipe is not yours to delete." }, { status: 404 });
-  return NextResponse.json({ configured: true, deleted: rows.map((r: any) => r.id) });
+    return jsonError("extractorId or recipeId is required.", 400);
+  try {
+    await ensureSchema();
+    const q = sql();
+    const targets = extractorId
+      ? await q`SELECT id, result_recipe FROM extractor_queue
+          WHERE id = ${extractorId} AND submitted_by_id = ${me.id}
+            AND status <> 'deleted'`
+      : await q`SELECT id, result_recipe FROM extractor_queue
+          WHERE submitted_by_id = ${me.id} AND status <> 'deleted'
+            AND result_recipe->>'id' = ${recipeId}`;
+    if (!targets.length)
+      return jsonError("That imported recipe is not yours to delete.", 404);
+    const ids = (targets as any[]).map((r) => r.id);
+    // Only timestamp-scale ids: a small id could collide with a
+    // book recipe, whose dependents must never be cleaned up here.
+    const recipeIds = (targets as any[])
+      .map((r) => Number(r.result_recipe?.id))
+      .filter((n) => Number.isFinite(n) && n > 100000);
+    const blobUrls = (targets as any[])
+      .map((r) => r.result_recipe?.imageUrl).filter(Boolean);
+    // Dependents cleanup in one transaction: the tombstone plus
+    // every fav/done/rating/photo/follower pointing at the recipe,
+    // so no dangling references survive the deletion.
+    const queries: any[] = [
+      q`UPDATE extractor_queue
+        SET status = 'deleted', result_recipe = NULL, error = NULL,
+            claim_token = NULL, lease_expires_at = NULL, updated_at = now()
+        WHERE id = ANY(${ids}) AND submitted_by_id = ${me.id}`,
+      q`DELETE FROM extractor_followers WHERE queue_id = ANY(${ids})`,
+    ];
+    if (recipeIds.length) {
+      queries.push(
+        q`DELETE FROM favorites WHERE recipe_id = ANY(${recipeIds})`,
+        q`DELETE FROM bakes_done WHERE recipe_id = ANY(${recipeIds})`,
+        q`DELETE FROM ratings WHERE recipe_id = ANY(${recipeIds})`,
+        q`DELETE FROM bake_photos WHERE recipe_id = ANY(${recipeIds})`,
+      );
+    }
+    await q.transaction(queries);
+    if (blobUrls.length) await deleteUnreferencedBlobs(blobUrls);
+    return NextResponse.json({ configured: true, deleted: ids });
+  } catch (e) {
+    return serverError("extractor_delete_failed", e, "Deleting is unavailable right now — try again in a little while.");
+  }
 }

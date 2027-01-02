@@ -14,10 +14,18 @@
 
 const TRACKING_PARAMS = /^(utm_.+|igsh|igshid|fbclid|gclid|dclid|msclkid|si|feature|ref_src|_r|_t)$/i;
 
-/** Instagram post/reel shortcode, whatever shape the URL took. */
+/** Instagram post/reel shortcode, whatever shape the URL took.
+ *  Host-based (audit item 46): "example.com/instagram.com/reel/x"
+ *  and "instagram.com.evil.example/reel/x" are not Instagram. */
 export function queueShortcode(raw: string | null | undefined): string | null {
   if (!raw) return null;
-  return raw.match(/instagram\.com\/(?:reel|reels|p|tv)\/([\w-]+)/i)?.[1] ?? null;
+  let u: URL;
+  try { u = new URL(raw.trim()); } catch { return null; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+  const host = u.hostname.toLowerCase();
+  if (host !== "instagram.com" && !host.endsWith(".instagram.com"))
+    return null;
+  return u.pathname.match(/^\/(?:reel|reels|p|tv)\/([\w-]+)/i)?.[1] ?? null;
 }
 
 /** Canonical form of a queueable URL, or null when it is not a valid

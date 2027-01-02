@@ -30,3 +30,13 @@ test("exact same title groups; extra words make it distinct", () => {
   assert.ok(!sameItem(r("No-Chill Cut-Out Sugar Cookies"),
     r("Cut-Out Sugar Cookies")));
 });
+
+test("accents fold; singular/plural fold conservatively (29)", () => {
+  assert.ok(sameItem(r("Crème Brûlée"), r("Creme Brulee")));
+  assert.ok(sameItem(r("Chocolate Chip Cookie"), r("Chocolate Chip Cookies")));
+  assert.ok(sameItem(r("Fudge Brownie"), r("Fudge Brownies")));
+  assert.ok(sameItem(r("Berry Tart"), r("Berry Tarts")));
+  assert.ok(!sameItem(r("Pumpkin Cookie"), r("Pumpkin Muffins")));
+  assert.ok(!sameItem(r("Crème Brûlée Cake"), r("Creme Brulee")));
+  assert.ok(!sameItem(r("Hummus Cookies"), r("Hummu Cookies")));
+});

@@ -100,7 +100,9 @@ export function speakText(text: string, rate: number = DEFAULT_RATE, onEnd?: () 
     body: JSON.stringify({ text: text.slice(0, 2000), speed: rate }),
   }).then(async (res) => {
     if (!res.ok || !res.headers.get("content-type")?.includes("audio")) {
-      ttsAvailable = false;
+      // 401 (paid API needs login) / 429 are temporary: fall back to
+      // the browser voice now, but do not disable TTS for the session.
+      if (res.status !== 401 && res.status !== 429) ttsAvailable = false;
       return speakBrowser(text, rate, onEnd);
     }
     ttsAvailable = true;

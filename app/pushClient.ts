@@ -72,6 +72,8 @@ export async function enablePush(): Promise<PushState> {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ action: "subscribe", subscription: sub.toJSON() }),
     });
+    // 401/429 from the now-authenticated push API land here as a
+    // plain error state; the timer UI labels it, in-page alerts work.
     if (!res.ok) return "error";
     try { localStorage.setItem(ENDPOINT_KEY, sub.endpoint); } catch { /* noop */ }
     return "on";

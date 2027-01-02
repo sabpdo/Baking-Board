@@ -71,3 +71,10 @@ test("stripQueueParams removes only queue and source", () => {
     "/?recipe=3#top");
   assert.equal(stripQueueParams("/", "?queue=x&source=sabjen", ""), "/");
 });
+
+import { queueShortcode } from "./deep-link-queue.ts";
+test("shortcode detection is host-based (46)", () => {
+  assert.equal(queueShortcode("https://www.instagram.com/reel/ABC123/"), "ABC123");
+  assert.equal(queueShortcode("https://example.com/instagram.com/reel/ABC123"), null);
+  assert.equal(queueShortcode("https://instagram.com.evil.example/reel/ABC123"), null);
+});

@@ -41,13 +41,26 @@ export function BakingTrace({ className = "" }: { className?: string }) {
   );
 }
 
-/** Full-page loading state: eyebrow, tracing whisk, label. */
+/** Loading shell (not a gate): title, search and card skeletons in
+ *  the page's real shape, so content lands without a layout jump.
+ *  The page itself adds a Retry if loading takes too long. */
 export default function BakingLoader({ label = "Loading your recipes" }: { label?: string }) {
   return (
-    <main className="loading" role="status" aria-live="polite" aria-label={label}>
+    <main className="loading-shell" aria-busy="true">
       <p className="eyebrow">Baking Hub</p>
-      <BakingTrace />
-      <p className="loading-label">{label}</p>
+      <div className="loading-shell-head" role="status" aria-live="polite" aria-label={label}>
+        <BakingTrace />
+        <p className="loading-label">{label}…</p>
+      </div>
+      <span className="skeleton skeleton-search" aria-hidden="true" />
+      <div className="grid" aria-hidden="true">
+        {[0, 1, 2, 3, 4, 5].map((i) => (
+          <div key={i} className="card skeleton-card">
+            <span className="skeleton skeleton-media" />
+            <span className="skeleton skeleton-line wide" />
+            <span className="skeleton skeleton-line" />
+          </div>))}
+      </div>
     </main>
   );
 }

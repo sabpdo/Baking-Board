@@ -9,7 +9,7 @@ export const maxDuration = 60;
  * so this self-chains: each invocation waits (up to ~50s) for the next
  * timer to come due, sends everything due, and re-invokes itself while
  * timers are still pending. Scheduling a timer kicks the chain; the
- * 5-minute extractor cron also sweeps here as a backup, and dispatch
+ * 10-minute extractor cron also sweeps here as a backup, and dispatch
  * is claim-first idempotent so overlapping chains never double-send.
  * Auth: x-push-token (PUSH_DISPATCH_TOKEN / EXTRACTOR_ADMIN_TOKEN /
  * CRON_SECRET).

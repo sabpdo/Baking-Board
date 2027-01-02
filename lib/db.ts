@@ -126,7 +126,71 @@ CREATE TABLE IF NOT EXISTS scheduled_pushes (
   sent_at TIMESTAMPTZ, cancelled BOOLEAN NOT NULL DEFAULT false,
   created_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS scheduled_pushes_due_idx
-  ON scheduled_pushes (fire_at) WHERE sent_at IS NULL AND NOT cancelled;`;
+  ON scheduled_pushes (fire_at) WHERE sent_at IS NULL AND NOT cancelled;
+ALTER TABLE bakers ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ;
+ALTER TABLE bakers ADD COLUMN IF NOT EXISTS claim_code_hash TEXT;
+CREATE INDEX IF NOT EXISTS bakers_name_lower_idx ON bakers (lower(name));
+CREATE TABLE IF NOT EXISTS email_verify_tokens (
+  token_hash TEXT PRIMARY KEY,
+  baker_id TEXT NOT NULL REFERENCES bakers(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ);
+CREATE INDEX IF NOT EXISTS email_verify_tokens_baker_idx
+  ON email_verify_tokens (baker_id);
+ALTER TABLE ratings ALTER COLUMN stars DROP NOT NULL;
+ALTER TABLE ratings DROP CONSTRAINT IF EXISTS ratings_stars_check;
+ALTER TABLE ratings ADD CONSTRAINT ratings_stars_check
+  CHECK (stars IS NULL OR stars BETWEEN 1 AND 5);
+ALTER TABLE extractor_queue ADD COLUMN IF NOT EXISTS canonical_url TEXT;
+ALTER TABLE extractor_queue ADD COLUMN IF NOT EXISTS claim_token TEXT;
+ALTER TABLE extractor_queue ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ;
+ALTER TABLE extractor_queue ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ;
+ALTER TABLE extractor_queue ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS extractor_queue_canonical_idx
+  ON extractor_queue (canonical_url, status);
+CREATE INDEX IF NOT EXISTS extractor_queue_submitter_idx
+  ON extractor_queue (submitted_by_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS extractor_queue_done_idx
+  ON extractor_queue (updated_at DESC) WHERE status = 'done';
+CREATE INDEX IF NOT EXISTS extractor_queue_lease_idx
+  ON extractor_queue (lease_expires_at) WHERE status = 'processing';
+CREATE TABLE IF NOT EXISTS extractor_followers (
+  queue_id TEXT NOT NULL REFERENCES extractor_queue(id) ON DELETE CASCADE,
+  baker_id TEXT NOT NULL REFERENCES bakers(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  PRIMARY KEY (queue_id, baker_id));
+CREATE INDEX IF NOT EXISTS extractor_followers_baker_idx
+  ON extractor_followers (baker_id);
+CREATE TABLE IF NOT EXISTS api_rate_limits (
+  bucket TEXT NOT NULL, key_hash TEXT NOT NULL,
+  window_start TIMESTAMPTZ NOT NULL, count INT NOT NULL DEFAULT 0,
+  PRIMARY KEY (bucket, key_hash, window_start));
+CREATE INDEX IF NOT EXISTS api_rate_limits_window_idx
+  ON api_rate_limits (window_start);
+ALTER TABLE baker_extras ADD COLUMN IF NOT EXISTS sync_version BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ DEFAULT now();
+CREATE INDEX IF NOT EXISTS push_subscriptions_baker_idx
+  ON push_subscriptions (baker_id);
+ALTER TABLE scheduled_pushes ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0;
+ALTER TABLE scheduled_pushes ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ;
+ALTER TABLE scheduled_pushes ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
+ALTER TABLE scheduled_pushes ADD COLUMN IF NOT EXISTS claim_token TEXT;
+CREATE INDEX IF NOT EXISTS scheduled_pushes_endpoint_idx
+  ON scheduled_pushes (endpoint, timer_id);
+CREATE TABLE IF NOT EXISTS push_dispatch_lease (
+  id INT PRIMARY KEY CHECK (id = 1),
+  owner TEXT, expires_at TIMESTAMPTZ);
+CREATE INDEX IF NOT EXISTS favorites_recipe_idx ON favorites (recipe_id);
+CREATE INDEX IF NOT EXISTS ratings_recipe_idx ON ratings (recipe_id);
+CREATE INDEX IF NOT EXISTS bakes_done_recipe_idx ON bakes_done (recipe_id);
+CREATE INDEX IF NOT EXISTS bake_photos_baker_recipe_idx
+  ON bake_photos (baker_id, recipe_id);
+CREATE INDEX IF NOT EXISTS imported_recipes_baker_idx
+  ON imported_recipes (baker_id);
+CREATE INDEX IF NOT EXISTS baker_sessions_expires_idx
+  ON baker_sessions (expires_at);`;
 
 let schemaReady: Promise<void> | null = null;
 export function ensureSchema() {
@@ -142,17 +206,61 @@ export function ensureSchema() {
       const rows = await q`SELECT value FROM baking_schema_meta WHERE key = 'schema_hash'`;
       if (rows[0]?.value === hash) return;
     } catch { /* meta table does not exist yet: full run below */ }
-    for (const stmt of SCHEMA_SQL.split(";").map(s => s.trim()).filter(Boolean)) await q.query(stmt);
-    // One-time privacy cleanup (Dec 28, 2026): an apartment floor plan was
-    // uploaded as a bake photo and shown publicly as Sabrina's cookbook
-    // cover. Delete that exact stored image (matched by owner, recipe and
-    // stored length) from both places it can live, so no direct copy of
-    // the data URL remains in the database.
-    await q`DELETE FROM bake_photos WHERE baker_id = 'p1' AND recipe_id = 5 AND length(url) = 139571`;
-    await q`UPDATE ratings SET photo = NULL WHERE baker_id = 'p1' AND recipe_id = 5 AND length(photo) = 139571`;
-    await q`CREATE TABLE IF NOT EXISTS baking_schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`;
-    await q`INSERT INTO baking_schema_meta (key, value) VALUES ('schema_hash', ${hash})
-            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+    /* All DDL runs in ONE transaction under an advisory lock, so two
+       cold instances racing a schema change cannot interleave ALTERs
+       or leave a half-applied schema behind. SCHEMA_SQL statements
+       are split on semicolons, so the SQL above must never contain a
+       semicolon inside a string, comment, or DO block. */
+    const statements = SCHEMA_SQL.split(";").map(s => s.trim()).filter(Boolean);
+    await q.transaction([
+      q`SELECT pg_advisory_xact_lock(hashtext('baking-hub-schema'))`,
+      ...statements.map((stmt) => q.query(stmt)),
+      // One-time privacy cleanup (Dec 28, 2026): an apartment floor plan was
+      // uploaded as a bake photo and shown publicly as Sabrina's cookbook
+      // cover. Delete that exact stored image (matched by owner, recipe and
+      // stored length) from both places it can live, so no direct copy of
+      // the data URL remains in the database.
+      q`DELETE FROM bake_photos WHERE baker_id = 'p1' AND recipe_id = 5 AND length(url) = 139571`,
+      q`UPDATE ratings SET photo = NULL WHERE baker_id = 'p1' AND recipe_id = 5 AND length(photo) = 139571`,
+      // Seed the typed sync_version column from the JSON copy once
+      // per schema change (the column is authoritative afterwards).
+      q`UPDATE baker_extras
+         SET sync_version = GREATEST(sync_version,
+           COALESCE((data->>'syncVersion')::bigint, 0))`,
+      q`CREATE TABLE IF NOT EXISTS baking_schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+      q`INSERT INTO baking_schema_meta (key, value) VALUES ('schema_hash', ${hash})
+              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+    ]);
+    /* Unique lowercase username. Attempted outside the DDL
+       transaction and allowed to fail (logged) when legacy duplicate
+       names exist, so a data problem can never take every API down.
+       Register/claim also serialize on an advisory lock + existence
+       check, so uniqueness holds even while this index is absent. */
+    try {
+      await q`CREATE UNIQUE INDEX IF NOT EXISTS bakers_name_lower_unique_idx
+              ON bakers (lower(name))`;
+    } catch (e) {
+      console.info(JSON.stringify({ event: "username_unique_index_deferred",
+        error: String(e).slice(0, 200) }));
+    }
+    /* Emails stored before verification existed were set by a
+       logged-in baker who re-entered their password, so grandfather
+       them as verified exactly once (marker row), never again:
+       later unverified emails must prove themselves. */
+    try {
+      const marker = await q`SELECT value FROM baking_schema_meta
+        WHERE key = 'email_verify_backfill_v1'`;
+      if (!marker.length) {
+        await q`UPDATE bakers SET email_verified_at = now()
+          WHERE email IS NOT NULL AND email_verified_at IS NULL`;
+        await q`INSERT INTO baking_schema_meta (key, value)
+          VALUES ('email_verify_backfill_v1', 'done')
+          ON CONFLICT (key) DO NOTHING`;
+      }
+    } catch (e) {
+      console.info(JSON.stringify({ event: "email_verify_backfill_failed",
+        error: String(e).slice(0, 200) }));
+    }
   })()
     .catch((e) => { schemaReady = null; throw e; });
   return schemaReady;

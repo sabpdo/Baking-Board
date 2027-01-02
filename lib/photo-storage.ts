@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { put } from "@vercel/blob";
+import { del, put } from "@vercel/blob";
+import { sniffImageType } from "./validate";
+import { dbConfigured, sql } from "./db";
 import type { Profile } from "./types";
 import { photoFingerprint, type PhotoItem, type PhotoReplacement } from "./sync";
 
@@ -35,6 +37,14 @@ async function blobifyUrl(bakerId: string, url: string,
   if (m && blobConfigured()) {
     try {
       const bytes = Buffer.from(m[2], "base64");
+      // Declared type must match the actual bytes, and one photo is
+      // capped well under the save-chunk limit.
+      if (bytes.length > 2_000_000 || sniffImageType(bytes) !== m[1]) {
+        console.info(JSON.stringify({ event: "photo_blob_rejected",
+          baker: bakerId, bytes: bytes.length, declared: m[1] }));
+        cache.set(url, null);
+        return null;
+      }
       const hash = createHash("sha256").update(bytes).digest("hex");
       const ext = m[1] === "jpeg" ? "jpg" : m[1];
       const blob = await put(
@@ -56,9 +66,19 @@ class Blobifier {
   replacements: PhotoReplacement[] = [];
   migrated = 0;
   fallback = 0;
+  uploadedBytes = 0;
   constructor(private bakerId: string) {}
   async url(u: unknown): Promise<unknown> {
     if (!isPhotoDataUrl(u)) return u;
+    // Per-save upload quota: a runaway client cannot fill Blob in
+    // one profile save. Over-quota photos keep their data URL
+    // (fallback, loudly counted) instead of being lost.
+    if (this.migrated + this.fallback >= 100
+        || this.uploadedBytes + u.length > 60_000_000) {
+      this.fallback++;
+      return u;
+    }
+    this.uploadedBytes += u.length;
     const hosted = await blobifyUrl(this.bakerId, u, this.cache);
     if (!hosted) { this.fallback++; return u; }
     this.migrated++;
@@ -112,4 +132,55 @@ export async function blobifyItems(bakerId: string, items: PhotoItem[]):
     }
   }
   return { items: out, result: b.result() };
+}
+
+/** True for URLs in our own Blob store (the only ones we delete). */
+export const isOwnBlobUrl = (u: unknown): u is string =>
+  typeof u === "string"
+  && /^https:\/\/[^/]+\.public\.blob\.vercel-storage\.com\/baking-photos\//.test(u);
+
+/** Best-effort Blob deletion; never throws into a save/delete path. */
+export async function deleteBlobUrls(urls: Iterable<string>): Promise<number> {
+  const targets = [...new Set([...urls].filter(isOwnBlobUrl))].slice(0, 500);
+  if (!targets.length || !blobConfigured()) return 0;
+  try {
+    await del(targets);
+    return targets.length;
+  } catch (e) {
+    console.info(JSON.stringify({ event: "photo_blob_delete_failed",
+      count: targets.length, error: String(e).slice(0, 200) }));
+    return 0;
+  }
+}
+
+/**
+ * Delete Blob photos that nothing references anymore (photo removed
+ * from a profile, account deleted, extractor recipe deleted). A URL
+ * still referenced by any baker/recipe row is kept: content-hash
+ * paths can be shared across recipes.
+ */
+export async function deleteUnreferencedBlobs(urls: Iterable<string>): Promise<number> {
+  const targets = [...new Set([...urls].filter(isOwnBlobUrl))].slice(0, 500);
+  if (!targets.length) return 0;
+  if (!dbConfigured()) return deleteBlobUrls(targets);
+  try {
+    const q = sql();
+    const stillUsed = new Set<string>();
+    for (const url of targets) {
+      const rows = await q`
+        SELECT 1 AS hit FROM bake_photos WHERE url = ${url}
+        UNION ALL SELECT 1 FROM ratings WHERE photo = ${url}
+        UNION ALL SELECT 1 FROM bakers WHERE avatar_url = ${url}
+        UNION ALL SELECT 1 FROM imported_recipes WHERE recipe->>'imageUrl' = ${url}
+        UNION ALL SELECT 1 FROM extractor_queue
+          WHERE result_recipe->>'imageUrl' = ${url}
+        LIMIT 1`;
+      if (rows.length) stillUsed.add(url);
+    }
+    return deleteBlobUrls(targets.filter((u) => !stillUsed.has(u)));
+  } catch (e) {
+    console.info(JSON.stringify({ event: "photo_blob_gc_failed",
+      error: String(e).slice(0, 200) }));
+    return 0;
+  }
 }

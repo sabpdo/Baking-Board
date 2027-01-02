@@ -6,7 +6,7 @@
    checks for a new worker on focus, and controllerchange reloads
    it onto the new code instead of running stale count/merge logic
    against fresh API data indefinitely. */
-const CACHE = "baking-hub-v8";
+const CACHE = "baking-hub-v9";
 const SHELL = ["/", "/manifest.webmanifest", "/icon.svg",
   "/pwa-icon/192", "/pwa-icon/512", "/data-a.json", "/data-b.json"];
 
@@ -38,8 +38,12 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(request)
         .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE).then((cache) => cache.put("/", copy));
+          // Never cache an error navigation: a 404/500 shell would
+          // otherwise be served offline as if it were the app.
+          if (res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE).then((cache) => cache.put("/", copy));
+          }
           return res;
         })
         .catch(() => caches.match("/").then((hit) => hit || Response.error())));

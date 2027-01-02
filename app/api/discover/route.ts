@@ -2,6 +2,9 @@ import { NextResponse } from "next/server";
 import { cleanReel, insertReels, listReels } from "@/lib/discover";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { sessionBaker } from "@/lib/auth";
+import { timingSafeEqual } from "node:crypto";
+import { jsonError, readJsonBody, serverError, tooManyRequests } from "@/lib/api-guard";
+import { rateLimit } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
@@ -28,28 +31,45 @@ export async function GET(req: Request) {
       // "Added" (done) is public; who queued what is per-account, so
       // pending/processing only shows for the baker who submitted it.
       const me = await sessionBaker(req);
-      const rows = await q`
-        SELECT url, status, submitted_by_id FROM extractor_queue
-        WHERE url IS NOT NULL ORDER BY created_at DESC LIMIT 300`;
-      for (const r of rows as any[]) {
-        if (r.url in queue) continue;
-        if (r.status === "done" || (me && r.submitted_by_id === me.id)) queue[r.url] = r.status;
-      }
+      // Filtered in SQL: done is public, pending/processing only
+      // ever leaves the server for its own submitter.
+      const rows = me
+        ? await q`
+            SELECT DISTINCT ON (url) url, status FROM extractor_queue
+            WHERE url IS NOT NULL
+              AND (status = 'done' OR submitted_by_id = ${me.id})
+              AND status <> 'deleted'
+            ORDER BY url, CASE status WHEN 'done' THEN 0
+              WHEN 'processing' THEN 1 ELSE 2 END, created_at DESC
+            LIMIT 1000`
+        : await q`
+            SELECT DISTINCT ON (url) url, status FROM extractor_queue
+            WHERE url IS NOT NULL AND status = 'done'
+            ORDER BY url, created_at DESC LIMIT 1000`;
+      for (const r of rows as any[]) queue[r.url] = r.status;
     }
     return NextResponse.json({ configured, count: reels.length, reels, queue });
   } catch (e) {
-    return NextResponse.json({ configured: false, error: String(e), reels: [], queue: {} }, { status: 500 });
+    return serverError("discover_get_failed", e,
+      "Discovery is unavailable right now.");
   }
 }
 
 export async function POST(req: Request) {
   const token = process.env.EXTRACTOR_ADMIN_TOKEN;
   if (!token)
-    return NextResponse.json({ error: "EXTRACTOR_ADMIN_TOKEN is not set in Vercel; append to lib/discover-seed.json and push instead — GET merges the seed into Neon." }, { status: 503 });
-  if (req.headers.get("x-extractor-token") !== token)
-    return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
+    return jsonError("Discovery ingest is not configured.", 503);
+  const given = req.headers.get("x-extractor-token") ?? "";
+  const a = Buffer.from(given), b = Buffer.from(token);
+  if (a.length !== b.length || !timingSafeEqual(a, b))
+    return jsonError("Unauthorized.", 401);
   if (!dbConfigured()) return NextResponse.json({ configured: false }, { status: 503 });
-  const body = await req.json().catch(() => ({}));
+  const limit = await rateLimit(req, {
+    bucket: "discover-ingest:ip", limit: 60, windowSeconds: 3600,
+  });
+  if (limit.limited) return tooManyRequests(limit);
+  const body = await readJsonBody(req, 500_000);
+  if (!body) return jsonError("Bad request.", 400);
   const incoming = Array.isArray(body.reels) ? body.reels.slice(0, 50) : [];
   const cleaned = incoming.map(cleanReel).filter(Boolean);
   const added = await insertReels(cleaned as NonNullable<ReturnType<typeof cleanReel>>[]);

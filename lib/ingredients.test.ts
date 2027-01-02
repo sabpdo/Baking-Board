@@ -97,3 +97,37 @@ test("amount spacing and pantry word match", () => {
   assert.equal(scaleAmount("1cup", 2), "2 cups");
   assert.deepEqual(missingIngredients(["eggplant", "buttermilk", "egg"], new Set(["egg", "milk"])), ["eggplant", "buttermilk"]);
 });
+
+import { ingredientIdentity, pantryHas, pantryMatch } from "./ingredients.ts";
+test("pantry identity: qualified variants are not the plain item (26)", () => {
+  assert.equal(pantryHas("brown sugar", ["sugar"]), false);
+  assert.equal(pantryHas("sugar", ["brown sugar"]), false);
+  assert.equal(pantryHas("cream cheese", ["cream"]), false);
+  assert.equal(pantryHas("cream", ["cream cheese"]), false);
+  assert.equal(pantryHas("almond flour", ["flour"]), false);
+  assert.equal(pantryHas("flour", ["almond flour"]), false);
+  assert.equal(pantryHas("heavy cream", ["cream"]), false);
+  assert.equal(pantryHas("powdered sugar", ["sugar"]), false);
+  assert.equal(pantryHas("buttermilk", ["milk"]), false);
+});
+test("pantry identity: synonyms and explicit substitutions only (26)", () => {
+  assert.equal(pantryHas("granulated sugar", ["sugar"]), true);
+  assert.equal(pantryHas("all-purpose flour", ["flour"]), true);
+  assert.equal(pantryHas("flour", ["all-purpose flour"]), true);
+  assert.equal(pantryHas("powdered sugar", ["confectioners' sugar"]), true);
+  assert.equal(pantryHas("baking soda", ["bicarbonate of soda"]), true);
+  assert.equal(pantryHas("unsalted butter", ["butter"]), true);
+  assert.equal(pantryHas("eggs", ["egg"]), true);
+  assert.equal(pantryHas("2 cups flour", ["flour"]), true);
+  assert.equal(ingredientIdentity("Brown Sugar"), "brown sugar");
+  const sub = pantryMatch("sugar", ["caster sugar"]);
+  assert.equal(sub.status, "substitute");
+  assert.equal(sub.quantityUnknown, true);
+  const have = pantryMatch("flour", ["flour"]);
+  assert.equal(have.status, "have");
+  assert.equal(have.quantityUnknown, true); // presence != enough
+  assert.deepEqual(missingIngredients(
+    ["brown sugar", "cream cheese", "almond flour", "sugar"],
+    new Set(["sugar", "cream", "flour"])),
+    ["brown sugar", "cream cheese", "almond flour"]);
+});

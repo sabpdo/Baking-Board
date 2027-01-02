@@ -41,8 +41,8 @@ test("London Fog: subheadings become context, not ingredient lines or steps", ()
     "3 cups powdered sugar (for the frosting)",
   ]);
   assert.deepEqual(r.method, [
-    "Make the Earl Grey milk: heat the milk until steaming, then steep the tea bags for 10 minutes.",
-    "Make the cake: whisk the flour and sugar together.",
+    "For the Earl Grey milk: heat the milk until steaming, then steep the tea bags for 10 minutes.",
+    "For the cake: whisk the flour and sugar together.",
     "Bake for 35 minutes at 350°F until a tester comes out clean.",
   ]);
 });
@@ -86,4 +86,32 @@ test("pasted partner text entities decode", () => {
   assert.equal(r.title, "Mom\u2019s Cake");
   assert.deepEqual(r.ingredients, ["\u00bd cup sugar & spice"]);
   assert.deepEqual(r.method, ["Mix. It\u2019s ready when golden."]);
+});
+
+test("bare Cake/Frosting headings; trailing heading preserved (25)", () => {
+  const r = parsePastedRecipe([
+    "Layer Cake", "Ingredients", "Cake", "2 cups flour", "3 eggs",
+    "Frosting", "1 cup butter", "2 cups powdered sugar",
+    "Instructions", "Cake", "Whisk and bake 30 minutes at 350°F.",
+    "Frosting", "Beat the butter until fluffy.", "For the garnish:",
+  ].join("\n"));
+  assert.deepEqual(r.ingredients, [
+    "2 cups flour (for the Cake)", "3 eggs (for the Cake)",
+    "1 cup butter (for the Frosting)",
+    "2 cups powdered sugar (for the Frosting)",
+  ]);
+  assert.deepEqual(r.method, [
+    "For the Cake: whisk and bake 30 minutes at 350°F.",
+    "For the Frosting: beat the butter until fluffy.",
+    "For the garnish",
+  ]);
+  assert.deepEqual(r.components, ["Cake", "Frosting"]);
+});
+test("single-component paste keeps its box (25)", () => {
+  const r = parsePastedRecipe(
+    "Snack Cake\nIngredients\nFor the cake:\n1 cup flour\n2 eggs\n" +
+    "Method\nWhisk and bake 20 minutes at 350°F.");
+  assert.deepEqual(r.ingredients,
+    ["1 cup flour (for the cake)", "2 eggs (for the cake)"]);
+  assert.deepEqual(r.components, ["cake"]);
 });

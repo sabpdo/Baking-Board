@@ -122,7 +122,14 @@ export function ingredientsForSteps(method: string[], detail: Detail[]): StepIng
   const components = new Set(parsed.map((p) => p.component).filter(Boolean) as string[]);
   const used = new Set<number>();
 
-  return method.map((stepText) => {
+  // Cumulative "an earlier step cut something into pieces" prefix,
+  // so per-step lookups stay O(1) instead of rescanning the method.
+  const cutBefore: boolean[] = [];
+  method.forEach((t, i) => {
+    cutBefore[i] = (cutBefore[i - 1] ?? false)
+      || /\bcut\b[^.]*\bpieces\b/i.test(t);
+  });
+  return method.map((stepText, stepIndex) => {
     const words = normWords(stepText);
     const text = " " + words.join(" ") + " ";
     const found: { pos: number; item: StepIngredient }[] = [];
@@ -155,8 +162,7 @@ export function ingredientsForSteps(method: string[], detail: Detail[]): StepIng
       const at = masked.indexOf(" " + compName + " ");
       if (at < 0) continue;
       if (!new RegExp(`\\b(place|fill|wrap|spoon|pipe|add)\\b[^.]{0,30}\\b${compName}\\b`).test(text)) continue;
-      const cutIntoPieces = method.slice(0, method.indexOf(stepText))
-        .some((t) => new RegExp(`\\b${compName}\\b[^.]*\\bcut\\b[^.]*\\bpieces\\b|\\bcut\\b[^.]*\\bpieces\\b`).test(t.toLowerCase()));
+      const cutIntoPieces = stepIndex > 0 && cutBefore[stepIndex - 1];
       addComposite(cutIntoPieces ? `${sentenceCase(compName)} pieces` : sentenceCase(compName),
         at, " " + compName + " ");
     }

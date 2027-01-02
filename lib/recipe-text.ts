@@ -1,5 +1,6 @@
 import { extractTools } from "./recipe-tools.ts";
 import { decodeEntities } from "./import-sections.ts";
+import { parseComponentHeading } from "./component-heading.ts";
 
 /** Parse pasted/OCR'd recipe text into title, ingredients, method.
  *
@@ -20,19 +21,18 @@ const JUNK_TITLE = /^(jump to recipe|print( recipe)?|pin( recipe)?|save recipe|s
 const META_LINE = /^(prep|cook|bake|total|yield|serves|makes|servings?|course|cuisine|author)\b.*[:\-–]/i;
 const AMOUNT_START = /^[\d½⅓⅔¼¾⅛⅜⅝⅞]|^(a|an|one|two|three|half|pinch|dash)\b/i;
 
-/** A subheading inside a section: "For the frosting:", "Earl Grey
- *  Milk", "Make the cake". Short, no amount, no sentence punctuation
- *  (a trailing colon is fine), and not a full instruction. */
-function subheading(line: string): string | null {
+/** A subheading inside a section, via the shared parser (audit
+ *  item 25): "For the frosting:", bare "Cake" / "Frosting",
+ *  "Earl Grey Milk:", "Make the cake". Returns the canonical box
+ *  label + component. Short, no amount, no sentence punctuation. */
+function subheading(line: string):
+  { label: string; component: string } | null {
   const t = line.replace(/:$/, "").trim();
-  if (t.length < 3 || t.length > 48) return null;
-  if (AMOUNT_START.test(t)) return null;
-  if (/[.!?]$/.test(t)) return null;
-  if (/^for (the|a|an)\b/i.test(t)) return t;
-  if (/^(make|prepare|assemble|finish)\b/i.test(t) && t.split(/\s+/).length <= 6) return t;
-  // Title-case-ish short line ending with a colon in the source.
-  if (line.endsWith(":") && t.split(/\s+/).length <= 6) return t;
-  return null;
+  if (/^(for serving|to serve)$/i.test(t))
+    return { label: t, component: "serving" };
+  const heading = parseComponentHeading(line, { allowDecoratedBare: true });
+  if (!heading || t.split(/\s+/).length > 7) return null;
+  return { label: heading.label, component: heading.component };
 }
 
 /** Component named by an ingredient line's parenthetical:
@@ -76,25 +76,38 @@ export function parsePastedRecipe(text: string):
     if (stepAt >= 0) rawMethod = lines.slice(stepAt + 1);
   } else {
     const body = lines.filter((l) => l !== titleLine);
-    rawIngredients = body.filter(looksIng);
-    rawMethod = body.filter((l) => !looksIng(l) && l.length > 40);
+    rawIngredients = body.filter((l) => looksIng(l) || subheading(l));
+    rawMethod = body.filter((l) => !looksIng(l) && !subheading(l) && l.length > 40);
   }
 
   const ingredients: string[] = [];
   const ingredientComponents: (string | null)[] = [];
-  let group: string | null = null;
+  let group: { label: string; component: string } | null = null;
+  let groupUsed = false;
+  const preserveTrailingGroup = () => {
+    // A heading with no ingredients under it (trailing/unmatched)
+    // is preserved as a heading line, never silently dropped.
+    if (group && !groupUsed) {
+      ingredients.push(`${group.label}:`);
+      ingredientComponents.push(group.component);
+    }
+  };
   for (const raw of rawIngredients) {
     const line = raw.replace(/^[-•*]\s*/, "");
     if (END_HEADING.test(line) || STEP_HEADING.test(line)) break;
     if (ING_HEADING.test(line)) continue;
     const head = subheading(line);
-    if (head) { group = head.replace(/^for\s+/i, "for "); continue; }
-    ingredients.push(group && !line.toLowerCase().includes(group.toLowerCase())
-      ? `${line} (${group.charAt(0).toLowerCase()}${group.slice(1)})`
+    if (head) { preserveTrailingGroup(); group = head; groupUsed = false; continue; }
+    const qualifier = group
+      ? `${group.label.charAt(0).toLowerCase()}${group.label.slice(1)}` : null;
+    ingredients.push(qualifier && !line.toLowerCase().includes(qualifier.toLowerCase())
+      ? `${line} (${qualifier})`
       : line);
     ingredientComponents.push(
-      group ? group.replace(/^for\s+(the\s+)?/i, "") : componentOfIngredientLine(line));
+      group ? group.component : componentOfIngredientLine(line));
+    groupUsed = true;
   }
+  preserveTrailingGroup();
 
   const method: string[] = [];
   let prefix: string | null = null;
@@ -103,10 +116,14 @@ export function parsePastedRecipe(text: string):
     if (END_HEADING.test(line)) break;
     if (STEP_HEADING.test(line)) continue;
     const head = subheading(line);
-    if (head && !AMOUNT_START.test(line)) { prefix = head; continue; }
+    if (head && !AMOUNT_START.test(line)) {
+      if (prefix) method.push(prefix); // unmatched heading preserved
+      prefix = head.label; continue;
+    }
     method.push(prefix ? `${prefix}: ${line.charAt(0).toLowerCase()}${line.slice(1)}` : line);
     prefix = null;
   }
+  if (prefix) method.push(prefix); // trailing heading preserved
 
   const components = [...new Set(ingredientComponents.filter(Boolean) as string[])];
   return { title, ingredients, method, components, ingredientComponents,

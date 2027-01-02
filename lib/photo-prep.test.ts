@@ -80,3 +80,29 @@ test("photo extraction entities decode", () => {
   assert.deepEqual(r.method, ["Bake until it\u2019s set."]);
   assert.equal(cleanOcrText("It&#8217;s &amp; ready"), "It's & ready");
 });
+
+import { capPhotoSelection } from "./photo-prep.ts";
+test("photo caps warn instead of truncating silently (47)", () => {
+  const many = sanitizeExtractedRecipe({
+    title: "x".repeat(200),
+    summary: "A generated summary.",
+    ingredients: Array.from({ length: 90 }, (_, i) => `${i} g flour`),
+    method: Array.from({ length: 70 }, () => "Mix."),
+    warnings: ["Blurry amount"],
+  });
+  assert.equal(many.truncated, true);
+  assert.equal(many.ingredients.length, 80);
+  assert.equal(many.method.length, 60);
+  assert.ok(many.warnings.some((w) => /first 80 ingredients/.test(w)));
+  assert.ok(many.warnings.some((w) => /title was longer/.test(w)));
+  assert.ok(many.warnings.includes("Blurry amount"));
+  assert.equal(many.summaryDraft, true);
+  assert.match(many.summaryLabel ?? "", /Draft summary/);
+  const clean = sanitizeExtractedRecipe({ title: "Bars", ingredients: ["1 cup flour"] });
+  assert.equal(clean.truncated, false);
+  assert.equal(clean.summaryDraft, false);
+  assert.equal(clean.summaryLabel, null);
+  const capped = capPhotoSelection([1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(capped.kept, [1, 2, 3, 4, 5, 6]);
+  assert.match(capped.warnings[0], /first 6 photos/);
+});

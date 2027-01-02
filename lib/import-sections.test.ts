@@ -278,3 +278,50 @@ test("Pineapple Buns: checkbox lines, prep-note lines, The-headings segment", ()
     "1 egg yolk (for the Egg Wash)",
   ]);
 });
+
+import { recipeTimeText, splitInstructionString } from "./import-sections.ts";
+test("instruction strings split conservatively (46)", () => {
+  assert.deepEqual(
+    splitInstructionString("Mix the flour. Bake 25 minutes at 350°F. Cool."),
+    ["Mix the flour. Bake 25 minutes at 350°F. Cool."]);
+  assert.deepEqual(
+    splitInstructionString("1. Mix the flour. 2. Bake 25 minutes. 3. Cool."),
+    ["Mix the flour.", "Bake 25 minutes.", "Cool."]);
+  assert.deepEqual(
+    splitInstructionString("Whisk the flour.\nBake 25 minutes.\nCool on a rack."),
+    ["Whisk the flour.", "Bake 25 minutes.", "Cool on a rack."]);
+  assert.deepEqual(
+    methodFromInstructions("For the frosting:\nBeat the butter.\nAdd sugar."),
+    ["For the frosting: beat the butter.", "Add sugar."]);
+  // Trailing heading preserved, not dropped.
+  assert.deepEqual(
+    splitInstructionString("Bake the cake.\nFor the frosting:"),
+    ["Bake the cake.", "For the frosting"]);
+});
+test("cookTime stays cook; ISO weeks count (46)", () => {
+  assert.equal(labelledDuration("PT38M", "cook"), "38 min cook");
+  assert.equal(recipeTimeText({ cookTime: "PT38M" }), "38 min cook");
+  assert.equal(recipeTimeText({ totalTime: "PT1H", cookTime: "PT38M" }),
+    "1 hr total");
+  assert.equal(labelledDuration("P2W", "total"), "336 hr total");
+  assert.equal(labelledDuration("P1W2D", "total"), "216 hr total");
+});
+test("bare Cake/Frosting headings and single component (25)", () => {
+  const groups = groupMethodSteps([
+    "Cake", "Whisk the flour.", "Bake 30 minutes.",
+    "Frosting: beat the butter.", "Add the sugar.",
+  ]);
+  assert.deepEqual(groups.map((g) => [g.label, g.rows.length]),
+    [["For the Cake", 2], ["For the Frosting", 2]]);
+  const single = groupMethodSteps(["For the cake: whisk.", "Bake."]);
+  assert.deepEqual(single.map((g) => g.label), ["For the cake"]);
+  // Trailing/unmatched heading keeps its (empty) box.
+  const trailing = groupMethodSteps(["Mix.", "Bake.", "For the frosting"]);
+  assert.deepEqual(trailing.map((g) => [g.label, g.rows.length]),
+    [[null, 2], ["For the frosting", 1]]);
+  const segmented = segmentIngredients(
+    ["Cake", "2 cups flour", "3 eggs"],
+    ["2 cups flour", "3 eggs"], []);
+  assert.deepEqual(segmented,
+    ["2 cups flour (for the Cake)", "3 eggs (for the Cake)"]);
+});

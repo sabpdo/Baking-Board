@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
 import { MAX_PHOTOS, sanitizeExtractedRecipe } from "@/lib/photo-prep";
+import { jsonError, requireSession, tooManyRequests } from "@/lib/api-guard";
+import { rateLimitUserAndIp } from "@/lib/rate-limit";
+import { validPhotoDataUrl } from "@/lib/validate";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
@@ -18,7 +21,6 @@ export const maxDuration = 60;
  *  times, and temperatures it cannot read go in `warnings`, never
  *  invented, and time/yield stay null when the photo shows none. */
 
-const DATA_URL_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
 const MAX_TOTAL_CHARS = 4_200_000;
 
 const PROMPT =
@@ -42,6 +44,17 @@ const PROMPT =
   'If no recipe is visible, return {"title":""} with a warning saying so.';
 
 export async function POST(req: Request) {
+  // Paid vision calls require a session + rate limits. Checked
+  // before the body is read so anonymous traffic costs nothing.
+  if (process.env.OPENAI_API_KEY) {
+    const { me, response } = await requireSession(req, "Log in to scan a recipe photo.");
+    if (response) return response;
+    const limit = await rateLimitUserAndIp(req, {
+      bucket: "import-photo", userId: me.id,
+      userLimit: 30, ipLimit: 60, windowSeconds: 3600,
+    });
+    if (limit.limited) return tooManyRequests(limit);
+  }
   const body = await req.json().catch(() => ({}));
   const images: unknown[] = Array.isArray(body?.imageDataUrls)
     ? body.imageDataUrls
@@ -52,7 +65,7 @@ export async function POST(req: Request) {
     return NextResponse.json(
       { error: `Up to ${MAX_PHOTOS} photos per recipe — remove a few and try again.` },
       { status: 400 });
-  if (images.some((u) => typeof u !== "string" || !DATA_URL_RE.test(u)))
+  if (images.some((u) => !validPhotoDataUrl(u)))
     return NextResponse.json(
       { error: "One of those photos is in a format that can't be read here. JPG, PNG, or a screenshot works." },
       { status: 400 });

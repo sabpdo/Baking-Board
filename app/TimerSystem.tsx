@@ -244,11 +244,12 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
     setTimers((ts) => ts.map((t) => (t.id === id ? fn(t) : t)));
   const pause = (t: BakeTimer) => { cancelPush(t.id);
     patch(t.id, (x) => ({ ...x, endsAt: null, left: leftOf(x) })); };
-  const resume = (t: BakeTimer) => { askNotify();
+  const resume = (t: BakeTimer) => { askNotify(); fired.current.delete(t.id);
     const endsAt = Date.now() + t.left * 1000;
     schedulePush(t.id, t.label, endsAt);
     patch(t.id, (x) => ({ ...x, endsAt })); };
   const adjust = (t: BakeTimer, deltaSec: number) => {
+    fired.current.delete(t.id); // adjusting a fired timer re-arms it
     const left = Math.max(5, leftOf(t) + deltaSec);
     if (t.endsAt) schedulePush(t.id, t.label, Date.now() + left * 1000);
     patch(t.id, (x) => ({ ...x, total: Math.max(left, x.total + deltaSec), done: false,
@@ -312,6 +313,20 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
     setUi((prev) => ({ ...prev, x: Math.round(x), y: Math.round(y), ...size }));
   };
   const onResizeEnd = () => { resizeRef.current = null; };
+  const onMoveBy = (dx: number, dy: number) => {
+    const rect = panelRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const pos = clampPos(rect.left + dx, rect.top + dy);
+    setUi((prev) => ({ ...prev, ...pos }));
+  };
+  const onResizeBy = (dw: number, dh: number) => {
+    const rect = panelRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const size = clampSize(rect.width + dw, rect.height + dh);
+    setUi((prev) => ({ ...prev, ...size, expanded: false,
+      x: Math.max(8, Math.min(rect.left, window.innerWidth - size.w - 8)),
+      y: Math.max(8, Math.min(rect.top, window.innerHeight - 64)) }));
+  };
   const onToggleExpand = () => {
     const rect = panelRef.current?.getBoundingClientRect();
     setUi((prev) => {
@@ -365,6 +380,7 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
           onDragStart={onDragStart} onDragMove={onDragMove} onDragEnd={onDragEnd}
           onResizeStart={onResizeStart} onResizeMove={onResizeMove}
           onResizeEnd={onResizeEnd} onToggleExpand={onToggleExpand}
+          onMoveBy={onMoveBy} onResizeBy={onResizeBy}
           onStart={(sec, label) => { const id = startTimer(sec, label, { show: false }); setPanel({ kind: "timer", id }); }}
           onPause={pause} onResume={resume} onAdjust={adjust} onReset={reset}
           onRemove={remove}
@@ -378,7 +394,7 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
 }
 
 function TimerPanel({ panel, timer, left, muted, onToggleMute, awake, pushState, setPushState, runningTimers, onClose, onMinimize, panelRef, expanded, style, onDragStart, onDragMove, onDragEnd,
-  onResizeStart, onResizeMove, onResizeEnd, onToggleExpand, onStart,
+  onResizeStart, onResizeMove, onResizeEnd, onToggleExpand, onMoveBy, onResizeBy, onStart,
   onPause, onResume, onAdjust, onReset, onRemove, timers, leftOf, onOpenTimer, onNewTimer }: {
   panel: NonNullable<PanelState>; timer?: BakeTimer; left: number;
   muted: boolean; onToggleMute: () => void; onClose: () => void;
@@ -392,6 +408,8 @@ function TimerPanel({ panel, timer, left, muted, onToggleMute, awake, pushState,
   onResizeStart: (dir: string) => (e: React.PointerEvent) => void;
   onResizeMove: (e: React.PointerEvent) => void;
   onResizeEnd: () => void; onToggleExpand: () => void;
+  onMoveBy: (dx: number, dy: number) => void;
+  onResizeBy: (dw: number, dh: number) => void;
   onStart: (sec: number, label: string) => void;
   onPause: (t: BakeTimer) => void; onResume: (t: BakeTimer) => void;
   onAdjust: (t: BakeTimer, d: number) => void; onReset: (t: BakeTimer) => void;
@@ -403,6 +421,13 @@ function TimerPanel({ panel, timer, left, muted, onToggleMute, awake, pushState,
   const [sec, setSec] = useState(preset?.sec ?? 10 * 60);
   const [custom, setCustom] = useState("");
   const [label, setLabel] = useState(preset?.label ?? "Timer");
+  const [confirmLong, setConfirmLong] = useState(false);
+  const start = () => {
+    // Over 6 hours is supported, but never by accident (a stray
+    // extra zero in minutes is the usual cause).
+    if (sec > 6 * 3600 && !confirmLong) { setConfirmLong(true); return; }
+    onStart(sec, label.trim() || "Timer");
+  };
   useEffect(() => {
     // Capture phase + stopPropagation: Escape minimizes only the timer
     // overlay, never the recipe sheet underneath it.
@@ -428,8 +453,35 @@ function TimerPanel({ panel, timer, left, muted, onToggleMute, awake, pushState,
         <div className="timer-overlay-head" onPointerDown={onDragStart}
           onPointerMove={onDragMove} onPointerUp={onDragEnd} onPointerCancel={onDragEnd}
           title="Drag to move">
-          <span className="timer-drag-grip" aria-hidden="true"><i /><i /><i /></span>
+          <button type="button" className="timer-drag-grip"
+            aria-label="Move timer panel. Drag, or use arrow keys."
+            title="Drag to move, arrow keys work too"
+            onPointerDown={onDragStart} onPointerMove={onDragMove}
+            onPointerUp={onDragEnd} onPointerCancel={onDragEnd}
+            onKeyDown={(e) => {
+              const step = e.shiftKey ? 40 : 10;
+              const moves: Record<string, [number, number]> = {
+                ArrowLeft: [-step, 0], ArrowRight: [step, 0],
+                ArrowUp: [0, -step], ArrowDown: [0, step] };
+              const m = moves[e.key];
+              if (m) { e.preventDefault(); onMoveBy(m[0], m[1]); }
+            }}><i /><i /><i /></button>
           <h3>{timer ? timer.label : preset ? preset.label : "Timer"}</h3>
+          <button type="button" className="timer-head-btn timer-resize-btn"
+            aria-label="Resize timer panel with arrow keys"
+            title="Resize with arrow keys"
+            onKeyDown={(e) => {
+              const step = e.shiftKey ? 40 : 10;
+              const sizes: Record<string, [number, number]> = {
+                ArrowLeft: [-step, 0], ArrowRight: [step, 0],
+                ArrowUp: [0, -step], ArrowDown: [0, step] };
+              const m = sizes[e.key];
+              if (m) { e.preventDefault(); onResizeBy(m[0], m[1]); }
+            }}>
+            <svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none"
+              stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+              <path d="M4 20 20 4M14 4h6v6M10 20H4v-6" /></svg>
+          </button>
           <button type="button" className="timer-head-btn" aria-pressed={expanded}
             aria-label={expanded ? "Shrink timer" : "Expand timer"}
             title={expanded ? "Shrink" : "Expand"} onClick={onToggleExpand}>
@@ -447,11 +499,21 @@ function TimerPanel({ panel, timer, left, muted, onToggleMute, awake, pushState,
               strokeDasharray={C} strokeDashoffset={C * (1 - frac)} />
           </svg>
           <div className="timer-ring-center">
-            <span className="timer-clock-big" role={timer?.done ? "alert" : undefined}>
+            <span className="timer-clock-big" role={timer?.done ? "alert" : "timer"}
+              aria-label={timer?.done ? `${timer.label} timer done`
+                : `${fmtClock(shownSec)} ${timer ? (running ? "left" : "paused") : "to set"}`}>
               {timer?.done ? "Done" : fmtClock(shownSec)}</span>
           </div>
         </div>
 
+        {!timer && sec > 6 * 3600 && (
+          <p className="timer-long-note" role="alert">
+            That is {fmtPreset(sec)} — over 6 hours. Check the time,
+            then tap Start anyway if it is right.
+            <button type="button" className="text-link"
+              onClick={() => { setConfirmLong(false); setSec(6 * 3600); }}>
+              Use 6 hours</button>
+          </p>)}
         {!timer && preset?.lowSec && preset.highSec && preset.lowSec !== preset.highSec && (
           <div className="timer-range" role="group" aria-label="Pick a time in the recipe range">
             <button type="button" className={sec === preset.lowSec ? "on" : ""}
@@ -468,7 +530,7 @@ function TimerPanel({ panel, timer, left, muted, onToggleMute, awake, pushState,
             onClick={() => timer ? onAdjust(timer, -60) : setSec(Math.max(30, sec - 60))}>−1 min</button>
           {!timer ? (
             <button type="button" className="btn btn-primary timer-main-btn"
-              onClick={() => onStart(sec, label.trim() || "Timer")}>Start</button>
+              onClick={start}>{confirmLong ? "Start anyway" : "Start"}</button>
           ) : timer.done ? (
             <button type="button" className="btn btn-primary timer-main-btn"
               onClick={() => onRemove(timer.id)}>Clear</button>
@@ -481,16 +543,17 @@ function TimerPanel({ panel, timer, left, muted, onToggleMute, awake, pushState,
           )}
           <button type="button" className="timer-adjust"
             aria-label="Add one minute"
-            onClick={() => timer ? onAdjust(timer, 60) : setSec(Math.min(6 * 3600, sec + 60))}>+1 min</button>
+            onClick={() => { setConfirmLong(false); if (timer) onAdjust(timer, 60); else setSec(Math.min(48 * 3600, sec + 60)); }}>+1 min</button>
         </div>
 
         {!timer && (
           <form className="timer-custom" onSubmit={(e) => {
             e.preventDefault();
             const mins = parseFloat(custom);
-            if (mins > 0) setSec(Math.min(6 * 3600, Math.round(mins * 60)));
+            if (mins > 0) { setConfirmLong(false);
+              setSec(Math.min(48 * 3600, Math.round(mins * 60))); }
           }}>
-            <input type="number" min="0.5" step="0.5" inputMode="decimal"
+            <input type="number" min="0.5" max="2880" step="0.5" inputMode="decimal"
               placeholder="min" value={custom}
               onChange={(e) => setCustom(e.target.value)}
               aria-label="Custom minutes" />
@@ -527,7 +590,7 @@ function TimerPanel({ panel, timer, left, muted, onToggleMute, awake, pushState,
           <button type="button" className={`timer-icon-btn${muted ? " off" : ""}`}
             aria-pressed={!muted} aria-label={muted ? "Sound off. Turn sound on" : "Sound on. Turn sound off"}
             title={muted ? "Sound off" : "Sound on"} onClick={onToggleMute}>
-            <SoundIco off={muted} /></button>
+            <SoundIco off={muted} /><span>Sound</span></button>
           <button type="button" className={`timer-icon-btn${!awake.enabled ? " off" : ""}`}
             aria-pressed={awake.enabled} disabled={!awake.supported}
             aria-label={!awake.supported ? "Keep screen on unavailable"
@@ -536,7 +599,7 @@ function TimerPanel({ panel, timer, left, muted, onToggleMute, awake, pushState,
             title={!awake.supported ? "Keep screen on unavailable"
               : awake.enabled ? "Screen stays on" : "Keep screen on"}
             onClick={() => awake.setEnabled(!awake.enabled)}>
-            <SunIco off={!awake.enabled || !awake.supported} /></button>
+            <SunIco off={!awake.enabled || !awake.supported} /><span>Screen</span></button>
           {pushState !== "checking" && pushState !== "unconfigured" && (
             <button type="button" className={`timer-icon-btn${pushState !== "on" ? " off" : ""}`}
               aria-pressed={pushState === "on"}
@@ -558,7 +621,7 @@ function TimerPanel({ panel, timer, left, muted, onToggleMute, awake, pushState,
                 if (next === "on")
                   runningTimers.forEach((t) => t.endsAt && schedulePush(t.id, t.label, t.endsAt));
               }}>
-              <BellIco off={pushState !== "on"} /></button>)}
+              <BellIco off={pushState !== "on"} /><span>Alerts</span></button>)}
         </div>
         {["n", "s", "e", "w", "ne", "nw", "se", "sw"].map((dir) => (
           <span key={dir} className={`timer-resize timer-resize-${dir}`}

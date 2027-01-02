@@ -23,7 +23,10 @@ export type DecodedPhoto = {
  *  imageOrientation:"from-image" is the reliable path; the <img>
  *  fallback also applies EXIF in modern browsers. Throws when the
  *  browser cannot decode the format at all (e.g. HEIC in Chrome). */
+export const MAX_PHOTO_BYTES = 30 * 1024 * 1024;
 export async function decodePhoto(file: File): Promise<DecodedPhoto> {
+  // Cap before decode so a huge file cannot hang the tab.
+  if (file.size > MAX_PHOTO_BYTES) throw new Error("photo too large");
   if (typeof createImageBitmap === "function") {
     try {
       const bmp = await createImageBitmap(file, { imageOrientation: "from-image" });

@@ -143,3 +143,25 @@ test("extractor entities decode in every field (Sally apple cake)", () => {
   assert.deepEqual(r.method, ["Beat until creamy. (It\u2019s ok if curdled.)"]);
   assert.deepEqual(r.tools, ["9\u00d713-inch pan"]);
 });
+
+test("bare headings segment; trailing heading preserved (25)", () => {
+  const r = normalizeExtractorRecipe({
+    ingredients: ["Cake", "2 cups flour", "Frosting", "1 cup butter",
+      "For the garnish:"],
+    ingredientsDetail: [
+      { amount: null, name: "Cake" },
+      { amount: "2 cups", name: "flour" },
+      { amount: null, name: "Frosting" },
+    ],
+    method: ["Cake", "Whisk the flour.", "Frosting: beat the butter.",
+      "For the garnish"],
+  });
+  assert.deepEqual(r.ingredients, [
+    "2 cups flour (for the Cake)", "1 cup butter (for the Frosting)",
+    "For the garnish:",
+  ]);
+  assert.deepEqual(r.ingredientsDetail.map((d: any) => [d.name, d.component ?? null]),
+    [["flour", "Cake"], ["Frosting", null]]);
+  assert.deepEqual(groupMethodSteps(r.method).map((g) => [g.label, g.rows.length]),
+    [["For the Cake", 1], ["For the Frosting", 1], ["For the garnish", 1]]);
+});

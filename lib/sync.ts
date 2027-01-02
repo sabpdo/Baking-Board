@@ -47,8 +47,12 @@ export function profileCounts(p: Profile): ProfileCounts {
       .filter((r) => r && Number.isFinite(r.id) && r.title && !deleted.has(Number(r.id)))
       .map((r) => Number(r.id))).size,
     favs: new Set((p.favs ?? []).slice(0, 2000).filter(Number.isFinite).map(Number)).size,
+    // Review-only entries (stars null, text/photo present) count too:
+    // the server stores them, so the ack count must include them.
     ratings: Object.values(p.ratings ?? {}).slice(0, 2000)
-      .filter((r) => r && r.stars >= 1 && r.stars <= 5).length,
+      .filter((r) => r && ((r.stars != null && r.stars >= 1 && r.stars <= 5)
+        || (r.stars == null || r.stars === 0)
+          && (String(r.review ?? "").trim() || r.photo))).length,
     // Unique per recipe: chunk uploads dedupe server-side.
     photos: Object.entries(p.photos ?? {}).slice(0, 500)
       .reduce((n, [id, urls]) => n + new Set((urls ?? []).slice(0, 20)
@@ -111,8 +115,7 @@ export function splitProfile(p: Profile): { core: Profile; items: PhotoItem[] } 
     const { photo, ...rest } = r;
     ratings[Number(id)] = isDataUrl(photo) ? rest
       : photo === undefined ? r : { ...rest, photo };
-    if (isDataUrl(photo) && r.stars >= 1 && r.stars <= 5 &&
-        photoAccepted(p.id, Number(id), photo))
+    if (isDataUrl(photo) && photoAccepted(p.id, Number(id), photo))
       items.push({ kind: "rating", recipeId: Number(id), url: photo });
   }
   let avatarUrl = p.avatarUrl;

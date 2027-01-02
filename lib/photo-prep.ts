@@ -100,14 +100,39 @@ export const VISION_STEPS = [
 
 export type ExtractedRecipe = {
   title: string; summary: string;
+  /** The summary is model-generated draft text, not a transcription:
+   *  label it as a draft in the review UI until the baker edits it. */
+  summaryDraft: boolean;
+  summaryLabel: string | null;
   ingredients: string[]; method: string[];
   timeText: string | null; yieldText: string | null;
+  /** Model warnings plus truncation warnings for anything the caps
+   *  below cut (audit item 47) — truncation is never silent. */
   warnings: string[];
+  /** True when any field/list was capped. */
+  truncated: boolean;
 };
+
+export const SUMMARY_DRAFT_LABEL = "Draft summary — check it against the photo";
+
+/** Cap a photo selection at MAX_PHOTOS with a visible warning for
+ *  the dropped extras, instead of silently ignoring them. */
+export function capPhotoSelection<T>(items: T[], max = MAX_PHOTOS):
+  { kept: T[]; dropped: T[]; warnings: string[] } {
+  const kept = items.slice(0, max);
+  const dropped = items.slice(max);
+  return { kept, dropped, warnings: dropped.length
+    ? [`Only the first ${max} photos were read — ${dropped.length} more ` +
+       `${dropped.length === 1 ? "photo was" : "photos were"} not included.`]
+    : [] };
+}
 
 const cleanLine = (v: unknown, cap: number): string =>
   typeof v === "string"
     ? decodeEntities(v).replace(/\s+/g, " ").trim().slice(0, cap) : "";
+
+const rawLine = (v: unknown): string =>
+  typeof v === "string" ? decodeEntities(v).replace(/\s+/g, " ").trim() : "";
 
 const cleanList = (v: unknown, maxItems: number, cap: number): string[] =>
   Array.isArray(v)
@@ -126,17 +151,47 @@ function cleanOptional(v: unknown): string | null {
 
 /** Normalize whatever the vision model returned into a safe draft.
  *  Trims and caps only — amounts, times, and temperatures pass
- *  through exactly as transcribed, never filled in. */
+ *  through exactly as transcribed, never filled in. Every cap that
+ *  actually cuts something adds a truncation warning (item 47). */
 export function sanitizeExtractedRecipe(raw: unknown): ExtractedRecipe {
   const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const truncation: string[] = [];
+  const cappedLine = (v: unknown, cap: number, label: string): string => {
+    const full = rawLine(v);
+    if (full.length > cap)
+      truncation.push(`The ${label} was longer than ${cap} characters and was cut short — check it against the photo.`);
+    return full.slice(0, cap);
+  };
+  const cappedList = (v: unknown, maxItems: number, cap: number,
+      label: string): string[] => {
+    const items = Array.isArray(v) ? v.map(rawLine).filter(Boolean) : [];
+    if (items.length > maxItems)
+      truncation.push(`Only the first ${maxItems} ${label} were kept — ${items.length - maxItems} more were cut. Check the photo for the rest.`);
+    if (items.some((x) => x.length > cap))
+      truncation.push(`A ${label.replace(/s$/, "")} line was longer than ${cap} characters and was cut short — check it against the photo.`);
+    return items.map((x) => x.slice(0, cap)).slice(0, maxItems);
+  };
+  const title = cappedLine(r.title, 160, "title");
+  const summary = cappedLine(r.summary, 300, "summary");
+  const ingredients = cappedList(r.ingredients, 80, 300, "ingredients");
+  const method = cappedList(r.method, 60, 1200, "method steps");
+  const modelWarnings = cappedList(r.warnings, 6, 200, "warnings");
+  const timeRaw = rawLine(r.timeText);
+  const yieldRaw = rawLine(r.yieldText);
+  if (timeRaw.length > 120)
+    truncation.push("The time was cut short — check it against the photo.");
+  if (yieldRaw.length > 120)
+    truncation.push("The yield was cut short — check it against the photo.");
   return {
-    title: cleanLine(r.title, 160),
-    summary: cleanLine(r.summary, 300),
-    ingredients: cleanList(r.ingredients, 80, 300),
-    method: cleanList(r.method, 60, 1200),
+    title, summary,
+    summaryDraft: summary.length > 0,
+    summaryLabel: summary.length ? SUMMARY_DRAFT_LABEL : null,
+    ingredients, method,
     timeText: cleanOptional(r.timeText),
     yieldText: cleanOptional(r.yieldText),
-    warnings: cleanList(r.warnings, 6, 200),
+    // Truncation warnings first so they survive any UI cap.
+    warnings: [...truncation, ...modelWarnings].slice(0, 12),
+    truncated: truncation.length > 0,
   };
 }
 

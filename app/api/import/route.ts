@@ -2,12 +2,17 @@ import { NextResponse } from "next/server";
 import { decodeEntities, labelledDuration, methodFromInstructions,
   methodSectionNames, sectionNames, segmentIngredients } from "@/lib/import-sections";
 import { extractTools } from "@/lib/recipe-tools";
+import { bestSrcsetUrl, parseSrcset, socialPlatform } from "@/lib/import-url";
+import { recipeTimeText } from "@/lib/import-sections";
+import { jsonError, readJsonBody, requireSession, tooManyRequests } from "@/lib/api-guard";
+import { rateLimitUserAndIp } from "@/lib/rate-limit";
+import { safeFetch, SsrfError, validatePublicUrl } from "@/lib/ssrf";
+import { safeHttpsUrl } from "@/lib/validate";
 export const dynamic = "force-dynamic";
 
 /** Import a recipe from a URL: server-fetch the page, prefer JSON-LD
  * schema.org/Recipe, fall back to OpenGraph + visible text. Instagram
  * usually blocks scrapers — client then offers paste-caption fallback. */
-const BLOCKED = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.|\[::1\])/i;
 const strip = (h: string) => decodeEntities(
     h.replace(/<script[\s\S]*?<\/script>/gi, " ")
       .replace(/<style[\s\S]*?<\/style>/gi, " ")
@@ -34,10 +39,7 @@ function scrapeImage(html: string, ld: any, base: URL): string | null {
       const srcset = tag.match(/srcset=["']([^"']+)["']/i)?.[1];
       const src = tag.match(/\bsrc=["']([^"']+)["']/i)?.[1];
       const options = srcset
-        ? srcset.split(",").map((part) => {
-            const [u, w] = part.trim().split(/\s+/);
-            return { url: u, w: parseInt(w) || 0 };
-          })
+        ? parseSrcset(srcset).map((o) => ({ url: o.url, w: o.width ?? 0 }))
         : src ? [{ url: src, w: parseInt(tag.match(/\bwidth=["']?(\d+)/i)?.[1] ?? "0") }] : [];
       for (const o of options)
         if (o.url && !/logo|icon|avatar|sprite|pixel|tracking/i.test(o.url) && (!best || o.w > best.w))
@@ -48,7 +50,7 @@ function scrapeImage(html: string, ld: any, base: URL): string | null {
   if (!candidate) return null;
   try {
     const abs = new URL(candidate, base);
-    return /^https?:$/.test(abs.protocol) ? abs.toString() : null;
+    return safeHttpsUrl(abs.toString());
   } catch { return null; }
 }
 
@@ -73,37 +75,45 @@ const asText = (v: any): string[] => !v ? [] : Array.isArray(v) ? v.flatMap(asTe
   : typeof v === "string" ? [v] : asText(v.text ?? v.name ?? v.itemListElement ?? []);
 
 export async function POST(req: Request) {
-  const { url } = await req.json().catch(() => ({}));
+  const { me, response } = await requireSession(req, "Log in to import a recipe.");
+  if (response) return response;
+  const limit = await rateLimitUserAndIp(req, {
+    bucket: "import", userId: me.id, userLimit: 60, ipLimit: 120, windowSeconds: 3600,
+  });
+  if (limit.limited) return tooManyRequests(limit);
+  const body = await readJsonBody(req, 20_000);
   let u: URL;
-  try { u = new URL(String(url)); } catch { return NextResponse.json({ error: "That doesn't look like a URL." }, { status: 400 }); }
-  if (!/^https?:$/.test(u.protocol) || BLOCKED.test(u.hostname))
-    return NextResponse.json({ error: "Only public http(s) links can be imported." }, { status: 400 });
+  try { u = validatePublicUrl(body?.url); }
+  catch { return jsonError("Only public http(s) links can be imported.", 400); }
   // Reel/TikTok pages don't expose the recipe to scrapers; tell the
   // client to queue them for extraction instead of importing junk.
-  if (/(^|\.)tiktok\.com$/i.test(u.hostname)
-      || (/instagram\.com$/i.test(u.hostname) && /^\/(reel|reels|p)\//i.test(u.pathname)))
+  if (socialPlatform(u.toString()))
     return NextResponse.json({
       error: "Reel/TikTok links are extracted from the queue.",
       blocked: true, upstreamStatus: null, queueOnly: true,
     }, { status: 502 });
   let html: string;
   try {
-    const r = await fetch(u, { redirect: "follow", signal: AbortSignal.timeout(12000),
-      headers: { "user-agent": "Mozilla/5.0 (compatible; BakingHub/1.0; +https://baking-inspiration-board.vercel.app)" } });
-    if (!r.ok) return NextResponse.json({
+    // Shared SSRF guard: DNS validation + pinned connection +
+    // redirect revalidation + streamed 2MB cap (lib/ssrf.ts).
+    const r = await safeFetch(u.toString(), { timeoutMs: 12_000, maxBytes: 2_000_000 });
+    u = new URL(r.finalUrl);
+    if (r.status < 200 || r.status >= 300) return NextResponse.json({
       error: `Site returned ${r.status} — it blocked the import.`,
       blocked: [401, 403, 429].includes(r.status), upstreamStatus: r.status,
     }, { status: 502 });
-    const type = r.headers.get("content-type") ?? "";
+    const type = String(r.headers["content-type"] ?? "");
     if (type && !/text\/|application\/(json|ld\+json|xhtml)/i.test(type))
       return NextResponse.json({
         error: "That link didn't lead to a recipe page.",
         blocked: true, upstreamStatus: r.status,
       }, { status: 502 });
-    html = (await r.text()).slice(0, 2_000_000);
-  } catch {
+    html = r.text;
+  } catch (e) {
     return NextResponse.json({
-      error: "Couldn't fetch that link (Instagram often blocks this).",
+      error: e instanceof SsrfError
+        ? "Only public http(s) links can be imported."
+        : "Couldn't fetch that link (Instagram often blocks this).",
       blocked: true, upstreamStatus: null,
     }, { status: 502 });
   }
@@ -146,10 +156,8 @@ export async function POST(req: Request) {
       ingredients, method,
       tools: extractTools({ lines, method, structured: ld?.tool ?? ld?.tools }),
       imageUrl: image, imageCredit: u.hostname.replace(/^www\./, ""),
-      timeText: labelledDuration(ld?.totalTime, "total")
-        ?? labelledDuration(ld?.cookTime, "bake")
-        ?? labelledDuration(ld?.prepTime, "prep"),
-      yieldText: asText(ld?.recipeYield).map(decodeEntities)[0] ?? null, sourceUrl: u.toString(),
+      timeText: recipeTimeText(ld ?? {}),
+      yieldText: asText(ld?.recipeYield).map(decodeEntities)[0] ?? null, sourceUrl: safeHttpsUrl(u.toString()),
       // raw text helps the client prefill paste-edit when no structured recipe exists
       rawText: ld ? "" : lines.slice(0, 120).join("\n").slice(0, 6000),
     },

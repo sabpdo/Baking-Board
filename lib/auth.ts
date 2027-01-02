@@ -1,6 +1,7 @@
 import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
+import { ipKey } from "@/lib/rate-limit";
 
 /**
  * Real baker accounts (Dec 26, 2026).
@@ -44,10 +45,11 @@ export async function verifyPassword(password: string, stored: string | null): P
 }
 
 const tokenHash = (token: string) => createHash("sha256").update(token).digest("hex");
-export const ipHash = (req: Request) =>
-  createHash("sha256")
-    .update(req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown")
-    .digest("hex").slice(0, 32);
+/** HMAC of the platform-supplied client IP (lib/rate-limit.ts):
+ *  stored attempt rows cannot be reversed to an address, and a
+ *  client-spoofed x-forwarded-for cannot mint fresh identities on
+ *  Vercel, which overwrites the platform headers. */
+export const ipHash = (req: Request) => ipKey(req);
 
 export function sessionCookie(token: string, maxAgeSeconds = SESSION_DAYS * 86400): string {
   const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
@@ -64,7 +66,7 @@ function cookieToken(req: Request): string | null {
   return null;
 }
 
-export interface SessionBaker { id: string; name: string; email: string | null }
+export interface SessionBaker { id: string; name: string; email: string | null; emailVerified?: boolean }
 
 /** The logged-in baker for this request, or null for a guest. */
 export async function sessionBaker(req: Request): Promise<SessionBaker | null> {
@@ -74,12 +76,12 @@ export async function sessionBaker(req: Request): Promise<SessionBaker | null> {
   try {
     await ensureSchema();
     const rows = await sql()`
-      SELECT b.id, b.name, b.email FROM baker_sessions s
+      SELECT b.id, b.name, b.email, b.email_verified_at FROM baker_sessions s
       JOIN bakers b ON b.id = s.baker_id
       WHERE s.token_hash = ${tokenHash(token)} AND s.expires_at > now()
       LIMIT 1`;
     return rows.length
-      ? { id: rows[0].id, name: rows[0].name, email: rows[0].email ?? null }
+      ? { id: rows[0].id, name: rows[0].name, email: rows[0].email ?? null, emailVerified: Boolean(rows[0].email_verified_at) }
       : null;
   } catch { return null; }
 }

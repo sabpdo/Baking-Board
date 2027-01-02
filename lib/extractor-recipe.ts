@@ -15,6 +15,7 @@
  *  (or the processor) actually named one. */
 
 import { decodeEntitiesDeep } from "./import-sections.ts";
+import { parseComponentHeading } from "./component-heading.ts";
 
 type Detail = { amount?: string | null; name?: string;
   component?: string | null; [k: string]: unknown };
@@ -37,32 +38,15 @@ function undecorate(line: string): string {
 const AMOUNT_START = /^[\d½⅓⅔¼¾⅛⅜⅝⅞]|^(a|an|one|two|three|half|pinch|dash)\b/i;
 const NOT_COMPONENT = /^(ingredients?|instructions?|method|directions?|steps?|notes?|tips?|equipment|tools?|yield|serves?|makes|prep|cook|bake|total|time|for serving|to serve)$/i;
 
-/** A heading line naming a component, or null. Accepts "For the
- *  frosting", "Frosting:", "Make the dough", "Assembling", and short
- *  title-case caption headings ("Earl Grey Milk Soak"). Rejects
- *  amounts, sentences, and generic section names. */
+/** A heading line naming a component, or null — the shared parser
+ *  (audit item 25), caption style: bare "Cake" / "Frosting" count
+ *  even without a colon, decorated title-case headings ("✨ Milk
+ *  soak ✨") count, amounts/sentences/generic sections never do. */
 export function componentHeading(raw: string): string | null {
-  const hadColon = /[:：]\s*$/.test(raw.trim());
   const t = undecorate(raw);
-  if (t.length < 3 || t.length > 48) return null;
-  if (AMOUNT_START.test(t) || /[.!?]$/.test(t)) return null;
   if (NOT_COMPONENT.test(t)) return null;
-  const words = t.split(/\s+/);
-  if (/^for (the|a|an)\b/i.test(t) && words.length <= 7)
-    return t.replace(/^for\s+(the\s+)?/i, "");
-  if (/^(make|prepare)\s+(the\s+)?/i.test(t) && words.length <= 6)
-    return t.replace(/^(make|prepare)\s+(the\s+)?/i, "");
-  if (/^(assembl\w*|finish\w*|decorat\w*|serving)\b/i.test(t) && words.length <= 5)
-    return t;
-  // Bare caption heading: needs the colon (or emoji decoration) as
-  // its signal, title-case-ish, and no instruction verbs up front.
-  const decorated = hadColon || raw.trim() !== t;
-  if (decorated && words.length <= 5
-      && !/^(mix|whisk|beat|bake|add|pour|stir|fold|heat|preheat|combine|place|transfer|let|cool|chill|roll|cut|brush|frost|top|serve|repeat|continue)\b/i.test(t)
-      && /^[A-Z]/.test(words[0])
-      && words.every((w) => /^[A-Za-z][a-z]*$/.test(w) || /^(and|of|the|with|&)$/i.test(w)))
-    return t;
-  return null;
+  const heading = parseComponentHeading(raw, { allowDecoratedBare: true });
+  return heading ? heading.component : null;
 }
 
 const parenComponent = (name: string): string | null => {
@@ -101,17 +85,23 @@ const boxLabel = (comp: string) =>
 function segmentIngredientLines(lines: string[]): string[] {
   const out: string[] = [];
   let comp: string | null = null;
+  let pendingRaw: string | null = null; // heading awaiting ingredients
   let segmented = false;
   for (const raw of lines) {
     const line = raw.trim();
     if (!line) continue;
     const head = componentHeading(line);
-    // A heading only counts when real ingredients follow it in the
-    // list; a lone trailing heading is left alone.
-    if (head && !AMOUNT_START.test(line)) { comp = head; segmented = true; continue; }
+    if (head && !AMOUNT_START.test(line)) {
+      // Previous heading had nothing under it: preserve it verbatim
+      // instead of dropping the component (audit item 25).
+      if (pendingRaw) out.push(pendingRaw);
+      comp = head; pendingRaw = line; segmented = true; continue;
+    }
+    pendingRaw = null;
     out.push(comp && !parenComponent(line)
       ? `${line} (for the ${comp})` : line);
   }
+  if (pendingRaw) out.push(pendingRaw); // trailing heading preserved
   return segmented && out.length ? out : lines;
 }
 
@@ -123,11 +113,17 @@ function segmentDetail(detail: Detail[]): Detail[] {
   }
   const out: Detail[] = [];
   let comp: string | null = null;
+  let pendingRow: Detail | null = null;
   for (const row of detail) {
     const name = clean(row?.name);
     if (!name) continue;
     const head = !row.amount ? componentHeading(name) : null;
-    if (head) { comp = head; continue; }
+    if (head) {
+      // Unmatched previous heading row is preserved, not dropped.
+      if (pendingRow) out.push(pendingRow);
+      comp = head; pendingRow = row; continue;
+    }
+    pendingRow = null;
     const bare = bareParen(name);
     const paren = parenComponent(name)
       ?? (bare && (bareCounts.get(norm(bare)) ?? 0) >= 2 ? bare : null);
@@ -135,6 +131,7 @@ function segmentDetail(detail: Detail[]): Detail[] {
       name: paren ? name.replace(/\s*\([^)]+\)\s*$/, "").trim() : name,
       component: clean(row.component) || paren || comp || null });
   }
+  if (pendingRow) out.push(pendingRow); // trailing heading preserved
   return out;
 }
 
@@ -154,43 +151,51 @@ function segmentMethod(steps: string[], known: string[]): string[] {
       : t);
     pending = null;
   };
+  const setPending = (comp: string) => {
+    // A heading replaced before any step used it is preserved as a
+    // standalone heading line, not dropped.
+    if (pending) out.push(boxLabel(pending));
+    pending = comp;
+  };
   for (const raw of steps) {
     const step = clean(raw).replace(/^\d+[.)]\s*/, "");
     if (!step) continue;
-    // Standalone heading step.
+    // Standalone heading step (bare "Cake" / "Frosting" included).
     const head = componentHeading(step);
     if (head && step.split(/\s+/).length <= 7
-        && !/[.!?]\s+\S/.test(step)) { pending = head; continue; }
+        && !/[.!?]\s+\S/.test(step)) { setPending(head); continue; }
     // "For the frosting, whisk…" / "For the frosting: whisk…"
     let m = step.match(/^for (?:the\s+)?([^,:]{2,48})[,:]\s+(.+)$/i);
     if (m && m[1].split(/\s+/).length <= 6) {
-      pending = knownByNorm.get(singular(m[1])) ?? m[1].trim();
+      setPending(knownByNorm.get(singular(m[1])) ?? m[1].trim());
       push(m[2]); continue;
     }
     // "Make the frosting: beat…" / "Make the frosting by beating…"
     m = step.match(/^(?:make|prepare) the ([^,:]{2,48}?)(?:[,:]\s+|\s+by\s+)(.+)$/i);
     if (m && m[1].split(/\s+/).length <= 6) {
-      pending = knownByNorm.get(singular(m[1])) ?? m[1].trim();
+      setPending(knownByNorm.get(singular(m[1])) ?? m[1].trim());
       push(m[2]); continue;
     }
     // "Make the brownie batter from the mix…" — heading only, the
     // step itself stays whole inside its box.
     m = step.match(/^(?:make|prepare) the ([^,:]{2,40}?) (?:from|with|using)\b/i);
     if (m && m[1].split(/\s+/).length <= 5) {
-      pending = knownByNorm.get(singular(m[1])) ?? m[1].trim();
+      setPending(knownByNorm.get(singular(m[1])) ?? m[1].trim());
       push(step); continue;
     }
     // "Assembling: stack…" / "To finish: dust…"
     m = step.match(/^((?:assembl\w*|finish\w*|decorat\w*)(?: the [^,:]{2,40})?)[,:]\s+(.+)$/i);
-    if (m) { pending = m[1].trim(); push(m[2]); continue; }
+    if (m) { setPending(m[1].trim()); push(m[2]); continue; }
     // Bare known-component prefix: "Frosting: beat…" / "Dough — mix…"
     m = step.match(/^([^:—–-]{2,48})[:—–-]\s+(.+)$/);
     if (m) {
-      const comp = knownByNorm.get(singular(undecorate(m[1])));
-      if (comp) { pending = comp; push(m[2]); continue; }
+      const comp = knownByNorm.get(singular(undecorate(m[1])))
+        ?? componentHeading(m[1]);
+      if (comp) { setPending(comp); push(m[2]); continue; }
     }
     push(step);
   }
+  if (pending) out.push(boxLabel(pending)); // trailing heading preserved
   return out;
 }
 
@@ -209,11 +214,12 @@ export function normalizeExtractorRecipe<T extends RecipeLike>(recipe: T): T {
     ? segmentDetail(recipe.ingredientsDetail as Detail[])
     : recipe.ingredientsDetail;
   const known: string[] = [];
+  const knownKeys = new Set<string>();
   for (const c of [
     ...(Array.isArray(detail) ? detail.map((d) => clean(d.component)).filter(Boolean) : []),
     ...(Array.isArray(ingredients)
       ? ingredients.map((l) => parenComponent(l)).filter(Boolean) as string[] : []),
-  ]) if (!known.some((k) => singular(k) === singular(c))) known.push(c);
+  ]) { const k = singular(c); if (!knownKeys.has(k)) { knownKeys.add(k); known.push(c); } }
   const method = Array.isArray(recipe.method)
     ? segmentMethod(recipe.method.map(clean).filter(Boolean), known)
     : recipe.method;

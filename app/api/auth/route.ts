@@ -8,8 +8,17 @@ import {
 import { isEmailLike, normalizeEmail } from "@/lib/account";
 import {
   appOrigin, emailConfigured, newResetToken, resetTokenHash,
-  RESET_TOKEN_MINUTES, sendPasswordResetEmail,
+  RESET_TOKEN_MINUTES, sendPasswordResetEmail, sendVerificationEmail,
+  VERIFY_TOKEN_MINUTES,
 } from "@/lib/email";
+import { jsonError, serverError, tooManyRequests } from "@/lib/api-guard";
+import { rateLimit } from "@/lib/rate-limit";
+import {
+  normalizeStars, ratingWorthStoring, safeHttpsUrl, sanitizeRecipeUrls,
+  validPhotoDataUrl,
+} from "@/lib/validate";
+import { deleteUnreferencedBlobs } from "@/lib/photo-storage";
+import { timingSafeEqual } from "node:crypto";
 import { createHash } from "node:crypto";
 import type { Profile } from "@/lib/types";
 import { decodeEntitiesDeep } from "@/lib/import-sections";
@@ -65,6 +74,44 @@ const json = (body: unknown, status = 200, cookie?: string) => {
   return res;
 };
 
+/** Claiming an existing unclaimed profile is frozen unless the
+ *  caller presents a claim code: either the operator-set
+ *  BAKING_CLAIM_CODE (shared with the profile's real owner out of
+ *  band) or a per-profile code whose hash is on the baker row.
+ *  Without this, anyone who knew a username could take the account
+ *  over by being first to set a password. */
+function claimCodeValid(given: unknown, rowHash: string | null): boolean {
+  if (typeof given !== "string" || !given.trim()) return false;
+  const code = given.trim();
+  const envCode = process.env.BAKING_CLAIM_CODE || process.env.CLAIM_CODE;
+  if (envCode) {
+    const a = Buffer.from(code), b = Buffer.from(envCode);
+    if (a.length === b.length && timingSafeEqual(a, b)) return true;
+  }
+  if (rowHash) {
+    const digest = createHash("sha256").update(code).digest("hex");
+    const a = Buffer.from(digest), b = Buffer.from(rowHash);
+    if (a.length === b.length && timingSafeEqual(a, b)) return true;
+  }
+  return false;
+}
+
+/** Send (or label unavailable) an email-verification link. */
+async function startEmailVerification(req: Request, bakerId: string,
+    name: string, email: string): Promise<string> {
+  if (!emailConfigured()) return "unavailable";
+  const q = sql();
+  const token = newResetToken();
+  await q`UPDATE email_verify_tokens SET used_at = now()
+    WHERE baker_id = ${bakerId} AND used_at IS NULL`;
+  await q`INSERT INTO email_verify_tokens (token_hash, baker_id, email, expires_at)
+    VALUES (${resetTokenHash(token)}, ${bakerId}, ${email},
+      now() + (${VERIFY_TOKEN_MINUTES} || ' minutes')::interval)`;
+  const sent = await sendVerificationEmail({ to: email, username: name,
+    verifyUrl: `${appOrigin(req)}/verify-email?token=${token}` });
+  return sent ? "sent" : "unavailable";
+}
+
 /** Union-merge an on-device snapshot into the server rows for one baker.
  *  Adds only; existing server rows are never removed or overwritten. */
 async function mergeSnapshot(bakerId: string, snap: Partial<Profile> | undefined) {
@@ -86,15 +133,19 @@ async function mergeSnapshot(bakerId: string, snap: Partial<Profile> | undefined
   for (const [id, at] of Object.entries(snap.done ?? {}).slice(0, 2000))
     if (/^\d{4}-\d{2}-\d{2}/.test(String(at)))
       queries.push(q`INSERT INTO bakes_done VALUES (${bakerId}, ${Number(id)}, ${String(at).slice(0, 10)}) ON CONFLICT DO NOTHING`);
-  for (const [id, r] of Object.entries(snap.ratings ?? {}).slice(0, 2000))
-    if (r && r.stars >= 1 && r.stars <= 5)
-      queries.push(q`INSERT INTO ratings VALUES (${bakerId}, ${Number(id)}, ${Math.round(r.stars)}, ${String(r.review ?? "").slice(0, 4000)}) ON CONFLICT DO NOTHING`);
+  for (const [id, r] of Object.entries(snap.ratings ?? {}).slice(0, 2000)) {
+    const stars = r ? normalizeStars(r.stars) : undefined;
+    const review = String(r?.review ?? "").slice(0, 4000);
+    if (stars !== undefined && ratingWorthStoring(stars, review))
+      queries.push(q`INSERT INTO ratings (baker_id, recipe_id, stars, review)
+        VALUES (${bakerId}, ${Number(id)}, ${stars}, ${review}) ON CONFLICT DO NOTHING`);
+  }
   for (const r of (snap.imported ?? []).slice(0, 500))
     if (r && Number.isFinite(r.id) && r.title)
-      queries.push(q`INSERT INTO imported_recipes VALUES (${bakerId}, ${r.id}, ${JSON.stringify(decodeEntitiesDeep(r))}::jsonb) ON CONFLICT DO NOTHING`);
+      queries.push(q`INSERT INTO imported_recipes VALUES (${bakerId}, ${r.id}, ${JSON.stringify(sanitizeRecipeUrls(decodeEntitiesDeep(r)))}::jsonb) ON CONFLICT DO NOTHING`);
   for (const [id, urls] of Object.entries(snap.photos ?? {}).slice(0, 500))
     for (const url of (urls ?? []).slice(0, 20))
-      if (typeof url === "string" && url.length < 2_000_000)
+      if (validPhotoDataUrl(url) || safeHttpsUrl(url))
         queries.push(q`INSERT INTO bake_photos (baker_id, recipe_id, url)
           SELECT ${bakerId}, ${Number(id)}, ${url}
           WHERE NOT EXISTS (SELECT 1 FROM bake_photos
@@ -118,10 +169,29 @@ export async function GET(req: Request) {
 }
 
 export async function POST(req: Request) {
+  try { return await handlePost(req); }
+  catch (e) { return serverError("auth_failed", e, "Accounts are unavailable right now."); }
+}
+
+async function handlePost(req: Request) {
   if (!dbConfigured())
     return json({ configured: false, error: "Accounts are unavailable right now." }, 503);
   const body = await req.json().catch(() => ({}));
   const action = clip(body.action, 40);
+  // Abuse caps on every credential-touching action (DB-backed,
+  // HMAC-keyed by platform IP). Login/forgot keep their stricter
+  // per-account counters below as well.
+  const AUTH_LIMITS: Record<string, number> = {
+    register: 10, claim: 10, "change-password": 20, "delete-account": 10,
+    "set-email": 20, "reset-password": 20, "verify-email": 20,
+    "merge-account": 20,
+  };
+  if (action && AUTH_LIMITS[action]) {
+    const limit = await rateLimit(req, {
+      bucket: `auth:${action}:ip`, limit: AUTH_LIMITS[action], windowSeconds: 3600,
+    });
+    if (limit.limited) return tooManyRequests(limit);
+  }
   await ensureSchema();
   const q = sql();
 
@@ -151,34 +221,59 @@ export async function POST(req: Request) {
         ?? clip(body.snapshot?.name, 60);
       if (!profileId && !claimName) return json({ error: "Enter your username first." }, 400);
       let rows = claimName
-        ? await q`SELECT id, name, password_hash FROM bakers
+        ? await q`SELECT id, name, password_hash, claim_code_hash FROM bakers
             WHERE lower(name) = ${claimName.toLowerCase()} ORDER BY created_at LIMIT 1`
         : [];
       if (!rows.length && profileId)
-        rows = await q`SELECT id, name, password_hash FROM bakers WHERE id = ${profileId}`;
+        rows = await q`SELECT id, name, password_hash, claim_code_hash FROM bakers WHERE id = ${profileId}`;
       if (!rows.length) {
         if (!profileId || !body.snapshot)
           return json({ error: "No account with that username — create one instead." }, 404);
         // Profile exists only on this device (never synced): create the
         // account with the same id and merge the on-device snapshot in.
+        // This is a brand-new account, not a claim of server data, so
+        // no claim code is needed — but the username must be free.
         name = claimName ?? "Baker";
         bakerId = profileId;
-        await q`INSERT INTO bakers (id, name, emoji) VALUES (${bakerId}, ${name}, '')`;
+        const created = await q.transaction([
+          q`SELECT pg_advisory_xact_lock(hashtext(${`baker-name:${name.toLowerCase()}`}))`,
+          q`INSERT INTO bakers (id, name, emoji)
+            SELECT ${bakerId}, ${name}, ''
+            WHERE NOT EXISTS (SELECT 1 FROM bakers
+              WHERE lower(name) = ${name.toLowerCase()} OR id = ${bakerId})
+            RETURNING id`,
+        ]);
+        if (!(created[1] as any[])?.length)
+          return json({ error: "That username is taken — log in instead." }, 409);
       } else {
         if (rows[0].password_hash)
           return json({ error: "That account already has a password — log in instead." }, 409);
+        // Frozen claim: an existing unclaimed profile (with its
+        // history) needs the claim code. Generic message either way.
+        if (!claimCodeValid(body.claimCode, rows[0].claim_code_hash ?? null))
+          return json({ error: "Claiming this profile needs a claim code. "
+            + "Ask Sabrina for it, or create a new account instead.",
+            code: "claim-code-required" }, 403);
         bakerId = rows[0].id; name = rows[0].name;
       }
     } else {
       name = clip(body.username, 60) ?? clip(body.name, 60) ?? "";
       if (!name) return json({ error: "Choose a username." }, 400);
-      const dupe = await q`SELECT id, password_hash FROM bakers WHERE lower(name) = ${name.toLowerCase()}`;
-      if (dupe.length)
-        return json({ error: dupe[0].password_hash
-          ? "That username is taken — log in instead."
-          : "That username already exists without a password — log in to set one." }, 409);
       bakerId = `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-      await q`INSERT INTO bakers (id, name, emoji) VALUES (${bakerId}, ${name}, '')`;
+      // Serialized on the lowercase username + existence check in
+      // one transaction (plus the unique index when present), so
+      // two racing registrations cannot both take a name. The reply
+      // never says whether the existing account is claimed.
+      const created = await q.transaction([
+        q`SELECT pg_advisory_xact_lock(hashtext(${`baker-name:${name.toLowerCase()}`}))`,
+        q`INSERT INTO bakers (id, name, emoji)
+          SELECT ${bakerId}, ${name}, ''
+          WHERE NOT EXISTS (SELECT 1 FROM bakers
+            WHERE lower(name) = ${name.toLowerCase()})
+          RETURNING id`,
+      ]);
+      if (!(created[1] as any[])?.length)
+        return json({ error: "That username is taken — log in instead." }, 409);
     }
     const hash = await hashPassword(body.password);
     // Claim is a one-time, first-come step: the UPDATE only lands while
@@ -188,9 +283,16 @@ export async function POST(req: Request) {
       WHERE id = ${bakerId} AND password_hash IS NULL RETURNING id`;
     if (!claimed.length)
       return json({ error: "That account already has a password — log in instead." }, 409);
-    if (email) await q`UPDATE bakers SET email = ${email} WHERE id = ${bakerId}`;
+    let emailVerification: string | undefined;
+    if (email) {
+      await q`UPDATE bakers SET email = ${email}, email_verified_at = NULL
+        WHERE id = ${bakerId}`;
+      emailVerification = await startEmailVerification(req, bakerId, name, email);
+    }
     await mergeSnapshot(bakerId, body.snapshot);
-    return json({ ok: true, me: { id: bakerId, name, email } }, 200, await createSession(bakerId));
+    return json({ ok: true, emailVerification,
+      me: { id: bakerId, name, email, emailVerified: false } },
+      200, await createSession(bakerId));
   }
 
   if (action === "login") {
@@ -206,26 +308,30 @@ export async function POST(req: Request) {
       return json({ error: "Too many tries — wait 15 minutes and try again." }, 429);
     const rows = identifier
       ? byEmail
-        ? await q`SELECT id, name, email, password_hash FROM bakers
+        ? await q`SELECT id, name, email, email_verified_at, password_hash FROM bakers
             WHERE lower(email) = ${identifier.toLowerCase()} LIMIT 1`
-        : await q`SELECT id, name, email, password_hash FROM bakers
+        : await q`SELECT id, name, email, email_verified_at, password_hash FROM bakers
             WHERE lower(name) = ${identifier.toLowerCase()} ORDER BY created_at LIMIT 1`
-      : await q`SELECT id, name, email, password_hash FROM bakers WHERE id = ${profileId}`;
+      : await q`SELECT id, name, email, email_verified_at, password_hash FROM bakers WHERE id = ${profileId}`;
     if (!rows.length) {
       await recordLoginFailure(req, rateKey);
       // Same reply as a wrong password: no account enumeration.
       return json({ error: "That username or email and password did not match. Try again, or create an account." }, 401);
     }
-    if (!rows[0].password_hash)
-      return json({ code: "unclaimed",
-        error: "That account has no password yet — set one to claim it." }, 409);
+    if (!rows[0].password_hash) {
+      // Same reply as a wrong password: whether an account exists
+      // or is unclaimed is not public information. Claiming needs
+      // a claim code (see claim action).
+      await recordLoginFailure(req, rateKey);
+      return json({ error: "That username or email and password did not match. Try again, or create an account." }, 401);
+    }
     if (!(await verifyPassword(body.password, rows[0].password_hash))) {
       await recordLoginFailure(req, rateKey);
       return json({ error: "That username or email and password did not match. Try again, or create an account." }, 401);
     }
     await clearLoginFailures(req, rateKey);
     return json({ ok: true,
-      me: { id: rows[0].id, name: rows[0].name, email: rows[0].email ?? null } },
+      me: { id: rows[0].id, name: rows[0].name, email: rows[0].email ?? null, emailVerified: Boolean(rows[0].email_verified_at) } },
       200, await createSession(rows[0].id));
   }
 
@@ -237,7 +343,18 @@ export async function POST(req: Request) {
     if (typeof current !== "string" || !(await verifyPassword(current, rows[0]?.password_hash)))
       return json({ error: "Your current password did not match." }, 401);
     if (action === "delete-account") {
+      // Collect Blob photos first; rows cascade on delete, then
+      // unreferenced blobs are removed so photos do not outlive
+      // the account in public storage.
+      const blobRows = await q`
+        SELECT url FROM bake_photos WHERE baker_id = ${me.id}
+        UNION SELECT photo FROM ratings WHERE baker_id = ${me.id} AND photo IS NOT NULL
+        UNION SELECT avatar_url FROM bakers WHERE id = ${me.id} AND avatar_url IS NOT NULL
+        UNION SELECT recipe->>'imageUrl' FROM imported_recipes
+          WHERE baker_id = ${me.id} AND recipe->>'imageUrl' IS NOT NULL`;
       await q`DELETE FROM bakers WHERE id = ${me.id}`;
+      await deleteUnreferencedBlobs(
+        (blobRows as any[]).map((r) => r.url).filter(Boolean));
       return json({ ok: true }, 200, clearSessionCookie());
     }
     const problem = passwordProblem(body.newPassword);
@@ -266,11 +383,17 @@ export async function POST(req: Request) {
       if (taken.length)
         return json({ error: "That email is already on another account." }, 409);
     }
-    await q`UPDATE bakers SET email = ${email} WHERE id = ${me.id}`;
-    // Any reset links sent to the old address stop working.
+    await q`UPDATE bakers SET email = ${email}, email_verified_at = NULL
+      WHERE id = ${me.id}`;
+    // Any reset links sent to the old address stop working, and the
+    // new address cannot receive resets until it is verified.
     await q`UPDATE password_reset_tokens SET used_at = now()
       WHERE baker_id = ${me.id} AND used_at IS NULL`;
-    return json({ ok: true, email });
+    const emailVerification = email
+      ? await startEmailVerification(req, me.id, me.name, email)
+      : undefined;
+    return json({ ok: true, email, emailVerified: false,
+      emailConfigured: emailConfigured(), emailVerification });
   }
 
   if (action === "forgot-password") {
@@ -301,12 +424,13 @@ export async function POST(req: Request) {
       return generic();
     if (!emailConfigured()) return generic();
     const rows = isEmailLike(identifier)
-      ? await q`SELECT id, name, email, password_hash FROM bakers
+      ? await q`SELECT id, name, email, email_verified_at, password_hash FROM bakers
           WHERE lower(email) = ${identifier.toLowerCase()} LIMIT 1`
-      : await q`SELECT id, name, email, password_hash FROM bakers
+      : await q`SELECT id, name, email, email_verified_at, password_hash FROM bakers
           WHERE lower(name) = ${identifier.toLowerCase()} ORDER BY created_at LIMIT 1`;
     const baker = rows[0];
-    if (baker?.email && baker.password_hash) {
+    // Reset links only ever go to a verified address.
+    if (baker?.email && baker.email_verified_at && baker.password_hash) {
       const token = newResetToken();
       await q`UPDATE password_reset_tokens SET used_at = now()
         WHERE baker_id = ${baker.id} AND used_at IS NULL`;
@@ -348,6 +472,27 @@ export async function POST(req: Request) {
       ...(who[0]?.email ? [`name:${String(who[0].email).toLowerCase()}`] : [])];
     await q`DELETE FROM login_attempts WHERE baker_id = ANY(${keys})`;
     return json({ ok: true });
+  }
+
+  if (action === "verify-email") {
+    const token = clip(body.token, 200);
+    if (!token)
+      return json({ error: "That verification link is invalid or has expired." }, 400);
+    const claimed = await q`
+      UPDATE email_verify_tokens SET used_at = now()
+      WHERE token_hash = ${resetTokenHash(token)}
+        AND used_at IS NULL AND expires_at > now()
+      RETURNING baker_id, email`;
+    if (!claimed.length)
+      return json({ error: "That verification link is invalid or has expired." }, 400);
+    // Only verify if the account still holds that exact address.
+    const updated = await q`
+      UPDATE bakers SET email_verified_at = now()
+      WHERE id = ${claimed[0].baker_id} AND lower(email) = ${claimed[0].email}
+      RETURNING id`;
+    if (!updated.length)
+      return json({ error: "That verification link is invalid or has expired." }, 400);
+    return json({ ok: true, emailVerified: true });
   }
 
   if (action === "merge-account") {

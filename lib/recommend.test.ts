@@ -62,3 +62,53 @@ test("low ratings push a flavor down", () => {
   const lemon = sections.flatMap((s) => s.items).find((r) => r.idea.id === 2)!;
   assert.ok(lemon.score < 0);
 });
+
+test("expired pantry is separate, never 'before it expires' (30)", () => {
+  const me = profile({
+    pantry: ["hojicha", "matcha"],
+    pantryMeta: {
+      hojicha: { expires: "2026-12-20" }, // past, vs today below
+      matcha: { expires: "2027-01-03" },  // within 7 days
+    },
+  });
+  const sections = rankIdeas(ideas, [], me, new Date("2026-12-30T12:00:00"));
+  const flat = sections.flatMap((s) => s.items);
+  const hojicha = flat.find((r) => r.idea.id === 3)!;
+  assert.deepEqual(hojicha.expiredPantryHits, ["hojicha"]);
+  assert.deepEqual(hojicha.pantryHits, []);
+  assert.ok(!/before it expires/.test(hojicha.why ?? ""));
+  assert.match(hojicha.why ?? "", /past its listed date/);
+  const expiredSection = sections.find((s) => s.title === "Check dates first");
+  assert.ok(expiredSection?.items.some((r) => r.idea.id === 3));
+  assert.ok(!sections[0].items.some((r) => r.idea.id === 3));
+  const matcha = flat.find((r) => r.idea.id === 1)!;
+  assert.deepEqual(matcha.expiringPantryHits, ["matcha"]);
+  assert.match(matcha.why ?? "", /before it expires/);
+  assert.equal(matcha.freshness.expiresInDays, 4);
+  assert.equal(matcha.source.host, "example.com");
+  assert.equal(matcha.source.creator, "Someone");
+});
+test("canonical URL dedupe: saved and duplicate ideas drop (30)", () => {
+  const dupes = [
+    idea(1, "Matcha Cookies", ["matcha"],
+      { sourceUrl: "http://www.example.com/a/?utm_source=x" }),
+    idea(2, "Matcha Cookies Again", ["matcha"],
+      { sourceUrl: "https://example.com/a" }),
+    idea(3, "Lemon Loaf", ["lemon"],
+      { sourceUrl: "https://example.com/b/?igsh=abc" }),
+  ];
+  const recipes = [recipe(10, [], { sourceUrl: "https://www.example.com/b/" })];
+  const flat = rankIdeas(dupes, recipes, null)
+    .flatMap((s) => s.items);
+  assert.deepEqual(flat.map((r) => r.idea.id), [1]);
+});
+test("larger shelves when the pool allows (30)", () => {
+  const many = Array.from({ length: 20 }, (_, i) =>
+    idea(i + 1, `Matcha Bake ${i + 1}`, ["matcha"]));
+  const recipes = [recipe(10, ["matcha"])];
+  const me = profile({ favs: [10] });
+  const sections = rankIdeas(many, recipes, me, new Date("2026-12-30T12:00:00"));
+  assert.equal(sections[0].title, "Top picks for you");
+  assert.equal(sections[0].items.length, 6);
+  assert.equal(sections.flatMap((s) => s.items).length, 20);
+});
