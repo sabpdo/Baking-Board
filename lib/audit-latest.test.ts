@@ -118,7 +118,11 @@ test("ssrf ipv6 specials and bracketed hosts", () => {
 
 /* Source-level checks for the rest of the audit list. */
 test("latest audit source invariants", () => {
-  const page = read("../app/page.tsx");
+  // Client source after the monolith split: page + its panels.
+  const page = ["../app/page.tsx", "../app/page-helpers.ts",
+    "../app/ui-shared.tsx", "../app/discover-panel.tsx",
+    "../app/bake-today-panel.tsx", "../app/search-cookbook.tsx"]
+    .map(read).join("\n");
   const extractor = read("../app/api/extractor/route.ts");
   const state = read("../app/api/state/route.ts");
   const auth = read("../app/api/auth/route.ts");

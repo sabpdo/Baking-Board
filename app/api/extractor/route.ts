@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { createHash, randomUUID, timingSafeEqual } from "crypto";
+import { createHash, randomInt, randomUUID, timingSafeEqual } from "crypto";
 import { bumpSyncVersionQuery, dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { sessionBaker } from "@/lib/auth";
 import { normalizeExtractorRecipe } from "@/lib/extractor-recipe";
@@ -326,19 +326,40 @@ export async function POST(req: Request) {
         normalizeExtractorRecipe(rows[0].result_recipe));
       if (!validated) return jsonError("That recipe is not available to copy.", 404);
       const copy = validated;
-      // Fresh unique id: the copy is independent of the original
-      // (editing/deleting one never touches the other).
-      copy.id = Date.now() + Math.floor(Math.random() * 100000);
       copy.imported = true;
-      // Copy + sync-version bump in one transaction: another
-      // tab/device must merge this in, never replace it away.
-      await q.transaction([
-        q`INSERT INTO imported_recipes (baker_id, recipe_id, recipe)
-          VALUES (${me.id}, ${copy.id}, ${JSON.stringify(copy)}::jsonb)
-          ON CONFLICT (baker_id, recipe_id) DO NOTHING`,
-        bumpSyncVersionQuery(q, me.id),
-      ]);
-      return NextResponse.json({ configured: true, recipe: copy }, { status: 201 });
+      // Fresh unique id: the copy is independent of the original
+      // (editing/deleting one never touches the other). The insert
+      // must prove a row landed (RETURNING) before success is
+      // reported: ON CONFLICT DO NOTHING used to swallow an id
+      // collision and still answer 201 with a recipe that was
+      // never stored. On collision, retry with a new id; the
+      // sync-version bump runs in the same statement and only
+      // when the copy actually inserted, so another tab/device
+      // merges this in and never replaces it away.
+      for (let attempt = 0; attempt < 5; attempt++) {
+        copy.id = Date.now() * 1000 + randomInt(0, 1000);
+        const inserted = await q`
+          WITH ins AS (
+            INSERT INTO imported_recipes (baker_id, recipe_id, recipe)
+            VALUES (${me.id}, ${copy.id}, ${JSON.stringify(copy)}::jsonb)
+            ON CONFLICT (baker_id, recipe_id) DO NOTHING
+            RETURNING recipe_id),
+          bump AS (
+            INSERT INTO baker_extras (baker_id, data, sync_version)
+            SELECT ${me.id}, jsonb_build_object('syncVersion', 1), 1 FROM ins
+            ON CONFLICT (baker_id) DO UPDATE
+              SET sync_version = baker_extras.sync_version + 1,
+                  data = jsonb_set(COALESCE(baker_extras.data, '{}'::jsonb),
+                    '{syncVersion}',
+                    to_jsonb(baker_extras.sync_version + 1))
+            RETURNING baker_id)
+          SELECT recipe_id FROM ins`;
+        if ((inserted as unknown[]).length)
+          return NextResponse.json(
+            { configured: true, recipe: copy }, { status: 201 });
+      }
+      return jsonError(
+        "That copy could not be saved — try again in a moment.", 409);
     }
 
     const url = body.url ? canonicalQueueUrl(body.url) : null;
@@ -523,9 +544,9 @@ export async function PATCH(req: Request) {
           WHERE id <> ${id} AND status = 'done'
             AND result_recipe->>'id' = ${String(Math.trunc(recipe.id))} LIMIT 1`;
         if (clash.length)
-          recipe.id = Date.now() + Math.floor(Math.random() * 100000);
+          recipe.id = Date.now() * 1000 + randomInt(0, 1000);
       } else {
-        recipe.id = Date.now() + Math.floor(Math.random() * 100000);
+        recipe.id = Date.now() * 1000 + randomInt(0, 1000);
       }
       const rows = await q`
         UPDATE extractor_queue

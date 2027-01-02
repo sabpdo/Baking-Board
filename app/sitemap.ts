@@ -1,11 +1,19 @@
 import type { MetadataRoute } from "next";
+import { SEED_RECIPES } from "@/lib/seed-recipes";
 
-/** One public page (the book). Recipes live behind the app shell,
- *  so the sitemap lists the shell only — no invented URLs. */
+/** The book shell plus one static page per seed recipe, so
+ *  crawlers reach real recipe content (app/recipes/[id]). */
 export default function sitemap(): MetadataRoute.Sitemap {
-  return [{
-    url: "https://baking-inspiration-board.vercel.app/",
-    changeFrequency: "weekly",
-    priority: 1,
-  }];
+  return [
+    {
+      url: "https://baking-inspiration-board.vercel.app/",
+      changeFrequency: "weekly",
+      priority: 1,
+    },
+    ...SEED_RECIPES.map((r) => ({
+      url: `https://baking-inspiration-board.vercel.app/recipes/${r.id}`,
+      changeFrequency: "monthly" as const,
+      priority: 0.7,
+    })),
+  ];
 }

@@ -35,7 +35,7 @@ I save baking recipes everywhere — Instagram Reels, TikToks, blog posts, photo
 
 The design is a recipe card come to life: butter yellow and tomato red, serif headlines, thin rules, and hand-drawn SVG baking icons. It is built to be used with floury hands — big tap targets, a step-by-step cook mode that keeps the screen awake, timers parsed straight out of the method text, and alerts that arrive even when the app is closed.
 
-Live at [baking-inspiration-board.vercel.app](https://baking-inspiration-board.vercel.app) (the repo and URL keep the original name; the display name is Baking Hub). Guests can browse everything; baker accounts add a private pantry, favorites, and imported recipes.
+Live at [baking-inspiration-board.vercel.app](https://baking-inspiration-board.vercel.app) (the repo and URL keep the original name; the display name is Baking Hub). Guests can browse everything; baker accounts add a private pantry and a public cookbook (favorites and uploaded recipes, visible in Discover).
 
 ### Key Capabilities
 
@@ -74,7 +74,7 @@ Live at [baking-inspiration-board.vercel.app](https://baking-inspiration-board.v
 ### Accounts
 
 - **Baker accounts**: username and password, with guests free to browse everything; an optional email (set at signup or in settings) also works for login and password resets — reset links are single-use, expire in 60 minutes, and are emailed via Resend when configured
-- **Private by default**: pantry, favorites, done dates, and imported recipes are visible only to their owner; ratings, reviews, and bake photos are public on recipe pages
+- **Public cookbook, private pantry**: favorites, uploaded recipes, ratings, reviews, bake photos, caption, and follows are public (that is what Discover cookbooks are); pantry, done dates, checked ingredients, collections, and email are visible only to their owner. The settings screen says this plainly
 - **Claim in place**: existing named profiles are claimed by setting a password, keeping all their data
 
 ---
@@ -163,14 +163,16 @@ Names only — real values live in Vercel, never in this repo or in chat.
 | `EMAIL_FROM` | Reset email sender, e.g. `Baking Hub <hello@yourdomain.com>` (verified domain; defaults to Resend's onboarding sender, which only delivers to the Resend account owner) | With `RESEND_API_KEY` |
 | `APP_URL` | Public origin used in reset links (falls back to Vercel's production URL) | Optional |
 
-`/api/health` reports which optional services are configured, without exposing values:
-`emailConfigured` (reset email; false until `RESEND_API_KEY` is set, and the UI
-labels reset as not set up until then), `aiConfigured` / `ttsConfigured` (false
-until an AI provider key is set; the assistant then answers from the recipe
-only and says so), `claimConfigured`, `claimCodeExpiryMissing`,
-`pushConfigured`, `extractorConfigured`, `blobConfigured`,
-`databaseConfigured`/`databaseReachable`, plus a plain-language `blockers`
-list naming exactly what is off and why (for example the missing Resend key).
+`/api/health` answers the public with `{ ok }` only. The detailed
+operator view (which optional services are configured, as booleans
+only — `emailConfigured`, `aiConfigured` / `ttsConfigured`,
+`claimConfigured`, `claimCodeExpiryMissing`, `pushConfigured`,
+`extractorConfigured`, `blobConfigured`,
+`databaseConfigured`/`databaseReachable`, a plain-language
+`blockers` list, and extractor queue depth) requires the
+`x-extractor-token` admin header; a wrong token gets 401. The UI
+does not read health: reset-email state comes from `/api/auth`, and
+the UI labels reset as not set up until `RESEND_API_KEY` is set.
 Nothing is dressed up as working when it is not.
 
 Claim-code rotation: set `BAKING_CLAIM_CODE_PREVIOUS` to the old code with a
@@ -191,7 +193,13 @@ permission, so that one file needs a manual push by the repo owner.
 ```
 Baking-Board/
 ├── app/
-│   ├── page.tsx          # Main app: recipes, Watch, Discover, Bake Today
+│   ├── page.tsx          # Main app shell: book, Watch, import, accounts
+│   ├── page-helpers.ts   # Pure guards/formatters/filters (split from page)
+│   ├── ui-shared.tsx     # Icons, dialogs, stars, safe image, welcome
+│   ├── discover-panel.tsx # Discover cookbooks panel
+│   ├── bake-today-panel.tsx # Bake Today panel (POST body, never URL)
+│   ├── search-cookbook.tsx # Global search + print cookbook sheet
+│   ├── recipes/[id]/     # Static server-rendered recipe pages (SEO)
 │   ├── TimerSystem.tsx   # Draggable timer overlay and alerts
 │   ├── BakingIcons.tsx   # Drawn SVG icon set
 │   ├── keepAwake.ts      # Screen Wake Lock while baking
@@ -229,7 +237,7 @@ npm run typecheck  # TypeScript check
 npm test           # unit tests (ingredients, versions, tools, import checks)
 npm run lint       # typecheck + repo invariants (rate limits, capped bodies, pinned OCR)
 BASE_URL=https://baking-inspiration-board.vercel.app npm run smoke
-                   # guest-state API/e2e smoke: health booleans, import 401,
+                   # guest-state API/e2e smoke: health ok-only, import 401,
                    # CSP/headers, self-hosted OCR asset, robots/sitemap/OG
 ```
 
@@ -262,7 +270,7 @@ Steps carry their ingredients and their timers with them: durations in the text 
 - Passwords are scrypt-hashed with a per-account salt (`lib/auth.ts`, node:crypto) — never plaintext
 - Sessions are random tokens in an httpOnly `baking_session` cookie (SameSite=Lax, Secure in production, 30 days); only the token's SHA-256 hash is stored
 - Existing named profiles are claimed in place with a claim code (the field is always shown in claim mode; codes expire and rotate — see Environment Variables): the same row keeps its pantry, favorites, done list, ratings, reviews, photos, and imported recipes
-- `/api/state` returns private fields only to the logged-in owner, and saves only the caller's own profile; other bakers' private data is never shown in Discover or profiles
+- `/api/state` returns the public cookbook fields (favorites, uploaded recipes, ratings/reviews, bake photos, caption, follows) for every baker, and private fields (pantry, done dates, checked ingredients, collections) only to the logged-in owner; it saves only the caller's own profile. This matches the settings-screen disclosure — favorites and uploads are public by design, not private
 - Extractor submissions require login and are stamped from the session; the queue list shows only your own submissions
 - Login failures are rate limited (per account+IP and per IP, IPs stored hashed)
 - Change-password and delete-account (password-confirmed) live under Bakers, Settings
@@ -292,7 +300,7 @@ Component segmentation (reels, TikTok, and blocked links alike): when the source
 
 - Instagram embeds may still require a tap inside Instagram's own player; the UI says so rather than faking playback, and swipes cannot start on the cross-origin player itself
 - Without an AI key there is no fake AI: the app labels itself "Local recipe mode" and answers from recipe data only
-- Without `RESEND_API_KEY` password-reset email cannot be sent; the UI and `/api/health` say so plainly instead of claiming a link is on its way
+- Without `RESEND_API_KEY` password-reset email cannot be sent; the UI and the operator health view say so plainly instead of claiming a link is on its way
 - Scaling never invents amounts: package sizes are per package ("1 (14 oz) can" at 2x is "2 (14 oz) cans"), per-piece amounts stay put, ranges scale at both ends, and anything without an exact scalable amount is left as written with a visible "not scaled" note
 - Spoonacular search does not return review counts, so none are shown or invented
 - Closed-app timer alerts need Web Push support; on iOS that means the installed home-screen app (16.4+)

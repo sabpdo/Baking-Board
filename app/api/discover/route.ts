@@ -87,8 +87,15 @@ export async function POST(req: Request) {
   if (limit.limited) return tooManyRequests(limit);
   const body = await readJsonBody(req, 500_000);
   if (!body) return jsonError("Bad request.", 400);
-  const incoming = Array.isArray(body.reels) ? body.reels.slice(0, 50) : [];
+  if (body.reels !== undefined && !Array.isArray(body.reels))
+    return jsonError("reels must be an array.", 400);
+  const incoming = (body.reels ?? []) as unknown[];
+  if (incoming.length > 50)
+    return jsonError(
+      `reels has ${incoming.length} items; the cap is 50. ` +
+      "Split the batch — nothing was written.", 400);
   const cleaned = incoming.map(cleanReel).filter(Boolean);
   const added = await insertReels(cleaned as NonNullable<ReturnType<typeof cleanReel>>[]);
-  return NextResponse.json({ configured: true, received: incoming.length, accepted: cleaned.length, added });
+  return NextResponse.json({ configured: true, received: incoming.length,
+    accepted: cleaned.length, rejected: incoming.length - cleaned.length, added });
 }

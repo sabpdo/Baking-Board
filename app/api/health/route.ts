@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { timingSafeEqual } from "node:crypto";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { blobConfigured } from "@/lib/photo-storage";
 import { pushConfigured } from "@/lib/push";
@@ -7,17 +8,36 @@ import { claimCodeConfigured, claimCodeExpiryMissing } from "@/lib/claim-code";
 export const dynamic = "force-dynamic";
 
 /**
- * Minimal public health: ok + configured booleans + extractor
- * queue depth only — no counts of user data, no save timestamps,
- * no config values. Short shared cache: health is polled and the
- * answer changes slowly; 15s of staleness is the trade.
+ * Health, split by audience (audit: config disclosure).
+ * Public callers get `{ ok }` and nothing else — which optional
+ * services are configured, which env vars are missing, and the
+ * extractor queue depth are operator details, not public ones.
+ * The detailed flags/blockers/queue answer only to a caller with
+ * the extractor admin token (x-extractor-token), the same
+ * credential the queue processor and daily seeding already use.
+ * The UI does not read this endpoint: reset-email state comes from
+ * /api/auth, so gating the detail changes nothing for bakers.
  */
+function adminOk(req: Request): boolean {
+  const token = process.env.EXTRACTOR_ADMIN_TOKEN;
+  const given = req.headers.get("x-extractor-token");
+  if (!token || !given) return false;
+  const a = Buffer.from(given), b = Buffer.from(token);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 export async function GET(req: Request) {
   const limit = await rateLimit(req, {
     bucket: "health:ip", limit: 600, windowSeconds: 3600 }).catch(() => null);
   if (limit?.limited)
     return NextResponse.json({ ok: false, error: "Too many requests." },
       { status: 429, headers: { "retry-after": String(limit.retryAfterSeconds) } });
+  const detailed = adminOk(req);
+  // A presented-but-wrong admin token is an auth failure, not a
+  // public health check (same rule as the extractor queue).
+  if (req.headers.get("x-extractor-token") && !detailed)
+    return NextResponse.json({ ok: false, error: "Unauthorized." },
+      { status: 401, headers: { "Cache-Control": "private, no-store" } });
   const flags = {
     databaseConfigured: dbConfigured(),
     databaseReachable: false,
@@ -25,7 +45,7 @@ export async function GET(req: Request) {
     blobConfigured: blobConfigured(),
     pushConfigured: pushConfigured(),
     extractorConfigured: Boolean(process.env.EXTRACTOR_ADMIN_TOKEN),
-    // Config state as booleans only, never values: the UI/health
+    // Config state as booleans only, never values: the operator
     // can say plainly what is off (reset email, AI assistant,
     // claim codes) without leaking a secret.
     aiConfigured: Boolean(process.env.OPENAI_API_KEY || process.env.ANTHROPIC_API_KEY),
@@ -51,26 +71,31 @@ export async function GET(req: Request) {
     try {
       await ensureSchema();
       const q = sql();
-      const rows = await q`SELECT
-          count(*) FILTER (WHERE status = 'pending')::int AS pending,
-          count(*) FILTER (WHERE status = 'processing'
-            AND (lease_expires_at < now()
-                 OR (lease_expires_at IS NULL
-                     AND updated_at < now() - interval '30 minutes')))::int AS stuck,
-          COALESCE(EXTRACT(EPOCH FROM (now() - min(created_at)
-            FILTER (WHERE status = 'pending')))::int, 0) AS oldest_pending_seconds
-        FROM extractor_queue`;
+      if (detailed) {
+        const rows = await q`SELECT
+            count(*) FILTER (WHERE status = 'pending')::int AS pending,
+            count(*) FILTER (WHERE status = 'processing'
+              AND (lease_expires_at < now()
+                   OR (lease_expires_at IS NULL
+                       AND updated_at < now() - interval '30 minutes')))::int AS stuck,
+            COALESCE(EXTRACT(EPOCH FROM (now() - min(created_at)
+              FILTER (WHERE status = 'pending')))::int, 0) AS oldest_pending_seconds
+          FROM extractor_queue`;
+        queue = {
+          pending: rows[0].pending,
+          stuck: rows[0].stuck,
+          oldestPendingSeconds: rows[0].oldest_pending_seconds,
+        };
+      } else {
+        await q`SELECT 1`;
+      }
       flags.databaseReachable = true;
-      queue = {
-        pending: rows[0].pending,
-        stuck: rows[0].stuck,
-        oldestPendingSeconds: rows[0].oldest_pending_seconds,
-      };
     } catch { flags.databaseReachable = false; }
   }
-  return NextResponse.json({
-    ok: !flags.databaseConfigured || flags.databaseReachable,
-    ...flags, queue,
-  }, { headers: {
-    "Cache-Control": "public, s-maxage=15, stale-while-revalidate=30" } });
+  const ok = !flags.databaseConfigured || flags.databaseReachable;
+  if (!detailed)
+    return NextResponse.json({ ok }, { headers: {
+      "Cache-Control": "public, s-maxage=15, stale-while-revalidate=30" } });
+  return NextResponse.json({ ok, ...flags, queue }, { headers: {
+    "Cache-Control": "private, no-store" } });
 }

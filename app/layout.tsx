@@ -4,6 +4,7 @@ import "./globals.css";
 import TimerProvider from "./TimerSystem";
 import { KeepAwakeProvider } from "./keepAwake";
 import ErrorBoundary from "./ErrorBoundary";
+import { SEED_RECIPES } from "@/lib/seed-recipes";
 
 const fraunces = Fraunces({ subsets: ["latin"], style: ["normal", "italic"], variable: "--font-serif", display: "swap" });
 const inter = Inter({ subsets: ["latin"], variable: "--font-sans", display: "swap" });
@@ -72,7 +73,16 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             <p>Saved baking recipes — tiramisu, brown butter cookies,
               cakes and more — with pantry matching, baking mode and
               a daily bake pick. Baking Hub needs JavaScript for the
-              recipe book; please enable it to browse and bake.</p>
+              interactive recipe book; every recipe below also has a
+              plain page you can read without it.</p>
+            <ul>
+              {SEED_RECIPES.map((r) => (
+                <li key={r.id}>
+                  <a href={`/recipes/${r.id}`}>{r.title}</a>
+                  {r.creator ? ` — ${r.creator}` : ""}
+                  {r.summary ? `. ${r.summary}` : ""}
+                </li>))}
+            </ul>
           </main>
         </noscript>
         <KeepAwakeProvider><TimerProvider>

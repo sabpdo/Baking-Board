@@ -17,9 +17,9 @@ export const dynamic = "force-dynamic";
  * Bake Today pipeline — "what do you want to bake?"
  * POST /api/bake-today { q, interests[], pantry[], favs[], seed }
  * Query, pantry and favorites travel in the POST body, never the
- * URL: URLs land in logs, history and referers. (GET with the old
- * query params still answers for compatibility, but the app does
- * not use it.)
+ * URL: URLs land in logs, history and referers. There is no GET
+ * handler: the legacy query-string form (pantry/favs in the URL)
+ * was removed, so those values can never land in a log line.
  *
  * Browsing/searching NEVER extracts or adds anything. Extraction happens
  * only when the user clicks "Add recipe", which posts to /api/extractor.
@@ -146,20 +146,6 @@ export async function POST(req: Request) {
     favs: (Array.isArray(body.favs) ? body.favs : [])
       .map(Number).filter(Boolean).slice(0, 500),
     seed: typeof body.seed === "string" ? body.seed.slice(0, 40) : "",
-  });
-}
-
-export async function GET(req: Request) {
-  const url = new URL(req.url);
-  return bakeToday(req, {
-    q: (url.searchParams.get("q") ?? "").trim().slice(0, 120),
-    interests: (url.searchParams.get("interests") ?? "").split(",")
-      .map((x) => x.trim().toLowerCase()).filter(Boolean).slice(0, 12),
-    pantry: (url.searchParams.get("pantry") ?? "").slice(0, 2000).split(",")
-      .map((x) => x.trim().toLowerCase()).filter(Boolean).slice(0, 200),
-    favs: (url.searchParams.get("favs") ?? "").slice(0, 4000).split(",")
-      .map(Number).filter(Boolean).slice(0, 500),
-    seed: (url.searchParams.get("seed") ?? "").slice(0, 40),
   });
 }
 

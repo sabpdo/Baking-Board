@@ -12,8 +12,9 @@ export const dynamic = "force-dynamic";
  *  SSRF guard for the fetch itself.
  *  GET /api/source-rating?url=<recipe source url>
  *  -> { rating, reviewCount, source } with source = page hostname. */
-const cache = new Map<string, { at: number; body: unknown }>();
-const TTL = 24 * 3600 * 1000;
+const cache = new Map<string, { at: number; ttl: number; body: unknown }>();
+const POSITIVE_TTL = 24 * 3600 * 1000;
+const NEGATIVE_TTL = 3600 * 1000;
 
 function findAggregate(node: unknown, depth = 0): { rating: number; reviewCount: number } | null {
   if (!node || typeof node !== "object" || depth > 6) return null;
@@ -52,12 +53,15 @@ export async function GET(req: Request) {
     return NextResponse.json({ rating: null, reviewCount: null, source: null });
   const key = target.toString();
   const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < TTL) return NextResponse.json(hit.body);
+  if (hit && Date.now() - hit.at < hit.ttl) return NextResponse.json(hit.body);
   let body: unknown = { rating: null, reviewCount: null, source: target.hostname.replace(/^www\./, "") };
+  // null = do not cache (fetch failed/blocked/non-HTML: transient).
+  let ttl: number | null = null;
   try {
     const res = await safeFetch(target.toString(), { timeoutMs: 8_000, maxBytes: 2_000_000 });
     if (res.status >= 200 && res.status < 300
         && String(res.headers["content-type"] ?? "").includes("text/html")) {
+      ttl = NEGATIVE_TTL; // page read fine; no rating found (yet)
       const blocks = res.text.matchAll(
         /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi);
       for (const m of blocks) {
@@ -65,13 +69,16 @@ export async function GET(req: Request) {
           const found = findAggregate(JSON.parse(m[1].trim()));
           if (found) {
             body = { ...found, source: target.hostname.replace(/^www\./, "") };
+            ttl = POSITIVE_TTL;
             break;
           }
         } catch { /* malformed JSON-LD on that page: keep looking */ }
       }
     }
   } catch { /* source unreachable/blocked: honest nulls */ }
-  if (cache.size > 1000) cache.clear();
-  cache.set(key, { at: Date.now(), body });
+  if (ttl !== null) {
+    if (cache.size > 1000) cache.clear();
+    cache.set(key, { at: Date.now(), ttl, body });
+  }
   return NextResponse.json(body);
 }

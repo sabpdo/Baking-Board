@@ -84,8 +84,11 @@ test("server-side profile changes bump sync versions in-transaction", () => {
   const extractor = read("../app/api/extractor/route.ts");
   // mergeSnapshot + delete-account affected + merge-account.
   assert.ok((auth.match(/bumpSyncVersionQuery/g) ?? []).length >= 4);
-  // private-copy + extractor DELETE dependents.
-  assert.ok((extractor.match(/bumpSyncVersionQuery/g) ?? []).length >= 3);
+  // Extractor DELETE dependents use the helper; private-copy
+  // bumps inside its insert CTE, only when a row actually lands.
+  assert.ok((extractor.match(/bumpSyncVersionQuery/g) ?? []).length >= 2);
+  assert.ok(extractor.includes("bump AS ("));
+  assert.ok(extractor.includes("SELECT ${me.id}, jsonb_build_object('syncVersion', 1), 1 FROM ins"));
   // mergeSnapshot imports go through the recipe validator, and the
   // auth body is byte-capped.
   assert.ok(auth.includes("validateRecipePayload(decodeEntitiesDeep(r))"));

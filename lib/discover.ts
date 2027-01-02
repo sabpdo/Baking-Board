@@ -152,15 +152,16 @@ export function varietyOrder(reels: DiscoverReel[], day = watchDayKey()): Discov
   return out.map((x) => x.r);
 }
 
-/** Insert reels in one batched statement, deduped by shortcode.
- *  Returns how many were new. */
-export async function insertReels(reels: DiscoverReel[]): Promise<number> {
-  if (!dbConfigured() || !reels.length) return 0;
-  await ensureSchema();
-  const q = sql();
-  // Cap covers the full bundled seed (pruned to 200 by the daily cron);
-  // the POST route separately limits incoming batches to 50.
-  const rows = reels.slice(0, 250);
+/** One INSERT statement for a batch of reels (deduped by
+ *  shortcode), as a query object so callers can run it inside a
+ *  larger transaction (daily-seed atomicity). Throws past the cap
+ *  instead of silently truncating the batch. Cap covers the full
+ *  bundled seed (pruned to 200 by the daily cron); POST routes
+ *  separately limit incoming batches to 50. */
+export function insertReelsQuery(q: any, reels: DiscoverReel[]) {
+  if (reels.length > 250)
+    throw new Error(`insertReels: ${reels.length} reels exceeds the 250 cap`);
+  const rows = reels;
   const values = rows.map((_, i) => {
     const b = i * 8;
     return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8})`;
@@ -169,12 +170,20 @@ export async function insertReels(reels: DiscoverReel[]): Promise<number> {
     r.shortcode, r.url, r.embedUrl, r.title, r.creator,
     r.caption, r.thumbnailUrl, r.searchQuery,
   ]);
-  const inserted = await q.query(
+  return q.query(
     `INSERT INTO discover_reels
        (shortcode, url, embed_url, title, creator, caption, thumbnail_url, search_query)
      VALUES ${values}
      ON CONFLICT (shortcode) DO NOTHING
      RETURNING shortcode`, params);
+}
+
+/** Insert reels in one batched statement, deduped by shortcode.
+ *  Returns how many were new. */
+export async function insertReels(reels: DiscoverReel[]): Promise<number> {
+  if (!dbConfigured() || !reels.length) return 0;
+  await ensureSchema();
+  const inserted = await insertReelsQuery(sql(), reels);
   return (inserted as unknown[]).length;
 }
 

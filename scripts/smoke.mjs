@@ -3,7 +3,7 @@
  * API/e2e smoke against a running Baking Hub (local or live).
  * Usage: BASE_URL=https://baking-inspiration-board.vercel.app npm run smoke
  * Guest-state only: no account, no writes except a CSP report.
- * Checks health booleans, guest state shape, import 401 unauth,
+ * Checks public health is ok-only, guest state shape, import 401,
  * security headers + enforcing CSP, OCR asset, robots/sitemap/OG.
  */
 const base = (process.env.BASE_URL || "http://localhost:3000").replace(/\/$/, "");
@@ -27,10 +27,11 @@ check("nosniff", home.headers.get("x-content-type-options") === "nosniff");
 
 const health = await fetch(`${base}/api/health`).then((r) => r.json()).catch(() => null);
 check("health ok", Boolean(health?.ok));
-for (const k of ["databaseConfigured", "emailConfigured", "aiConfigured",
-    "claimConfigured", "pushConfigured", "extractorConfigured"])
-  check(`health boolean ${k}`, typeof health?.[k] === "boolean",
-    String(health?.[k]));
+// Config detail is operator-only (admin token); the public answer
+// must not disclose which services/env vars are configured.
+check("health public is ok-only",
+  health && Object.keys(health).join(",") === "ok",
+  JSON.stringify(health));
 
 const state = await fetch(`${base}/api/state`).then((r) => r.json()).catch(() => null);
 check("guest state shape", Array.isArray(state?.profiles) && state.me === null);
