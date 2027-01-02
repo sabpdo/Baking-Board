@@ -25,12 +25,13 @@ export async function GET(req: Request) {
   try {
     const { configured, reels } = await listReels();
     const queue: Record<string, string> = {};
+    let me = null;
     if (dbConfigured()) {
       await ensureSchema();
       const q = sql();
       // "Added" (done) is public; who queued what is per-account, so
       // pending/processing only shows for the baker who submitted it.
-      const me = await sessionBaker(req);
+      me = await sessionBaker(req);
       // Filtered in SQL: done is public, pending/processing only
       // ever leaves the server for its own submitter.
       const rows = me
@@ -48,7 +49,15 @@ export async function GET(req: Request) {
             ORDER BY url, created_at DESC LIMIT 1000`;
       for (const r of rows as any[]) queue[r.url] = r.status;
     }
-    return NextResponse.json({ configured, count: reels.length, reels, queue });
+    // Guest responses (public reels + done-only queue map) may sit
+    // in a short shared cache; a session response carries the
+    // baker's own pending/processing map and stays private.
+    // Vary: Cookie keeps the variants apart at the CDN.
+    return NextResponse.json({ configured, count: reels.length, reels, queue },
+      { headers: me
+        ? { "Cache-Control": "private, no-cache", Vary: "Cookie" }
+        : { "Cache-Control": "public, s-maxage=60, stale-while-revalidate=120",
+            Vary: "Cookie" } });
   } catch (e) {
     return serverError("discover_get_failed", e,
       "Discovery is unavailable right now.");

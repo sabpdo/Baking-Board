@@ -1,18 +1,61 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+
+/**
+ * Email verification landing. The token is NOT spent on page load:
+ * mail scanners and link prefetchers fetch URLs, and a single-use
+ * token burned by a scanner reads as "invalid link" to the baker.
+ * The token is stripped from the address bar immediately (so it
+ * does not linger in history/screenshots) and only a button click
+ * posts it.
+ */
 export default function VerifyEmail() {
-  const [msg, setMsg] = useState("Verifying your email…");
+  const tokenRef = useRef<string | null>(null);
+  const [state, setState] = useState<"ready" | "missing" | "busy" | "done" | "failed">("missing");
+  const [msg, setMsg] = useState("");
   useEffect(() => {
     const token = new URLSearchParams(window.location.search).get("token");
-    if (!token) { setMsg("This link is missing its token."); return; }
-    fetch("/api/auth", { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ action: "verify-email", token }) })
-      .then(async (r) => { const d = await r.json().catch(() => ({}));
-        setMsg(r.ok ? "Email verified. You can close this tab."
-          : (d.error || "This link did not work. Request a new one from your account.")); })
-      .catch(() => setMsg("Could not reach the server. Try the link again."));
+    // Strip the token from the URL before anything else can copy it.
+    window.history.replaceState(null, "", window.location.pathname);
+    if (token) { tokenRef.current = token; setState("ready"); }
   }, []);
+  const verify = async () => {
+    if (!tokenRef.current || state === "busy") return;
+    setState("busy"); setMsg("");
+    try {
+      const r = await fetch("/api/auth", { method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "verify-email", token: tokenRef.current }) });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        tokenRef.current = null;
+        setState("done");
+        setMsg("Email verified. Password reset links can now be sent to it.");
+      } else {
+        setState("failed");
+        setMsg(d.error || "This link did not work. Log in and resend the verification email from your account settings.");
+      }
+    } catch {
+      setState("failed");
+      setMsg("Could not reach the server. Check your connection and tap Verify again.");
+    }
+  };
   return <main style={{ padding: 32, fontFamily: "system-ui" }}>
-    <h1>Baking Hub</h1><p role="status">{msg}</p>
+    <h1>Baking Hub</h1>
+    {state === "missing" && <p role="status">This link is missing its token. Log in and resend the verification email from your account settings.</p>}
+    {state === "ready" && <>
+      <p>Tap the button to verify your email for Baking Hub.</p>
+      <p><button type="button" onClick={() => void verify()}
+        style={{ font: "inherit", padding: "10px 18px", borderRadius: 999,
+          border: "1px solid #999", cursor: "pointer" }}>
+        Verify my email</button></p>
+    </>}
+    {state === "busy" && <p role="status">Verifying your email…</p>}
+    {(state === "done" || state === "failed") && <p role="status">{msg}</p>}
+    {state === "failed" && tokenRef.current && (
+      <p><button type="button" onClick={() => void verify()}
+        style={{ font: "inherit", padding: "10px 18px", borderRadius: 999,
+          border: "1px solid #999", cursor: "pointer" }}>
+        Try again</button></p>)}
     <p><a href="/">Back to Baking Hub</a></p></main>;
 }

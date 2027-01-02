@@ -14,6 +14,8 @@ import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 export const pushConfigured = () =>
   dbConfigured() && Boolean(process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY);
 
+export { MAX_TIMER_FIRE_AHEAD_MS } from "@/lib/validate";
+
 let vapidReady = false;
 function configure() {
   if (vapidReady) return;

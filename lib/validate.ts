@@ -44,14 +44,43 @@ export function safeEmbedUrl(v: unknown): string | null {
   return hostMatches(new URL(url).hostname, EMBED_HOSTS) ? url : null;
 }
 
-/** Image URLs we store: https on a public host, or a validated
- *  image data URL (magic bytes checked at upload in photo-storage). */
+/** Known recipe-image CDNs (mirrors next.config IMAGE_HOSTS and the
+ *  client's safePhoto list): an http URL on one of these is upgraded
+ *  to https instead of dropped, since the same host serves TLS.
+ *  http anywhere else stays rejected. */
+export const IMAGE_UPGRADE_HOSTS = [
+  "public.blob.vercel-storage.com", "instagram.com", "cdninstagram.com",
+  "fbcdn.net", "themealdb.com", "spoonacular.com", "images.unsplash.com",
+  "squarespace.com", "images.squarespace-cdn.com",
+  "cdn.prod.website-files.com", "lh3.googleusercontent.com",
+];
+export function upgradeHttpImageUrl(v: unknown): string | null {
+  if (typeof v !== "string" || v.length > 2048) return null;
+  try {
+    const u = validatePublicUrl(v);
+    if (u.protocol !== "http:") return null;
+    if (!hostMatches(u.hostname, IMAGE_UPGRADE_HOSTS)) return null;
+    u.protocol = "https:";
+    return u.toString();
+  } catch { return null; }
+}
+
+/** Image URLs we store: https on a public host (http upgraded only
+ *  on known image CDNs), or a validated image data URL (magic bytes
+ *  checked at upload in photo-storage). */
 export function safeImageUrl(v: unknown): string | null {
   if (typeof v === "string"
       && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(v)
       && v.length < 2_000_000) return v;
-  return safeHttpsUrl(v);
+  return safeHttpsUrl(v) ?? upgradeHttpImageUrl(v);
 }
+
+/** Furthest ahead a timer alert may be scheduled. The client
+ *  allows 48-hour timers (long proof/ferment), so the server cap
+ *  must clear that with slack for adjustments; the dispatch chain
+ *  + backup sweep hold future rows until they come due. Lives here
+ *  (pure, no DB imports) so it unit-tests directly. */
+export const MAX_TIMER_FIRE_AHEAD_MS = 72 * 3600_000;
 
 /** Known Web Push service hosts (item: no arbitrary push endpoints). */
 export const PUSH_HOSTS = [
@@ -112,7 +141,10 @@ export function sanitizeRecipeUrls<T extends Record<string, any>>(recipe: T): T 
 
 /** Shape-cap a recipe arriving from the extractor/admin/owner edit.
  *  Returns null when there is no usable title. Never invents
- *  amounts/times: absent fields stay absent/null. */
+ *  amounts/times: absent fields stay absent/null. Unknown fields
+ *  are stripped, never spread through: only the Recipe shape in
+ *  lib/types.ts may land in storage (extractorId/ownerId are set by
+ *  the API at read time and must never be stored from a payload). */
 export function validateRecipePayload(v: unknown): Record<string, any> | null {
   if (!isRecord(v)) return null;
   const title = clip(v.title, 300);
@@ -125,8 +157,10 @@ export function validateRecipePayload(v: unknown): Record<string, any> | null {
       ...(typeof d.component === "string" && d.component.trim()
         ? { component: d.component.trim().slice(0, 120) } : {}),
     })).filter((d) => d.name.trim());
+  const nullableText = (x: unknown, max: number) =>
+    typeof x === "string" && x.trim() ? x.trim().slice(0, max) : null;
   return sanitizeRecipeUrls({
-    ...v,
+    ...(Number.isFinite(v.id) ? { id: Math.trunc(v.id as number) } : {}),
     title,
     creator: clipText(v.creator, 160),
     category: clipText(v.category, 80),
@@ -138,6 +172,16 @@ export function validateRecipePayload(v: unknown): Record<string, any> | null {
     notes: typeof v.notes === "string" ? v.notes.slice(0, 8000) : null,
     yieldText: typeof v.yieldText === "string" ? v.yieldText.slice(0, 300) : null,
     timeText: typeof v.timeText === "string" ? v.timeText.slice(0, 300) : null,
+    sourceUrl: v.sourceUrl,
+    embedUrl: v.embedUrl,
+    imageUrl: v.imageUrl,
+    featured: v.featured === true,
+    groupLabel: nullableText(v.groupLabel, 160),
+    variantNote: nullableText(v.variantNote, 300),
+    extractionSource: nullableText(v.extractionSource, 80),
+    sortOrder: Number.isFinite(v.sortOrder)
+      ? Math.trunc(v.sortOrder as number) : 999,
+    ...(v.imported === true ? { imported: true } : {}),
     tools: stringArray(v.tools, 60, 120),
   });
 }

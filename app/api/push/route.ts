@@ -1,6 +1,7 @@
 import { NextResponse, after } from "next/server";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
-import { pushConfigured } from "@/lib/push";
+import { MAX_TIMER_FIRE_AHEAD_MS, pushConfigured } from "@/lib/push";
+import { sessionBaker } from "@/lib/auth";
 import { jsonError, readJsonBody, requireSession, serverError, tooManyRequests } from "@/lib/api-guard";
 import { rateLimitUserAndIp } from "@/lib/rate-limit";
 import { clip, safePushEndpoint } from "@/lib/validate";
@@ -12,17 +13,38 @@ export const dynamic = "force-dynamic";
  * session and acts only on subscriptions owned by that baker: an
  * endpoint string alone is no longer a credential. Endpoints must
  * be on a known push-service host.
- * GET  /api/push -> { configured, publicKey }
+ * GET  /api/push[?endpoint=...] -> { configured, publicKey,
+ *      loggedIn, subscription: { ownedByMe, ownedByOther } | null }
+ *      so the client can reconcile a browser subscription against
+ *      the current session instead of assuming it is registered.
  * POST /api/push { action: "subscribe", subscription }
  * POST /api/push { action: "unsubscribe", endpoint }
  * POST /api/push { action: "schedule", endpoint, timerId, label, fireAt }
  * POST /api/push { action: "cancel", endpoint, timerId }
  */
-export async function GET() {
+export async function GET(req: Request) {
+  const me = await sessionBaker(req).catch(() => null);
+  const endpoint = safePushEndpoint(
+    new URL(req.url).searchParams.get("endpoint"));
+  let subscription: { ownedByMe: boolean; ownedByOther: boolean } | null = null;
+  if (endpoint && dbConfigured()) {
+    try {
+      await ensureSchema();
+      const rows = await sql()`SELECT baker_id FROM push_subscriptions
+        WHERE endpoint = ${endpoint}`;
+      subscription = {
+        ownedByMe: Boolean(me && rows.length && rows[0].baker_id === me.id),
+        ownedByOther: Boolean(rows.length && rows[0].baker_id
+          && rows[0].baker_id !== me?.id),
+      };
+    } catch { subscription = null; }
+  }
   return NextResponse.json({
     configured: pushConfigured(),
     publicKey: process.env.VAPID_PUBLIC_KEY || null,
-  });
+    loggedIn: Boolean(me),
+    subscription,
+  }, { headers: { "Cache-Control": "private, no-store", Vary: "Cookie" } });
 }
 
 const MAX_SUBSCRIPTIONS_PER_BAKER = 10;
@@ -109,9 +131,12 @@ export async function POST(req: Request) {
       }
       const label = clip(body.label, 80) || "Timer";
       const fireAtMs = typeof body.fireAt === "number" ? body.fireAt : NaN;
+      // 48-hour timers are a real client option (long ferments);
+      // the cap clears them with slack and the dispatch chain /
+      // backup sweep holds the future row until it comes due.
       if (!Number.isFinite(fireAtMs) || fireAtMs < Date.now() - 60_000
-          || fireAtMs > Date.now() + 7 * 3600_000)
-        return jsonError("Bad fire time.", 400);
+          || fireAtMs > Date.now() + MAX_TIMER_FIRE_AHEAD_MS)
+        return jsonError("That timer is too far ahead for a closed-app alert (72 hours max). The in-page timer still runs.", 400);
       const pending = await q`SELECT count(*)::int AS n FROM scheduled_pushes
         WHERE endpoint = ${endpoint} AND sent_at IS NULL AND NOT cancelled`;
       if ((pending[0]?.n ?? 0) >= MAX_PENDING_PER_ENDPOINT)

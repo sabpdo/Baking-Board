@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { randomUUID, timingSafeEqual } from "crypto";
-import { dbConfigured, ensureSchema, sql } from "@/lib/db";
+import { bumpSyncVersionQuery, dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { sessionBaker } from "@/lib/auth";
 import { normalizeExtractorRecipe } from "@/lib/extractor-recipe";
 import { canonicalQueueUrl, queueShortcode } from "@/lib/deep-link-queue";
@@ -25,7 +25,10 @@ export const dynamic = "force-dynamic";
  *      guests see none, nobody sees another baker's source text).
  *      recipes: finished recipes from a separate done-only query
  *      (never crowded out by newer pending rows), cursor-paginated
- *      with ?limit=&cursor= (default limit 500).
+ *      with ?limit=&cursor= (default limit 500). Own items paginate
+ *      separately with ?ownCursor= (response ownNextCursor), so
+ *      loading more finished recipes never re-reads the own queue
+ *      and vice versa.
  *      With header x-extractor-token === EXTRACTOR_ADMIN_TOKEN, this
  *      CLAIMS up to ?limit= (default 20, max 50) pending/stale rows:
  *      each comes back status=processing with a claimToken and a
@@ -106,56 +109,96 @@ export async function GET(req: Request) {
           FOR UPDATE SKIP LOCKED)
         RETURNING id, url, source_text, photo_url, notes,
           submitted_by_id, submitted_by_name, status, result_recipe,
-          error, claim_token,
+          error, claim_token, attempts,
           lease_expires_at::text AS lease_expires_at,
           created_at::text AS created_at, updated_at::text AS updated_at`;
       const items = (rows as any[]).map(rowToItem)
         .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
-      return NextResponse.json({ configured: true, admin: true, items, recipes: [] });
+      return NextResponse.json({ configured: true, admin: true, items, recipes: [] },
+        { headers: { "Cache-Control": "no-store" } });
     }
     const me = await sessionBaker(req);
     const recipeLimit = Math.min(500, Math.max(1, Number(params.get("limit")) || 500));
-    const cursor = params.get("cursor");
-    const cursorTime = cursor && /^\d{4}-\d{2}-\d{2}/.test(cursor) ? cursor : null;
+    // Composite cursors "<timestamp>~<id>": timestamp alone can skip
+    // or repeat rows sharing an updated_at/created_at. A bare
+    // timestamp cursor from an older client still works.
+    const parseCursor = (raw: string | null) => {
+      if (!raw) return null;
+      const [time, id] = raw.split("~");
+      return /^\d{4}-\d{2}-\d{2}/.test(time ?? "")
+        ? { time, id: id && /^[A-Za-z0-9_-]{1,120}$/.test(id) ? id : null }
+        : null;
+    };
+    const cursor = parseCursor(params.get("cursor"));
+    const ownCursor = parseCursor(params.get("ownCursor"));
+    const OWN_LIMIT = 200;
+    // A cursor page only reads its own half: paging finished
+    // recipes does not re-read my queue, and vice versa.
     const [ownRows, doneRows] = await Promise.all([
-      me ? q`
-        SELECT id, url, source_text, photo_url, notes,
-               submitted_by_id, submitted_by_name, status,
-               result_recipe, error, attempts,
-               created_at::text AS created_at, updated_at::text AS updated_at
-        FROM extractor_queue
-        WHERE submitted_by_id = ${me.id} AND status <> 'deleted'
-        ORDER BY created_at DESC LIMIT 200`
+      me && !cursor ? (ownCursor
+        ? q`
+          SELECT id, url, source_text, photo_url, notes,
+                 submitted_by_id, submitted_by_name, status,
+                 result_recipe, error, attempts,
+                 created_at::text AS created_at, updated_at::text AS updated_at
+          FROM extractor_queue
+          WHERE submitted_by_id = ${me.id} AND status <> 'deleted'
+            AND (created_at, id) < (${ownCursor.time}::timestamptz,
+              ${ownCursor.id ?? ""})
+          ORDER BY created_at DESC, id DESC LIMIT ${OWN_LIMIT + 1}`
+        : q`
+          SELECT id, url, source_text, photo_url, notes,
+                 submitted_by_id, submitted_by_name, status,
+                 result_recipe, error, attempts,
+                 created_at::text AS created_at, updated_at::text AS updated_at
+          FROM extractor_queue
+          WHERE submitted_by_id = ${me.id} AND status <> 'deleted'
+          ORDER BY created_at DESC, id DESC LIMIT ${OWN_LIMIT + 1}`)
         : Promise.resolve([]),
       // Finished recipes: their own query, so a flood of newer
       // pending rows can never push finished recipes out.
-      cursorTime
+      ownCursor ? Promise.resolve([])
+      : cursor
         ? q`
           SELECT id, submitted_by_id, result_recipe,
                  updated_at::text AS updated_at
           FROM extractor_queue
           WHERE status = 'done' AND result_recipe IS NOT NULL
-            AND updated_at < ${cursorTime}::timestamptz
-          ORDER BY updated_at DESC LIMIT ${recipeLimit + 1}`
+            AND (updated_at, id) < (${cursor.time}::timestamptz,
+              ${cursor.id ?? ""})
+          ORDER BY updated_at DESC, id DESC LIMIT ${recipeLimit + 1}`
         : q`
           SELECT id, submitted_by_id, result_recipe,
                  updated_at::text AS updated_at
           FROM extractor_queue
           WHERE status = 'done' AND result_recipe IS NOT NULL
-          ORDER BY updated_at DESC LIMIT ${recipeLimit + 1}`,
+          ORDER BY updated_at DESC, id DESC LIMIT ${recipeLimit + 1}`,
     ]);
     const done = doneRows as any[];
     const page = done.slice(0, recipeLimit);
+    const own = ownRows as any[];
+    const ownPage = own.slice(0, OWN_LIMIT);
+    const lastDone = page[page.length - 1];
+    const lastOwn = ownPage[ownPage.length - 1];
     return NextResponse.json({
       configured: true,
-      items: (ownRows as any[]).map(rowToItem),
+      items: ownPage.map(rowToItem),
       recipes: page.map((r) => ({
         ...sanitizeRecipeUrls(normalizeExtractorRecipe(r.result_recipe)),
         extractorId: r.id, ownerId: r.submitted_by_id,
       })),
-      nextCursor: done.length > recipeLimit
-        ? page[page.length - 1]?.updated_at ?? null : null,
-    });
+      nextCursor: done.length > recipeLimit && lastDone
+        ? `${lastDone.updated_at}~${lastDone.id}` : null,
+      ownNextCursor: own.length > OWN_LIMIT && lastOwn
+        ? `${lastOwn.created_at}~${lastOwn.id}` : null,
+    }, { headers: me
+      // Own queue rows are private: never shared-cache a session
+      // response. Guests only get public finished recipes, which
+      // may sit in a short shared cache (Vary: Cookie keeps the
+      // guest and logged-in variants apart at the CDN).
+      ? { "Cache-Control": "private, no-cache", Vary: "Cookie" }
+      : { "Cache-Control": "public, s-maxage=30, stale-while-revalidate=60",
+          Vary: "Cookie" } });
   } catch (e) {
     return serverError("extractor_get_failed", e, "The recipe queue is unavailable right now.");
   }
@@ -201,15 +244,22 @@ export async function POST(req: Request) {
       const rows = await q`SELECT result_recipe FROM extractor_queue
         WHERE id = ${extractorId} AND status = 'done' AND result_recipe IS NOT NULL`;
       if (!rows.length) return jsonError("That recipe is not available to copy.", 404);
-      const copy = sanitizeRecipeUrls(normalizeExtractorRecipe(rows[0].result_recipe));
+      const validated = validateRecipePayload(
+        normalizeExtractorRecipe(rows[0].result_recipe));
+      if (!validated) return jsonError("That recipe is not available to copy.", 404);
+      const copy = validated;
       // Fresh unique id: the copy is independent of the original
       // (editing/deleting one never touches the other).
       copy.id = Date.now() + Math.floor(Math.random() * 100000);
-      delete (copy as any).extractorId;
-      delete (copy as any).ownerId;
-      await q`INSERT INTO imported_recipes (baker_id, recipe_id, recipe)
-        VALUES (${me.id}, ${copy.id}, ${JSON.stringify(copy)}::jsonb)
-        ON CONFLICT (baker_id, recipe_id) DO NOTHING`;
+      copy.imported = true;
+      // Copy + sync-version bump in one transaction: another
+      // tab/device must merge this in, never replace it away.
+      await q.transaction([
+        q`INSERT INTO imported_recipes (baker_id, recipe_id, recipe)
+          VALUES (${me.id}, ${copy.id}, ${JSON.stringify(copy)}::jsonb)
+          ON CONFLICT (baker_id, recipe_id) DO NOTHING`,
+        bumpSyncVersionQuery(q, me.id),
+      ]);
       return NextResponse.json({ configured: true, recipe: copy }, { status: 201 });
     }
 
@@ -298,10 +348,13 @@ export async function PATCH(req: Request) {
           AND status = 'done'`;
       if (!rows.length)
         return jsonError("That imported recipe is not yours to edit.", 404);
-      const merged = sanitizeRecipeUrls(normalizeExtractorRecipe({
+      const mergedValidated = validateRecipePayload({
         ...rows[0].result_recipe, ...edited,
         id: rows[0].result_recipe.id,
-      }));
+      }) ?? edited;
+      mergedValidated.id = rows[0].result_recipe.id;
+      const merged = sanitizeRecipeUrls(
+        normalizeExtractorRecipe(mergedValidated));
       await q`UPDATE extractor_queue
         SET result_recipe = ${JSON.stringify(merged)}::jsonb, updated_at = now()
         WHERE id = ${extractorId} AND submitted_by_id = ${me.id}
@@ -339,7 +392,12 @@ export async function PATCH(req: Request) {
         `Cannot move a ${current.status} item to ${status}.`, 409);
     // Claimed rows only accept updates from their claim holder.
     // (Unclaimed pending rows still accept the legacy direct PATCH;
-    // the admin token is required either way.)
+    // the admin token is required either way.) Every UPDATE below
+    // also re-checks status + claim_token atomically in its WHERE
+    // (compare-and-swap): a claim that changed hands between the
+    // read above and the write makes the UPDATE land on zero rows
+    // and the caller gets a 409 instead of clobbering the new
+    // holder's work.
     if (current.claim_token && current.status === "processing"
         && body.claimToken !== current.claim_token)
       return jsonError("This item is claimed by another processor.", 409);
@@ -365,9 +423,11 @@ export async function PATCH(req: Request) {
             result_recipe = ${JSON.stringify(recipe)}::jsonb,
             error = NULL, claim_token = NULL, lease_expires_at = NULL,
             updated_at = now()
-        WHERE id = ${id} AND status IN ('pending','processing','done')
-        RETURNING id, status`;
-      if (!rows.length) return jsonError("Queue item not found (or deleted by its importer).", 404);
+        WHERE id = ${id} AND status = ${current.status}
+          AND claim_token IS NOT DISTINCT FROM ${current.claim_token}
+        RETURNING id, status, attempts`;
+      if (!rows.length)
+        return jsonError("This item changed hands or was deleted — re-claim it and retry.", 409);
       let notified: { sent: number; failed: number } | undefined;
       if (current.status !== "done") {
         notified = await sendRecipeLoadedPush(
@@ -387,13 +447,15 @@ export async function PATCH(req: Request) {
         SET status = 'processing', claim_token = ${token},
             lease_expires_at = now() + (${LEASE_MINUTES} || ' minutes')::interval,
             heartbeat_at = now(), updated_at = now()
-        WHERE id = ${id} AND status IN ('pending','processing','failed')
-        RETURNING id, status, claim_token,
+        WHERE id = ${id} AND status = ${current.status}
+          AND claim_token IS NOT DISTINCT FROM ${current.claim_token}
+        RETURNING id, status, claim_token, attempts,
           lease_expires_at::text AS lease_expires_at`;
-      if (!rows.length) return jsonError("Queue item not found (or deleted by its importer).", 404);
+      if (!rows.length)
+        return jsonError("This item changed hands or was deleted — re-claim it and retry.", 409);
       return NextResponse.json({ configured: true,
         item: { id: rows[0].id, status: rows[0].status,
-          claimToken: rows[0].claim_token,
+          claimToken: rows[0].claim_token, attempts: rows[0].attempts,
           leaseExpiresAt: rows[0].lease_expires_at } });
     }
 
@@ -404,9 +466,11 @@ export async function PATCH(req: Request) {
       SET status = ${status},
           error = ${status === "failed" ? clip(body.error, 2000) : null},
           claim_token = NULL, lease_expires_at = NULL, updated_at = now()
-      WHERE id = ${id} AND status IN ('pending','processing','failed')
-      RETURNING id, status`;
-    if (!rows.length) return jsonError("Queue item not found (or deleted by its importer).", 404);
+      WHERE id = ${id} AND status = ${current.status}
+        AND claim_token IS NOT DISTINCT FROM ${current.claim_token}
+      RETURNING id, status, attempts`;
+    if (!rows.length)
+      return jsonError("This item changed hands or was deleted — re-claim it and retry.", 409);
     return NextResponse.json({ configured: true, item: rows[0] });
   } catch (e) {
     return serverError("extractor_patch_failed", e, "The recipe queue is unavailable right now.");
@@ -448,6 +512,19 @@ export async function DELETE(req: Request) {
     // Dependents cleanup in one transaction: the tombstone plus
     // every fav/done/rating/photo/follower pointing at the recipe,
     // so no dangling references survive the deletion.
+    // Every baker whose marks are about to be deleted (plus the
+    // owner): their sync versions bump in the same transaction so
+    // a stale tab/device cannot resurrect the deleted recipe or
+    // its marks with a whole-profile save.
+    const affected = recipeIds.length ? await q`
+      SELECT DISTINCT baker_id FROM (
+        SELECT baker_id FROM favorites WHERE recipe_id = ANY(${recipeIds})
+        UNION SELECT baker_id FROM bakes_done WHERE recipe_id = ANY(${recipeIds})
+        UNION SELECT baker_id FROM ratings WHERE recipe_id = ANY(${recipeIds})
+        UNION SELECT baker_id FROM bake_photos WHERE recipe_id = ANY(${recipeIds})
+      ) marks` : [];
+    const bumpIds = [...new Set([me.id,
+      ...(affected as any[]).map((r) => r.baker_id)])];
     const queries: any[] = [
       q`UPDATE extractor_queue
         SET status = 'deleted', result_recipe = NULL, error = NULL,
@@ -463,6 +540,7 @@ export async function DELETE(req: Request) {
         q`DELETE FROM bake_photos WHERE recipe_id = ANY(${recipeIds})`,
       );
     }
+    queries.push(...bumpIds.map((id) => bumpSyncVersionQuery(q, id)));
     await q.transaction(queries);
     if (blobUrls.length) await deleteUnreferencedBlobs(blobUrls);
     return NextResponse.json({ configured: true, deleted: ids });

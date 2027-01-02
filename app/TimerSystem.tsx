@@ -178,7 +178,33 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
   const anyRunning = timers.some((t) => t.endsAt && !t.done);
   const awake = useKeepAwake(anyRunning);
   const [pushState, setPushState] = useState<PushState>("checking");
-  useEffect(() => { currentPushState().then(setPushState).catch(() => setPushState("error")); }, []);
+  const [pushNote, setPushNote] = useState("");
+  const refreshPushState = useCallback(() => {
+    currentPushState().then(setPushState).catch(() => setPushState("error"));
+  }, []);
+  useEffect(() => { refreshPushState(); }, [refreshPushState]);
+  // Login/logout changes who owns this device's subscription:
+  // re-reconcile instead of keeping the mount-time state.
+  useEffect(() => {
+    const onAuth = () => { setPushNote(""); refreshPushState(); };
+    window.addEventListener("baking-auth-changed", onAuth);
+    return () => window.removeEventListener("baking-auth-changed", onAuth);
+  }, [refreshPushState]);
+  /** Schedule a closed-app alert and surface any failure in the
+   *  timer footer: a silently dropped schedule reads as "alert
+   *  set" until the bake overruns. Null = push off, not a failure. */
+  const scheduleAlert = useCallback((id: string, label: string, endsAt: number) => {
+    const pending = schedulePush(id, label, endsAt);
+    if (!pending) return;
+    void pending.then((r) => {
+      if (r.ok) { setPushNote(""); return; }
+      setPushNote(r.status === 401
+        ? "Log in to get closed-app timer alerts — this timer only alerts while Baking Hub is open."
+        : `Closed-app alert could not be set${r.error ? `: ${r.error}` : "."} This timer still alerts while Baking Hub is open.`);
+      if (r.status === 401 || r.status === 403 || r.status === 404)
+        refreshPushState();
+    });
+  }, [refreshPushState]);
   useEffect(() => {
     if (!anyRunning && !panel) return;
     const iv = setInterval(() => setNow(Date.now()), 500);
@@ -218,7 +244,7 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
     const endsAt = Date.now() + sec * 1000;
     setTimers((ts) => [...ts, { id, label, total: sec, endsAt, left: sec, done: false }]);
-    schedulePush(id, label, endsAt);
+    scheduleAlert(id, label, endsAt);
     // Started from a step: show the minimized pill (nearest + count) so
     // several named timers stay visible without covering the step.
     if (opts?.show !== false) {
@@ -226,7 +252,7 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
       setUi((prev) => ({ ...prev, open: true, minimized: true }));
     }
     return id;
-  }, []);
+  }, [scheduleAlert]);
   const openTimer = useCallback((preset: TimerPreset) => {
     // A fresh nonce per tap remounts the panel, so a second preset (even
     // the same step tapped again) always replaces the shown time/label.
@@ -246,12 +272,12 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
     patch(t.id, (x) => ({ ...x, endsAt: null, left: leftOf(x) })); };
   const resume = (t: BakeTimer) => { askNotify(); fired.current.delete(t.id);
     const endsAt = Date.now() + t.left * 1000;
-    schedulePush(t.id, t.label, endsAt);
+    scheduleAlert(t.id, t.label, endsAt);
     patch(t.id, (x) => ({ ...x, endsAt })); };
   const adjust = (t: BakeTimer, deltaSec: number) => {
     fired.current.delete(t.id); // adjusting a fired timer re-arms it
     const left = Math.max(5, leftOf(t) + deltaSec);
-    if (t.endsAt) schedulePush(t.id, t.label, Date.now() + left * 1000);
+    if (t.endsAt) scheduleAlert(t.id, t.label, Date.now() + left * 1000);
     patch(t.id, (x) => ({ ...x, total: Math.max(left, x.total + deltaSec), done: false,
       endsAt: x.endsAt ? Date.now() + left * 1000 : null, left }));
   };
@@ -371,6 +397,8 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
           panel={panel} timer={panelTimer} left={panelTimer ? leftOf(panelTimer) : 0}
           muted={muted} onToggleMute={() => setMuted(!muted)}
           awake={awake} pushState={pushState} setPushState={setPushState}
+          pushNote={pushNote} setPushNote={setPushNote}
+          scheduleAlert={scheduleAlert}
           runningTimers={timers.filter((t) => t.endsAt && !t.done)}
           onClose={() => setUi((prev) => ({ ...prev, open: false }))}
           onMinimize={() => setUi((prev) => ({ ...prev, minimized: true }))}
@@ -393,13 +421,15 @@ export default function TimerProvider({ children }: { children: React.ReactNode 
   );
 }
 
-function TimerPanel({ panel, timer, left, muted, onToggleMute, awake, pushState, setPushState, runningTimers, onClose, onMinimize, panelRef, expanded, style, onDragStart, onDragMove, onDragEnd,
+function TimerPanel({ panel, timer, left, muted, onToggleMute, awake, pushState, setPushState, pushNote, setPushNote, scheduleAlert, runningTimers, onClose, onMinimize, panelRef, expanded, style, onDragStart, onDragMove, onDragEnd,
   onResizeStart, onResizeMove, onResizeEnd, onToggleExpand, onMoveBy, onResizeBy, onStart,
   onPause, onResume, onAdjust, onReset, onRemove, timers, leftOf, onOpenTimer, onNewTimer }: {
   panel: NonNullable<PanelState>; timer?: BakeTimer; left: number;
   muted: boolean; onToggleMute: () => void; onClose: () => void;
   awake: ReturnType<typeof useKeepAwake>; pushState: PushState;
   setPushState: (s: PushState) => void; runningTimers: BakeTimer[];
+  pushNote: string; setPushNote: (s: string) => void;
+  scheduleAlert: (id: string, label: string, endsAt: number) => void;
   onMinimize: () => void; panelRef: React.RefObject<HTMLDivElement | null>;
   expanded: boolean; style?: React.CSSProperties;
   onDragStart: (e: React.PointerEvent) => void;
@@ -605,24 +635,40 @@ function TimerPanel({ panel, timer, left, muted, onToggleMute, awake, pushState,
               aria-pressed={pushState === "on"}
               disabled={pushState === "unsupported" || pushState === "denied"}
               aria-label={pushState === "on" ? "Closed-app alerts on. Turn off"
+                : pushState === "needs-login" ? "Log in for closed-app alerts"
                 : pushState === "needs-install" ? "Install app for closed-app alerts: Share, then Add to Home Screen"
                 : pushState === "denied" ? "Notifications blocked"
                 : pushState === "unsupported" ? "Closed-app alerts unsupported"
                 : "Turn on closed-app alerts"}
               title={pushState === "on" ? "Closed-app alerts on"
+                : pushState === "needs-login" ? "Log in for closed-app alerts"
                 : pushState === "needs-install" ? "Install app for closed-app alerts"
                 : pushState === "denied" ? "Notifications blocked"
                 : pushState === "unsupported" ? "Closed-app alerts unsupported"
                 : "Closed-app alerts"}
               onClick={async () => {
                 if (pushState === "on") { setPushState(await disablePush()); return; }
+                if (pushState === "needs-login") {
+                  setPushNote("Log in first, then turn on Alerts — closed-app alerts belong to your account.");
+                  return;
+                }
                 const next = await enablePush();
                 setPushState(next);
-                if (next === "on")
-                  runningTimers.forEach((t) => t.endsAt && schedulePush(t.id, t.label, t.endsAt));
+                if (next === "needs-login")
+                  setPushNote("Log in first, then turn on Alerts — closed-app alerts belong to your account.");
+                else if (next === "error")
+                  setPushNote("Closed-app alerts could not be turned on. Timers still alert while Baking Hub is open.");
+                if (next === "on") {
+                  setPushNote("");
+                  runningTimers.forEach((t) => t.endsAt && scheduleAlert(t.id, t.label, t.endsAt));
+                }
               }}>
               <BellIco off={pushState !== "on"} /><span>Alerts</span></button>)}
         </div>
+        {(pushNote || pushState === "needs-login") && (
+          <p className="timer-push-note" role="status">
+            {pushNote || "Log in to turn on closed-app alerts. Timers alert here while Baking Hub is open."}
+          </p>)}
         {["n", "s", "e", "w", "ne", "nw", "se", "sw"].map((dir) => (
           <span key={dir} className={`timer-resize timer-resize-${dir}`}
             role="separator" aria-hidden="true"

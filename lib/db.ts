@@ -192,6 +192,23 @@ CREATE INDEX IF NOT EXISTS imported_recipes_baker_idx
 CREATE INDEX IF NOT EXISTS baker_sessions_expires_idx
   ON baker_sessions (expires_at);`;
 
+/** One statement that bumps a baker's sync version (creating the
+ *  extras row when absent) and mirrors the version into the JSON
+ *  copy. Include it in the SAME transaction as any server-side
+ *  change to that baker's profile rows (merge-account, snapshot
+ *  merge, private copy, extractor-delete dependents) so a stale
+ *  tab/device holding the old version conflicts and merges instead
+ *  of whole-profile replacing the change away. */
+export function bumpSyncVersionQuery(q: any, bakerId: string) {
+  return q`INSERT INTO baker_extras (baker_id, data, sync_version)
+    VALUES (${bakerId}, jsonb_build_object('syncVersion', 1), 1)
+    ON CONFLICT (baker_id) DO UPDATE
+      SET sync_version = baker_extras.sync_version + 1,
+          data = jsonb_set(COALESCE(baker_extras.data, '{}'::jsonb),
+            '{syncVersion}',
+            to_jsonb(baker_extras.sync_version + 1))`;
+}
+
 let schemaReady: Promise<void> | null = null;
 export function ensureSchema() {
   schemaReady ??= (async () => {

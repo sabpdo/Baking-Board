@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { dbConfigured, ensureSchema, sql } from "@/lib/db";
+import { bumpSyncVersionQuery, dbConfigured, ensureSchema, sql } from "@/lib/db";
 import {
   clearLoginFailures, clearSessionCookie, createSession, destroySession,
   hashPassword, ipHash, loginRateLimited, recordLoginFailure, sessionBaker,
@@ -11,11 +11,11 @@ import {
   RESET_TOKEN_MINUTES, sendPasswordResetEmail, sendVerificationEmail,
   VERIFY_TOKEN_MINUTES,
 } from "@/lib/email";
-import { jsonError, serverError, tooManyRequests } from "@/lib/api-guard";
+import { jsonError, readJsonBody, serverError, tooManyRequests } from "@/lib/api-guard";
 import { rateLimit } from "@/lib/rate-limit";
 import {
-  normalizeStars, ratingWorthStoring, safeHttpsUrl, sanitizeRecipeUrls,
-  validPhotoDataUrl,
+  normalizeStars, ratingWorthStoring, safeHttpsUrl,
+  validPhotoDataUrl, validateRecipePayload,
 } from "@/lib/validate";
 import { deleteUnreferencedBlobs } from "@/lib/photo-storage";
 import { timingSafeEqual } from "node:crypto";
@@ -53,6 +53,8 @@ export const dynamic = "force-dynamic";
  *   reset-password   { token, newPassword }  single-use hashed token,
  *                    60-minute expiry; signs out every device.
  *   change-password  { currentPassword, newPassword }    (session required)
+ *   resend-verification {}                               (session required;
+ *                    re-sends the verification link to the account email)
  *   delete-account   { password }                        (session required)
  * Passwords are scrypt-hashed (lib/auth.ts); the session cookie is
  * httpOnly. Login failures are rate limited per account + IP.
@@ -140,9 +142,15 @@ async function mergeSnapshot(bakerId: string, snap: Partial<Profile> | undefined
       queries.push(q`INSERT INTO ratings (baker_id, recipe_id, stars, review)
         VALUES (${bakerId}, ${Number(id)}, ${stars}, ${review}) ON CONFLICT DO NOTHING`);
   }
-  for (const r of (snap.imported ?? []).slice(0, 500))
-    if (r && Number.isFinite(r.id) && r.title)
-      queries.push(q`INSERT INTO imported_recipes VALUES (${bakerId}, ${r.id}, ${JSON.stringify(sanitizeRecipeUrls(decodeEntitiesDeep(r)))}::jsonb) ON CONFLICT DO NOTHING`);
+  for (const r of (snap.imported ?? []).slice(0, 500)) {
+    if (!r || !Number.isFinite(r.id)) continue;
+    // Same shape cap as every other recipe write: unknown fields
+    // stripped, URLs sanitized, never the raw snapshot object.
+    const validated = validateRecipePayload(decodeEntitiesDeep(r));
+    if (!validated) continue;
+    validated.id = Math.trunc(r.id);
+    queries.push(q`INSERT INTO imported_recipes VALUES (${bakerId}, ${validated.id}, ${JSON.stringify(validated)}::jsonb) ON CONFLICT DO NOTHING`);
+  }
   for (const [id, urls] of Object.entries(snap.photos ?? {}).slice(0, 500))
     for (const url of (urls ?? []).slice(0, 20))
       if (validPhotoDataUrl(url) || safeHttpsUrl(url))
@@ -150,7 +158,12 @@ async function mergeSnapshot(bakerId: string, snap: Partial<Profile> | undefined
           SELECT ${bakerId}, ${Number(id)}, ${url}
           WHERE NOT EXISTS (SELECT 1 FROM bake_photos
             WHERE baker_id = ${bakerId} AND recipe_id = ${Number(id)} AND url = ${url})`);
-  if (queries.length) await q.transaction(queries);
+  // The merge changed (or may have changed) server rows outside a
+  // profile save: bump the sync version in the same transaction so
+  // another tab/device holding the old version merges instead of
+  // replacing the merged data away.
+  queries.push(bumpSyncVersionQuery(q, bakerId));
+  await q.transaction(queries);
 }
 
 export async function GET(req: Request) {
@@ -176,7 +189,11 @@ export async function POST(req: Request) {
 async function handlePost(req: Request) {
   if (!dbConfigured())
     return json({ configured: false, error: "Accounts are unavailable right now." }, 503);
-  const body = await req.json().catch(() => ({}));
+  // Byte-capped body (claim/register may carry an on-device
+  // snapshot with photos, hence the generous but finite cap well
+  // under the platform edge limit).
+  const body = await readJsonBody(req, 3_500_000) as Record<string, any> | null;
+  if (!body) return json({ error: "That request was too large or unreadable." }, 413);
   const action = clip(body.action, 40);
   // Abuse caps on every credential-touching action (DB-backed,
   // HMAC-keyed by platform IP). Login/forgot keep their stricter
@@ -184,6 +201,7 @@ async function handlePost(req: Request) {
   const AUTH_LIMITS: Record<string, number> = {
     register: 10, claim: 10, "change-password": 20, "delete-account": 10,
     "set-email": 20, "reset-password": 20, "verify-email": 20,
+    "resend-verification": 10,
     "merge-account": 20,
   };
   if (action && AUTH_LIMITS[action]) {
@@ -343,16 +361,56 @@ async function handlePost(req: Request) {
     if (typeof current !== "string" || !(await verifyPassword(current, rows[0]?.password_hash)))
       return json({ error: "Your current password did not match." }, 401);
     if (action === "delete-account") {
-      // Collect Blob photos first; rows cascade on delete, then
-      // unreferenced blobs are removed so photos do not outlive
-      // the account in public storage.
+      // Collect Blob photos first (including extractor result
+      // images); rows cascade on delete, then unreferenced blobs
+      // are removed so photos do not outlive the account in public
+      // storage.
       const blobRows = await q`
         SELECT url FROM bake_photos WHERE baker_id = ${me.id}
         UNION SELECT photo FROM ratings WHERE baker_id = ${me.id} AND photo IS NOT NULL
         UNION SELECT avatar_url FROM bakers WHERE id = ${me.id} AND avatar_url IS NOT NULL
         UNION SELECT recipe->>'imageUrl' FROM imported_recipes
-          WHERE baker_id = ${me.id} AND recipe->>'imageUrl' IS NOT NULL`;
-      await q`DELETE FROM bakers WHERE id = ${me.id}`;
+          WHERE baker_id = ${me.id} AND recipe->>'imageUrl' IS NOT NULL
+        UNION SELECT result_recipe->>'imageUrl' FROM extractor_queue
+          WHERE submitted_by_id = ${me.id}
+            AND result_recipe->>'imageUrl' IS NOT NULL`;
+      // Extractor rows carry no FK to bakers, so they (and their
+      // followers, and other bakers' marks on those recipes) must
+      // go explicitly, in the same transaction as the baker row:
+      // a deleted account leaves no queue rows, source text, or
+      // dangling favorites/ratings/photos behind.
+      const queueRows = await q`
+        SELECT id, result_recipe->>'id' AS recipe_id FROM extractor_queue
+        WHERE submitted_by_id = ${me.id}`;
+      const queueIds = (queueRows as any[]).map((r) => r.id);
+      const recipeIds = (queueRows as any[])
+        .map((r) => Number(r.recipe_id))
+        .filter((n) => Number.isFinite(n) && n > 100000);
+      const affected = recipeIds.length ? await q`
+        SELECT DISTINCT baker_id FROM (
+          SELECT baker_id FROM favorites WHERE recipe_id = ANY(${recipeIds})
+          UNION SELECT baker_id FROM bakes_done WHERE recipe_id = ANY(${recipeIds})
+          UNION SELECT baker_id FROM ratings WHERE recipe_id = ANY(${recipeIds})
+          UNION SELECT baker_id FROM bake_photos WHERE recipe_id = ANY(${recipeIds})
+        ) marks WHERE baker_id <> ${me.id}` : [];
+      const queries: any[] = [];
+      if (recipeIds.length) queries.push(
+        q`DELETE FROM favorites WHERE recipe_id = ANY(${recipeIds})`,
+        q`DELETE FROM bakes_done WHERE recipe_id = ANY(${recipeIds})`,
+        q`DELETE FROM ratings WHERE recipe_id = ANY(${recipeIds})`,
+        q`DELETE FROM bake_photos WHERE recipe_id = ANY(${recipeIds})`);
+      if (queueIds.length)
+        queries.push(q`DELETE FROM extractor_followers
+          WHERE queue_id = ANY(${queueIds})`);
+      queries.push(
+        q`DELETE FROM extractor_followers WHERE baker_id = ${me.id}`,
+        q`DELETE FROM extractor_queue WHERE submitted_by_id = ${me.id}`,
+        q`DELETE FROM push_subscriptions WHERE baker_id = ${me.id}`,
+        // Other bakers lost marks on the deleted recipes: bump
+        // their sync versions so stale saves cannot resurrect them.
+        ...(affected as any[]).map((r) => bumpSyncVersionQuery(q, r.baker_id)),
+        q`DELETE FROM bakers WHERE id = ${me.id}`);
+      await q.transaction(queries);
       await deleteUnreferencedBlobs(
         (blobRows as any[]).map((r) => r.url).filter(Boolean));
       return json({ ok: true }, 200, clearSessionCookie());
@@ -495,6 +553,21 @@ async function handlePost(req: Request) {
     return json({ ok: true, emailVerified: true });
   }
 
+  if (action === "resend-verification") {
+    const me = await sessionBaker(req);
+    if (!me) return json({ error: "Log in first." }, 401);
+    if (!me.email)
+      return json({ error: "Add an email to your account first." }, 400);
+    if (me.emailVerified)
+      return json({ ok: true, email: me.email, emailVerified: true,
+        emailVerification: "already-verified",
+        emailConfigured: emailConfigured() });
+    const emailVerification = await startEmailVerification(
+      req, me.id, me.name, me.email);
+    return json({ ok: true, email: me.email, emailVerified: false,
+      emailVerification, emailConfigured: emailConfigured() });
+  }
+
   if (action === "merge-account") {
     // Split identity rescue, server-side: the same baker can hold two
     // accounts ("Sabrina" with the history, "sabrinado" empty). With
@@ -536,6 +609,9 @@ async function handlePost(req: Request) {
         WHERE src.baker_id = ${other} AND NOT EXISTS (
           SELECT 1 FROM bake_photos dst WHERE dst.baker_id = ${me.id}
             AND dst.recipe_id = src.recipe_id AND dst.url = src.url)`,
+      // Server-side merge: bump my sync version in the same
+      // transaction so other tabs/devices merge, never replace.
+      bumpSyncVersionQuery(q, me.id),
     ]);
     const after = await q`SELECT count(*)::int AS n FROM bakes_done WHERE baker_id = ${me.id}`;
     return json({ ok: true, mergedFrom: rows[0].name,

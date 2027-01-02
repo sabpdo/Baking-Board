@@ -45,35 +45,43 @@ export async function GET(req: Request) {
       if (current === Number(sinceVersion))
         return NextResponse.json({ configured: true, me, unchanged: true,
           syncVersion: current, profiles: [] },
-          { headers: { "Cache-Control": "no-cache" } });
+          { headers: { "Cache-Control": "private, no-cache", Vary: "Cookie" } });
     }
+    // Page of bakers first; every subquery below is scoped to this
+    // page's ids, so pagination actually bounds the payload work
+    // instead of reading every baker's rows on every page.
+    const bakers = await q`SELECT id, name, emoji, avatar_url,
+         (password_hash IS NOT NULL) AS claimed
+       FROM bakers ORDER BY created_at
+       LIMIT ${profileLimit} OFFSET ${profileOffset}`;
+    const pageIds = (bakers as any[]).map((b) => b.id);
     // Private rows (pantry, done dates, full extras) are filtered
     // to the owner IN SQL; other bakers' private data never leaves
     // the database. Public extras are projected to caption +
     // following only, not the whole JSON blob.
-    const [bakers, pantry, favs, done, ratings, photos, imported, publicExtras, ownExtras] =
-      await Promise.all([
-        q`SELECT id, name, emoji, avatar_url,
-             (password_hash IS NOT NULL) AS claimed
-           FROM bakers ORDER BY created_at
-           LIMIT ${profileLimit} OFFSET ${profileOffset}`,
-        me ? q`SELECT baker_id, ingredient, expires_on::text AS expires_on, quantity
+    const [pantry, favs, done, ratings, photos, imported, publicExtras, ownExtras] =
+      pageIds.length ? await Promise.all([
+        me && pageIds.includes(me.id) ? q`SELECT baker_id, ingredient, expires_on::text AS expires_on, quantity
                FROM pantry_items WHERE baker_id = ${me.id}`
            : Promise.resolve([]),
-        q`SELECT baker_id, recipe_id::text AS recipe_id FROM favorites`,
-        me ? q`SELECT baker_id, recipe_id::text AS recipe_id, done_at::text AS done_at
+        q`SELECT baker_id, recipe_id::text AS recipe_id FROM favorites
+          WHERE baker_id = ANY(${pageIds})`,
+        me && pageIds.includes(me.id) ? q`SELECT baker_id, recipe_id::text AS recipe_id, done_at::text AS done_at
                FROM bakes_done WHERE baker_id = ${me.id}`
            : Promise.resolve([]),
-        q`SELECT baker_id, recipe_id::text AS recipe_id, stars, review, photo FROM ratings`,
-        q`SELECT baker_id, recipe_id::text AS recipe_id, url FROM bake_photos ORDER BY id`,
-        q`SELECT baker_id, recipe FROM imported_recipes ORDER BY recipe_id`,
+        q`SELECT baker_id, recipe_id::text AS recipe_id, stars, review, photo
+          FROM ratings WHERE baker_id = ANY(${pageIds})`,
+        q`SELECT baker_id, recipe_id::text AS recipe_id, url FROM bake_photos
+          WHERE baker_id = ANY(${pageIds}) ORDER BY id`,
+        q`SELECT baker_id, recipe FROM imported_recipes
+          WHERE baker_id = ANY(${pageIds}) ORDER BY recipe_id`,
         q`SELECT baker_id, data->>'caption' AS caption,
              data->'followingCookbooks' AS following,
              data->'deletedImportedIds' AS deleted_ids
-           FROM baker_extras`,
-        me ? q`SELECT data, sync_version FROM baker_extras WHERE baker_id = ${me.id}`
+           FROM baker_extras WHERE baker_id = ANY(${pageIds})`,
+        me && pageIds.includes(me.id) ? q`SELECT data, sync_version FROM baker_extras WHERE baker_id = ${me.id}`
            : Promise.resolve([]),
-      ]);
+      ]) : [[], [], [], [], [], [], [], []];
     const ownData = (ownExtras as any[])[0]?.data ?? {};
     const profiles: Profile[] = bakers.map((b: any) => {
       const own = me?.id === b.id;
@@ -127,11 +135,20 @@ export async function GET(req: Request) {
           ? profileOffset + profileLimit : null } };
     const etag = `"${createHash("sha256")
       .update(JSON.stringify(body)).digest("hex").slice(0, 32)}"`;
+    // Shared caching ONLY for guest (no-session) responses, which
+    // carry public profile bits alone. A logged-in response holds
+    // the owner's private rows and is private/no-cache. Vary:
+    // Cookie keeps the two variants apart at any shared cache, so
+    // a guest copy can never be served to a session or vice versa.
+    const cacheHeaders = me
+      ? { "Cache-Control": "private, no-cache", Vary: "Cookie" }
+      : { "Cache-Control": "public, s-maxage=30, stale-while-revalidate=60",
+          Vary: "Cookie" };
     if (req.headers.get("if-none-match") === etag)
       return new NextResponse(null, { status: 304,
-        headers: { ETag: etag, "Cache-Control": "no-cache" } });
+        headers: { ETag: etag, ...cacheHeaders } });
     return NextResponse.json(body,
-      { headers: { "Cache-Control": "no-cache", ETag: etag } });
+      { headers: { ...cacheHeaders, ETag: etag } });
   } catch (e) {
     return serverError("state_get_failed", e, "Profiles are unavailable right now.");
   }

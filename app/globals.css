@@ -3105,3 +3105,4 @@ input,select,textarea{font-size:16px}
 .timer-foot .timer-icon-btn span{font-size:.78rem;font-weight:700}
 
 @media(max-width:760px){.sheet{max-height:calc(100dvh - 56px)}}
+.timer-push-note{margin:8px 0 0;color:var(--muted);font-size:.82rem;line-height:1.45}

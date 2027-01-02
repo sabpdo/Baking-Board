@@ -8,6 +8,7 @@ import dynamic from "next/dynamic";
 const BakingIcons = dynamic(() => import("./BakingIcons"), { ssr: false,
   loading: () => <div className="baking-icons baking-icons-hero" aria-hidden="true" /> });
 import { useTimers } from "./TimerSystem";
+import { clearSavedPushEndpoint } from "./pushClient";
 import { useKeepAwake } from "./keepAwake";
 import BakingLoader, { BakingTraceInline } from "./BakingLoader";
 import { DEFAULT_RATE, loadVoices, pauseSpeaking, previewVoice, resumeSpeaking,
@@ -50,6 +51,15 @@ const safeHttps = (u: string | null | undefined): string | null => {
   try { const url = new URL(u); return url.protocol === "https:" ? url.toString() : null; }
   catch { return null; }
 };
+/** Known recipe-image CDNs (mirrors lib/validate IMAGE_UPGRADE_HOSTS
+ *  and next.config IMAGE_HOSTS): http on one of these upgrades to
+ *  https instead of dropping the photo; http anywhere else is out. */
+const IMAGE_UPGRADE_HOSTS = [
+  "public.blob.vercel-storage.com", "instagram.com", "cdninstagram.com",
+  "fbcdn.net", "themealdb.com", "spoonacular.com", "images.unsplash.com",
+  "squarespace.com", "images.squarespace-cdn.com",
+  "cdn.prod.website-files.com", "lh3.googleusercontent.com",
+];
 /** Photos: https, same-origin paths, blob previews, and the data-URL
  *  bake/profile photos this app itself stores. Nothing else renders. */
 const safePhoto = (u: string | null | undefined): string | null => {
@@ -57,7 +67,17 @@ const safePhoto = (u: string | null | undefined): string | null => {
   if (/^data:image\/(png|jpe?g|webp|gif);/i.test(u)) return u;
   if (u.startsWith("blob:")) return u;
   if (u.startsWith("/") && !u.startsWith("//")) return u;
-  return safeHttps(u);
+  const https = safeHttps(u);
+  if (https) return https;
+  try {
+    const url = new URL(u);
+    if (url.protocol === "http:" && IMAGE_UPGRADE_HOSTS.some(
+        (h) => url.hostname === h || url.hostname.endsWith(`.${h}`))) {
+      url.protocol = "https:";
+      return url.toString();
+    }
+  } catch { /* not a URL */ }
+  return null;
 };
 /** Plain words for the statuses the backend now returns: paid APIs
  *  need login (401), a save can conflict (409), and rate limits are
@@ -90,12 +110,15 @@ const queueAge = (iso: string | null | undefined): string => {
   const days = Math.round(hrs / 24);
   return `queued ${days} day${days === 1 ? "" : "s"} ago`;
 };
-/** /api/state may paginate profiles (nextCursor/hasMore). Follow it
- *  (bounded) and hand callers one merged payload, same shape as before. */
+/** /api/state paginates profiles: pagination.nextOffset is the
+ *  next page's ?profileOffset= (null on the last page). Follow it
+ *  (bounded) and hand callers one merged payload, same shape as
+ *  before — stopping at page one silently dropped every baker
+ *  past the first 200, including possibly the logged-in one. */
 async function fetchAllState(): Promise<any> {
   let url = "/api/state";
   let merged: any = null;
-  for (let page = 0; page < 6; page++) {
+  for (let page = 0; page < 25; page++) {
     const d = await (await fetch(url, { cache: "no-store" })).json().catch(() => null);
     if (!d) return merged;
     if (!merged) merged = { ...d, profiles: [...(d.profiles ?? [])] };
@@ -103,6 +126,11 @@ async function fetchAllState(): Promise<any> {
       const seen = new Set(merged.profiles.map((x: Profile) => x.id));
       for (const prof of d.profiles ?? []) if (!seen.has(prof.id)) merged.profiles.push(prof);
       if (d.me && !merged.me) merged.me = d.me;
+    }
+    const nextOffset = d.pagination?.nextOffset;
+    if (typeof nextOffset === "number") {
+      url = `/api/state?profileOffset=${nextOffset}`;
+      continue;
     }
     const cursor = d.nextCursor ?? d.cursor ?? null;
     if (!cursor || d.hasMore === false) break;
@@ -233,6 +261,10 @@ function SafeImage({ src, alt = "", className, label, loading }: {
 }) {
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const [useOriginal, setUseOriginal] = useState(false);
+  // A new src gets a fresh chance: without this, one optimizer
+  // failure pinned every later photo in this slot to the original
+  // URL (and a failed slot stayed failed for a different photo).
+  useEffect(() => { setFailedSrc(null); setUseOriginal(false); }, [src]);
   /* Card photos are served resized (WebP/AVIF) by the Next image
      optimizer instead of full-size originals; any optimizer failure
      falls back to the original URL before the placeholder. */
@@ -1097,6 +1129,9 @@ export default function Home() {
   // Called after the server confirms login / claim / register.
   const onAuth = async (id: string) => {
     setMeId(id); setLoggedIn(true);
+    // Push ownership is per account: let the timer footer
+    // re-reconcile this device's subscription for the new session.
+    try { window.dispatchEvent(new Event("baking-auth-changed")); } catch { /* noop */ }
     try { localStorage.setItem(SESSION_KEY, id); } catch { /* noop */ }
     setDb((prev) => prev && ({ ...prev, activeId: id }));
     try {
@@ -1127,6 +1162,11 @@ export default function Home() {
     setDb((prev) => prev && ({ ...prev, activeId: id }));
   };
   const logOut = async () => {
+    // The saved push endpoint belongs to the account logging out:
+    // forget it so guest timers never schedule against it (the
+    // browser subscription itself re-registers on next login).
+    clearSavedPushEndpoint();
+    try { window.dispatchEvent(new Event("baking-auth-changed")); } catch { /* noop */ }
     if (cloud) { try { await fetch("/api/auth", { method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ action: "logout" }) }); } catch { /* cookie expires anyway */ } }
@@ -1718,7 +1758,10 @@ export default function Home() {
             onRequireLogin={requireLogin}
             onSaved={(id) => { setView("recipes"); openRecipe(id); }} />
           <ExtractorPanel me={me} loggedIn={loggedIn} onRequireLogin={requireLogin} onOpen={openRecipe}
-            onExtracted={(recipes) => setExtracted(recipes)} queueOnly />
+            onExtracted={(recipes, append) => setExtracted((prev) => append
+              ? [...new Map([...prev, ...recipes]
+                  .map((r) => [r.extractorId ?? r.id, r] as const)).values()]
+              : recipes)} queueOnly />
         </>) : view === "watch" ? (
           <WatchFeed query={q} saved={recipesOnly} onOpen={openRecipe} addState={addState} onAdd={addToBook} onOpenSaved={openSavedRecipe} loggedIn={loggedIn} me={me} updateMe={updateMe} onRequireLogin={requireLogin} onClearSearch={() => setQ("")} />
         ) : view === "discover" ? (
@@ -5496,6 +5539,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
   // Own email + whether reset email can be sent, from GET /api/auth.
   // Email is never in the public profile payload.
   const [accountEmail, setAccountEmail] = useState<string | null>(null);
+  const [emailVerified, setEmailVerified] = useState<boolean | null>(null);
   const [emailInput, setEmailInput] = useState("");
   const [emailPw, setEmailPw] = useState("");
   const [emailStatus, setEmailStatus] = useState("");
@@ -5504,7 +5548,8 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
     if (!cloud) return;
     fetch("/api/auth", { cache: "no-store" }).then((r) => r.json()).then((d) => {
       setEmailConfigured(Boolean(d.emailConfigured));
-      if (d.me) { setAccountEmail(d.me.email ?? null); setEmailInput(d.me.email ?? ""); }
+      if (d.me) { setAccountEmail(d.me.email ?? null); setEmailInput(d.me.email ?? "");
+        setEmailVerified(Boolean(d.me.emailVerified)); }
     }).catch(() => {});
   }, [cloud, loggedIn, meId]);
   const me = db.profiles.find((p) => p.id === (cloud && meId ? meId : db.activeId)) ?? db.profiles[0];
@@ -5542,7 +5587,10 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
     }
     if (mode === "login") {
       const d = await authCall({ action: "login", username: user, password });
-      if (d?.me) { setPassword(""); onAuth(d.me.id); }
+      if (d?.me) { setPassword("");
+        setAccountEmail(d.me.email ?? null);
+        setEmailVerified(Boolean(d.me.emailVerified));
+        onAuth(d.me.id); }
       else if (d?.code === "unclaimed") {
         // Existing profile with no password yet: set one to claim it.
         setMode("claim"); setConfirm("");
@@ -5557,17 +5605,25 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
     if (regEmail.trim() && !email) {
       setStatus("That email address does not look right."); return;
     }
+    const noteVerification = (d: any) => {
+      if (!email) return;
+      setAccountEmail(email); setEmailInput(email);
+      setEmailVerified(Boolean(d?.me?.emailVerified));
+      setEmailStatus(d?.emailVerification === "sent"
+        ? `Verification email sent to ${email} — open it and tap Verify. Password resets only go to a verified email.`
+        : "Email saved, but verification email could not be sent right now. Resend it from account settings once email is set up.");
+    };
     if (mode === "claim") {
       const local = db.profiles.find((p) => p.name.trim().toLowerCase() === user.toLowerCase());
       const d = await authCall({ action: "claim", username: user,
         profileId: local?.id, password, snapshot: local,
         ...(claimCode.trim() ? { claimCode: claimCode.trim(), code: claimCode.trim() } : {}),
         ...(email ? { email } : {}) });
-      if (d?.me) { setPassword(""); setConfirm(""); onAuth(d.me.id); }
+      if (d?.me) { setPassword(""); setConfirm(""); noteVerification(d); onAuth(d.me.id); }
     } else {
       const d = await authCall({ action: "register", username: user, password,
         ...(email ? { email } : {}) });
-      if (d?.me) { setPassword(""); setConfirm(""); onAuth(d.me.id); }
+      if (d?.me) { setPassword(""); setConfirm(""); noteVerification(d); onAuth(d.me.id); }
     }
   };
   const addLocal = () => { // no-database fallback only
@@ -5770,6 +5826,8 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
           </p>
         </div>
       </header>
+      {loggedIn && emailStatus && (
+        <p className="import-status" role="status">{emailStatus}</p>)}
 
       {loggedIn && cloud && sibling && (
         <div className="merge-account" role="note">
@@ -5809,8 +5867,9 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
           </div>
           <form className="auth-form" onSubmit={(e) => { e.preventDefault(); submitAuth(); }}>
             {mode === "claim" && (
-              <p className="auth-note">First time with a password, {username.trim()}? Set one now,
-                at least 8 characters — your pantry, favorites, ratings and photos stay exactly as they are.</p>)}
+              <p className="auth-note">Already have a Baking Hub profile but no password yet?
+                Enter that username, the claim code you were given for it, and a new password
+                (at least 8 characters) — your pantry, favorites, ratings and photos stay exactly as they are.</p>)}
             {mode === "forgot" && (
               <p className="auth-note">Enter your username or the email on your account.
                 If that account has an email on file, we will send it a link to set a new password.</p>)}
@@ -5819,8 +5878,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                 Accounts with an email on file will be able to reset once it is.</p>)}
             <label>{mode === "login" || mode === "forgot" ? "Username or email" : "Username"}
               <input type="text" value={username} autoComplete="username" autoCapitalize="none"
-                onChange={(e) => { setUsername(e.target.value); setStatus("");
-                  if (mode === "claim") setMode("login"); }}
+                onChange={(e) => { setUsername(e.target.value); setStatus(""); }}
                 placeholder={mode === "login" || mode === "forgot"
                   ? "Your username or email" : "Your username"} /></label>
             {mode !== "forgot" && (
@@ -5832,7 +5890,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
             {mode === "claim" && needsClaimCode && (
               <label>Claim code
                 <input type="text" value={claimCode} autoComplete="one-time-code"
-                  autoCapitalize="characters"
+                  autoCapitalize="none" autoCorrect="off" spellCheck={false}
                   onChange={(e) => { setClaimCode(e.target.value); setStatus(""); }}
                   placeholder="Code you were given for this account" /></label>)}
             {(mode === "register" || mode === "claim") && (<>
@@ -5859,9 +5917,19 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
               <button type="button" onClick={() => { setMode("forgot"); setStatus(""); }}>
                 Forgot password?</button>
             </p>)}
+          {mode === "login" && (
+            <p className="auth-switch">
+              Already have a profile here but no password?{" "}
+              <button type="button" onClick={() => {
+                setMode("claim"); setNeedsClaimCode(true);
+                setConfirm(""); setStatus("");
+              }}>Set a password for my existing profile</button>
+            </p>)}
           <p className="auth-switch">
-            {mode === "register" || mode === "forgot" ? (<>
-              {mode === "forgot" ? "Remembered it? " : "Already have an account? "}
+            {mode === "register" || mode === "forgot" || mode === "claim" ? (<>
+              {mode === "forgot" ? "Remembered it? "
+                : mode === "claim" ? "Already have a password? "
+                : "Already have an account? "}
               <button type="button" onClick={() => { setMode("login"); setStatus(""); }}>Log in</button>
             </>) : (<>
               New here?{" "}
@@ -6081,9 +6149,27 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
           {cloud && (<>
             <h3 className="settings-subhead">Email</h3>
             <p className="auth-note">{accountEmail
-              ? <>Reset links and email login use <b>{accountEmail}</b>.</>
+              ? <>Email login uses <b>{accountEmail}</b> — {emailVerified
+                  ? "verified, so password reset links can be sent to it."
+                  : "not verified yet, so password reset links cannot be sent to it."}</>
               : "No email on your account yet. Add one to log in with it and to reset your password if you forget it."}
               {" "}It is never shown on your profile.</p>
+            {accountEmail && emailVerified === false && (
+              <p className="auth-switch">
+                <button type="button" disabled={busy} onClick={async () => {
+                  setEmailStatus("");
+                  const d = await authCall({ action: "resend-verification" });
+                  if (d && !d.ok && d.error) setEmailStatus(d.error);
+                  if (d?.ok) {
+                    setEmailVerified(Boolean(d.emailVerified));
+                    setEmailStatus(d.emailVerification === "sent"
+                      ? `Verification email sent to ${accountEmail} — open it and tap Verify.`
+                      : d.emailVerification === "already-verified"
+                        ? "That email is already verified."
+                        : "Verification email could not be sent right now — email sending may not be set up yet.");
+                  }
+                }}>Resend verification email</button>
+              </p>)}
             <form className="auth-form" onSubmit={async (e) => {
               e.preventDefault(); setEmailStatus("");
               const next = emailInput.trim() ? normalizeEmail(emailInput) : null;
@@ -6099,10 +6185,13 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                 if (!res.ok) { setEmailStatus(d.error ?? "That did not work — try again."); return; }
                 setAccountEmail(d.email ?? null);
                 setEmailInput(d.email ?? "");
+                setEmailVerified(Boolean(d.emailVerified));
                 setEmailPw("");
-                setEmailStatus(d.email
-                  ? `Email saved. You can now log in as ${d.email}.`
-                  : "Email removed from your account.");
+                setEmailStatus(!d.email
+                  ? "Email removed from your account."
+                  : d.emailVerification === "sent"
+                    ? `Email saved — verification sent to ${d.email}. Open it and tap Verify; password resets only go to a verified email.`
+                    : `Email saved. You can log in as ${d.email}, but the verification email could not be sent right now, so password resets cannot use it yet.`);
               } catch {
                 setEmailStatus("Could not reach Baking Hub — check your connection and try again.");
               }
@@ -6119,7 +6208,6 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                   || (emailInput.trim().toLowerCase() === (accountEmail ?? ""))}>
                 {accountEmail && !emailInput.trim() ? "Remove email" : "Save email"}</button>
             </form>
-            {emailStatus && <p className="import-status" role="status">{emailStatus}</p>}
             {emailConfigured === false && (
               <p className="auth-note">Heads up: password-reset email is not set up yet, so a saved email can log in but cannot receive a reset link until then.</p>)}
             <h3 className="settings-subhead">Change password</h3>
@@ -6480,7 +6568,8 @@ type QueueItem = {
 
 function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted, queueOnly }: {
   me: Profile; loggedIn: boolean; onRequireLogin: () => void;
-  onOpen: (id: number) => void; onExtracted: (recipes: Recipe[]) => void;
+  onOpen: (id: number) => void;
+  onExtracted: (recipes: Recipe[], append?: boolean) => void;
   /** On the one Add page the import form above handles links
    *  (reels included); this panel is just the extraction queue. */
   queueOnly?: boolean;
@@ -6491,12 +6580,22 @@ function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted, que
   const [configured, setConfigured] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false); const [status, setStatus] = useState("");
   const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [ownNextCursor, setOwnNextCursor] = useState<string | null>(null);
   const [queueError, setQueueError] = useState("");
 
-  const refresh = async (cursor?: string) => {
+  /* Three distinct loads, kept apart: a plain refresh replaces
+     own items + finished recipes with page one of each; a recipes
+     cursor appends the next page of finished recipes (own items
+     untouched); an own cursor appends the next page of my queue
+     (finished recipes untouched). The old single cursor appended
+     own items and dropped the recipes page on the floor. */
+  const refresh = async (opts?: { cursor?: string; ownCursor?: string }) => {
     try {
-      const res = await fetch(cursor
-        ? `/api/extractor?cursor=${encodeURIComponent(cursor)}` : "/api/extractor");
+      const params = new URLSearchParams();
+      if (opts?.cursor) params.set("cursor", opts.cursor);
+      if (opts?.ownCursor) params.set("ownCursor", opts.ownCursor);
+      const qs = params.toString();
+      const res = await fetch(qs ? `/api/extractor?${qs}` : "/api/extractor");
       const d = await res.json().catch(() => ({}));
       if (!res.ok) {
         setQueueError(apiMsg(res.status, d, "The queue could not load — try again."));
@@ -6505,12 +6604,18 @@ function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted, que
       }
       setQueueError("");
       setConfigured(Boolean(d.configured));
-      setNextCursor(d.hasMore === false ? null
-        : (d.nextCursor ?? d.cursor ?? null) ? String(d.nextCursor ?? d.cursor) : null);
-      setItems((prev) => cursor
-        ? [...new Map([...prev, ...(d.items ?? [])].map((i: QueueItem) => [i.id, i] as const)).values()]
-        : (d.items ?? []));
-      if (d.configured && !cursor) onExtracted(d.recipes ?? []);
+      if (!opts?.ownCursor)
+        setNextCursor(d.nextCursor ? String(d.nextCursor) : null);
+      if (!opts?.cursor)
+        setOwnNextCursor(d.ownNextCursor ? String(d.ownNextCursor) : null);
+      if (opts?.ownCursor) {
+        setItems((prev) => [...new Map([...prev, ...(d.items ?? [])]
+          .map((i: QueueItem) => [i.id, i] as const)).values()]);
+      } else if (!opts?.cursor) {
+        setItems(d.items ?? []);
+      }
+      if (d.configured && !opts?.ownCursor)
+        onExtracted(d.recipes ?? [], Boolean(opts?.cursor));
     } catch { setConfigured(false); setQueueError("The queue could not load — check your connection."); }
   };
   const queueAction = async (item: QueueItem, action: "cancel" | "retry") => {
@@ -6630,9 +6735,14 @@ function ExtractorPanel({ me, loggedIn, onRequireLogin, onOpen, onExtracted, que
           : " Log in to add a reel of your own."}
           {!loggedIn && <button type="button" className="text-link" onClick={onRequireLogin}>Log in</button>}</p>
       )}
+      {ownNextCursor && (
+        <button type="button" className="btn" disabled={busy}
+          onClick={() => void refresh({ ownCursor: ownNextCursor })}>
+          Load more of my queue</button>)}
       {nextCursor && (
         <button type="button" className="btn" disabled={busy}
-          onClick={() => void refresh(nextCursor)}>Load more of the queue</button>)}
+          onClick={() => void refresh({ cursor: nextCursor })}>
+          Load more finished recipes</button>)}
     </section>
   );
 }
