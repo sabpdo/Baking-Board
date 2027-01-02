@@ -18,6 +18,68 @@ export function normalizeEmail(value: unknown): string | null {
 /** True when a login identifier should be looked up as an email. */
 export const isEmailLike = (value: string) => value.trim().includes("@");
 
+/** Why a username cannot be used, or null. A username containing
+ *  "@" (someone typing their email as their username) used to
+ *  register fine, then login routed the identifier to the email
+ *  column and the account could never log in by that name. New
+ *  usernames may not look like emails; the email field is separate.
+ *  Legacy @-usernames still log in via the name fallback. */
+export function usernameProblem(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim())
+    return "Choose a username.";
+  const name = value.trim();
+  if (name.length > 60) return "Usernames are at most 60 characters.";
+  if (name.includes("@"))
+    return "That looks like an email — put it in the email field, "
+      + "and pick a username without @.";
+  if (/[\u0000-\u001f\u007f]/.test(name))
+    return "That username has characters that cannot be used.";
+  return null;
+}
+
+export type BakerExtras = {
+  caption?: string; tools?: string[];
+  checkedIngredients?: Record<string, string[]>;
+  reelCollections?: { id?: string; name?: string; urls?: string[] }[];
+  skippedReels?: string[]; followingCookbooks?: string[];
+  likedCookbooks?: string[]; deletedImportedIds?: number[];
+  [k: string]: unknown;
+};
+
+/** Union-merge two baker_extras blobs for merge-account: the old
+ *  merge copied only the row tables, so tools, checked
+ *  ingredients, reel collections/skips, follows/likes, caption and
+ *  deleted-upload tombstones stayed behind on the other account.
+ *  Mine wins on conflicts; theirs fills gaps. Tombstones union so
+ *  a deleted upload cannot resurrect from either side. */
+export function mergeExtras(mine: BakerExtras, theirs: BakerExtras,
+    myId: string, otherId: string): BakerExtras {
+  const union = <T,>(a: T[] = [], b: T[] = []) => [...new Set([...a, ...b])];
+  const checked: Record<string, string[]> = { ...(theirs.checkedIngredients ?? {}) };
+  for (const [k, v] of Object.entries(mine.checkedIngredients ?? {}))
+    checked[k] = union(v, checked[k]);
+  const collections = new Map<string, { id?: string; name?: string; urls?: string[] }>();
+  for (const c of [...(theirs.reelCollections ?? []), ...(mine.reelCollections ?? [])]) {
+    const key = String(c.id ?? c.name ?? "").toLowerCase();
+    const prev = collections.get(key);
+    collections.set(key, prev
+      ? { ...prev, ...c, urls: union(c.urls, prev.urls) } : c);
+  }
+  const notSelf = (ids: string[] = []) =>
+    ids.filter((id) => id !== myId && id !== otherId);
+  return {
+    ...theirs, ...mine,
+    caption: (mine.caption ?? "").trim() ? mine.caption : (theirs.caption ?? ""),
+    tools: union(mine.tools, theirs.tools),
+    checkedIngredients: checked,
+    reelCollections: [...collections.values()],
+    skippedReels: union(mine.skippedReels, theirs.skippedReels),
+    followingCookbooks: notSelf(union(mine.followingCookbooks, theirs.followingCookbooks)),
+    likedCookbooks: notSelf(union(mine.likedCookbooks, theirs.likedCookbooks)),
+    deletedImportedIds: union(mine.deletedImportedIds, theirs.deletedImportedIds),
+  };
+}
+
 /** Same baker under two names ("Sabrina" vs "sabrinado"): one
  *  normalized name is a prefix of the other. */
 const nameKey = (n: string) => n.toLowerCase().replace(/[^a-z0-9]/g, "");

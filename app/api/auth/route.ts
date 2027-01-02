@@ -5,7 +5,7 @@ import {
   hashPassword, ipHash, loginRateLimited, recordLoginFailure, sessionBaker,
   verifyPassword, verifyPasswordDummy,
 } from "@/lib/auth";
-import { isEmailLike, normalizeEmail } from "@/lib/account";
+import { isEmailLike, mergeExtras, normalizeEmail, usernameProblem } from "@/lib/account";
 import {
   appOrigin, emailConfigured, newResetToken, resetTokenHash,
   RESET_TOKEN_MINUTES, sendPasswordResetEmail, sendVerificationEmail,
@@ -265,6 +265,8 @@ async function handlePost(req: Request) {
         // This is a brand-new account, not a claim of server data, so
         // no claim code is needed — but the username must be free.
         name = claimName ?? "Baker";
+        const claimNameProblem = usernameProblem(name);
+        if (claimNameProblem) return json({ error: claimNameProblem }, 400);
         bakerId = profileId;
         const created = await q.transaction([
           q`SELECT pg_advisory_xact_lock(hashtext(${`baker-name:${name.toLowerCase()}`}))`,
@@ -297,7 +299,8 @@ async function handlePost(req: Request) {
       }
     } else {
       name = clip(body.username, 60) ?? clip(body.name, 60) ?? "";
-      if (!name) return json({ error: "Choose a username." }, 400);
+      const nameProblem = usernameProblem(name);
+      if (nameProblem) return json({ error: nameProblem }, 400);
       bakerId = `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
       // Serialized on the lowercase username + existence check in
       // one transaction (plus the unique index when present), so
@@ -359,13 +362,20 @@ async function handlePost(req: Request) {
     const rateKey = profileId ?? `name:${identifier!.toLowerCase()}`;
     if (await loginRateLimited(req, rateKey))
       return json({ error: "Too many tries — wait 15 minutes and try again." }, 429);
-    const rows = identifier
+    let rows = identifier
       ? byEmail
         ? await q`SELECT id, name, email, email_verified_at, password_hash FROM bakers
             WHERE lower(email) = ${identifier.toLowerCase()} LIMIT 1`
         : await q`SELECT id, name, email, email_verified_at, password_hash FROM bakers
             WHERE lower(name) = ${identifier.toLowerCase()} ORDER BY created_at LIMIT 1`
       : await q`SELECT id, name, email, email_verified_at, password_hash FROM bakers WHERE id = ${profileId}`;
+    // Legacy accounts whose USERNAME is an email address (registered
+    // before @ was rejected in usernames): the identifier routed to
+    // the email column, found nothing, and locked them out. Fall
+    // back to the name column before failing.
+    if (identifier && byEmail && !rows.length)
+      rows = await q`SELECT id, name, email, email_verified_at, password_hash FROM bakers
+        WHERE lower(name) = ${identifier.toLowerCase()} ORDER BY created_at LIMIT 1`;
     if (!rows.length) {
       await verifyPasswordDummy(body.password);
       await recordLoginFailure(req, rateKey);
@@ -529,11 +539,14 @@ async function handlePost(req: Request) {
     if ((counts[0]?.per_key ?? 0) >= 5 || (counts[0]?.per_ip ?? 0) >= 10)
       return generic();
     if (!emailConfigured()) return generic();
-    const rows = isEmailLike(identifier)
+    let rows = isEmailLike(identifier)
       ? await q`SELECT id, name, email, email_verified_at, password_hash FROM bakers
           WHERE lower(email) = ${identifier.toLowerCase()} LIMIT 1`
       : await q`SELECT id, name, email, email_verified_at, password_hash FROM bakers
           WHERE lower(name) = ${identifier.toLowerCase()} ORDER BY created_at LIMIT 1`;
+    if (isEmailLike(identifier) && !rows.length)
+      rows = await q`SELECT id, name, email, email_verified_at, password_hash FROM bakers
+        WHERE lower(name) = ${identifier.toLowerCase()} ORDER BY created_at LIMIT 1`;
     const baker = rows[0];
     // Reset links only ever go to a verified address.
     if (baker?.email && baker.email_verified_at && baker.password_hash) {
@@ -623,14 +636,20 @@ async function handlePost(req: Request) {
     // the logged-in account. The other account is left intact.
     const me = await sessionBaker(req);
     if (!me) return json({ error: "Log in first." }, 401);
-    const username = clip(body.username, 60);
+    const username = clip(body.username, 254);
     if (!username || typeof body.password !== "string")
-      return json({ error: "Enter the other account's username and password." }, 400);
+      return json({ error: "Enter the other account's username or email, and its password." }, 400);
     const rateKey = `merge:${username.toLowerCase()}`;
     if (await loginRateLimited(req, rateKey))
       return json({ error: "Too many tries — wait 15 minutes and try again." }, 429);
-    const rows = await q`SELECT id, name, password_hash FROM bakers
-      WHERE lower(name) = ${username.toLowerCase()} ORDER BY created_at LIMIT 1`;
+    let rows = isEmailLike(username)
+      ? await q`SELECT id, name, password_hash FROM bakers
+          WHERE lower(email) = ${username.toLowerCase()} LIMIT 1`
+      : await q`SELECT id, name, password_hash FROM bakers
+          WHERE lower(name) = ${username.toLowerCase()} ORDER BY created_at LIMIT 1`;
+    if (isEmailLike(username) && !rows.length)
+      rows = await q`SELECT id, name, password_hash FROM bakers
+        WHERE lower(name) = ${username.toLowerCase()} ORDER BY created_at LIMIT 1`;
     if (!rows.length || rows[0].id === me.id || !rows[0].password_hash) {
       await verifyPasswordDummy(body.password);
       await recordLoginFailure(req, rateKey);
@@ -643,17 +662,47 @@ async function handlePost(req: Request) {
     await clearLoginFailures(req, rateKey);
     const other = rows[0].id;
     const before = await q`SELECT count(*)::int AS n FROM bakes_done WHERE baker_id = ${me.id}`;
+    // Extras (tools, checked ingredients, collections, follows,
+    // caption, tombstones) union-merge in JS; everything else in
+    // SQL. The old merge copied only the row tables and silently
+    // left extras, avatar, queue rows and push subscriptions on
+    // the other account.
+    const extrasRows = await q`SELECT baker_id, data, sync_version
+      FROM baker_extras WHERE baker_id IN (${me.id}, ${other})`;
+    const myExtras = extrasRows.find((r: any) => r.baker_id === me.id);
+    const otherExtras = extrasRows.find((r: any) => r.baker_id === other);
+    const mergedExtras = mergeExtras(myExtras?.data ?? {},
+      otherExtras?.data ?? {}, me.id, other);
+    const nextVersion = Number(myExtras?.sync_version
+      ?? myExtras?.data?.syncVersion ?? 0) + 1;
+    mergedExtras.syncVersion = nextVersion;
+    mergedExtras.savedAt = new Date().toISOString();
     await q.transaction([
+      q`SELECT pg_advisory_xact_lock(hashtext(${`baker-save:${me.id}`}))`,
+      // Pantry: fill expiry/quantity gaps, never overwrite mine.
       q`INSERT INTO pantry_items (baker_id, ingredient, expires_on, quantity)
         SELECT ${me.id}, ingredient, expires_on, quantity FROM pantry_items
-        WHERE baker_id = ${other} ON CONFLICT (baker_id, ingredient) DO NOTHING`,
+        WHERE baker_id = ${other}
+        ON CONFLICT (baker_id, ingredient) DO UPDATE SET
+          expires_on = COALESCE(pantry_items.expires_on, EXCLUDED.expires_on),
+          quantity = CASE WHEN COALESCE(pantry_items.quantity, '') = ''
+            THEN EXCLUDED.quantity ELSE pantry_items.quantity END`,
       q`INSERT INTO favorites SELECT ${me.id}, recipe_id FROM favorites
         WHERE baker_id = ${other} ON CONFLICT DO NOTHING`,
+      // Done: keep the earliest date either account recorded.
       q`INSERT INTO bakes_done SELECT ${me.id}, recipe_id, done_at FROM bakes_done
-        WHERE baker_id = ${other} ON CONFLICT DO NOTHING`,
+        WHERE baker_id = ${other}
+        ON CONFLICT (baker_id, recipe_id) DO UPDATE SET
+          done_at = LEAST(bakes_done.done_at, EXCLUDED.done_at)`,
+      // Ratings: fill stars/review/photo gaps from the other side.
       q`INSERT INTO ratings (baker_id, recipe_id, stars, review, photo)
         SELECT ${me.id}, recipe_id, stars, review, photo FROM ratings
-        WHERE baker_id = ${other} ON CONFLICT DO NOTHING`,
+        WHERE baker_id = ${other}
+        ON CONFLICT (baker_id, recipe_id) DO UPDATE SET
+          stars = COALESCE(ratings.stars, EXCLUDED.stars),
+          review = CASE WHEN COALESCE(ratings.review, '') = ''
+            THEN EXCLUDED.review ELSE ratings.review END,
+          photo = COALESCE(ratings.photo, EXCLUDED.photo)`,
       q`INSERT INTO imported_recipes SELECT ${me.id}, recipe_id, recipe
         FROM imported_recipes WHERE baker_id = ${other} ON CONFLICT DO NOTHING`,
       q`INSERT INTO bake_photos (baker_id, recipe_id, url)
@@ -661,9 +710,27 @@ async function handlePost(req: Request) {
         WHERE src.baker_id = ${other} AND NOT EXISTS (
           SELECT 1 FROM bake_photos dst WHERE dst.baker_id = ${me.id}
             AND dst.recipe_id = src.recipe_id AND dst.url = src.url)`,
-      // Server-side merge: bump my sync version in the same
-      // transaction so other tabs/devices merge, never replace.
-      bumpSyncVersionQuery(q, me.id),
+      // Avatar: only when I have none.
+      q`UPDATE bakers SET avatar_url = (SELECT avatar_url FROM bakers
+          WHERE id = ${other})
+        WHERE id = ${me.id} AND avatar_url IS NULL`,
+      // Queue: my other account's submissions/follows become mine,
+      // so pending extractions land in this book and notify me.
+      q`UPDATE extractor_queue SET submitted_by_id = ${me.id},
+          submitted_by_name = ${me.name}
+        WHERE submitted_by_id = ${other}`,
+      q`INSERT INTO extractor_followers (queue_id, baker_id)
+        SELECT queue_id, ${me.id} FROM extractor_followers
+        WHERE baker_id = ${other} ON CONFLICT DO NOTHING`,
+      q`DELETE FROM extractor_followers WHERE baker_id = ${other}`,
+      q`UPDATE push_subscriptions SET baker_id = ${me.id}
+        WHERE baker_id = ${other}`,
+      // Extras + sync bump in the same transaction, so other
+      // tabs/devices merge instead of replacing the merge away.
+      q`INSERT INTO baker_extras (baker_id, data, sync_version)
+        VALUES (${me.id}, ${JSON.stringify(mergedExtras)}::jsonb, ${nextVersion})
+        ON CONFLICT (baker_id) DO UPDATE SET
+          data = EXCLUDED.data, sync_version = EXCLUDED.sync_version`,
     ]);
     const after = await q`SELECT count(*)::int AS n FROM bakes_done WHERE baker_id = ${me.id}`;
     return json({ ok: true, mergedFrom: rows[0].name,

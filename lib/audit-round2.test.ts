@@ -82,8 +82,11 @@ test("client follows state pagination and extractor cursors", () => {
 test("server-side profile changes bump sync versions in-transaction", () => {
   const auth = read("../app/api/auth/route.ts");
   const extractor = read("../app/api/extractor/route.ts");
-  // mergeSnapshot + delete-account affected + merge-account.
-  assert.ok((auth.match(/bumpSyncVersionQuery/g) ?? []).length >= 4);
+  // mergeSnapshot + delete-account affected use the helper;
+  // merge-account writes merged extras at nextVersion in the same
+  // transaction (Jan 2027 complete-merge audit).
+  assert.ok((auth.match(/bumpSyncVersionQuery/g) ?? []).length >= 3);
+  assert.ok(auth.includes("mergedExtras.syncVersion = nextVersion"));
   // Extractor DELETE dependents use the helper; private-copy
   // bumps inside its insert CTE, only when a row actually lands.
   assert.ok((extractor.match(/bumpSyncVersionQuery/g) ?? []).length >= 2);

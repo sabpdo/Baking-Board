@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { dbConfigured, ensureSchema, sql } from "@/lib/db";
+import { bumpSyncVersionQuery, dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { sessionBaker } from "@/lib/auth";
 import type { Profile } from "@/lib/types";
 import { avatarAccepted, MAX_CHUNK_BYTES, photoAccepted, profileCounts, type PhotoItem } from "@/lib/sync";
@@ -255,9 +255,14 @@ async function dbCounts(q: any, bakerId: string) {
 
 /** Photo chunk: appends/replaces only the pieces the slim core
  *  left out. Idempotent (bake photos dedupe on retry) and pinned
- *  to the sync version the core save created, so a stale tab's
- *  chunks can never land on a newer profile. Does not bump the
- *  version: core + chunks are one logical save. */
+ *  to the sync version the previous piece created, so a stale
+ *  tab's chunks can never land on a newer profile. Each chunk
+ *  BUMPS the version and returns it: core + chunks are one logical
+ *  save for the writer, but polling tabs key off sync_version
+ *  (sinceVersion + the summary stamp), and a chunk that did not
+ *  bump was invisible to them — avatar/rating-photo/imported
+ *  replacements that changed no row count never showed up until a
+ *  full reload. The client rebases expectVersion per chunk. */
 async function saveChunk(me: { id: string }, body: any, bytes: number) {
   const items: PhotoItem[] = Array.isArray(body.items) ? body.items.slice(0, 200) : [];
   await ensureSchema();
@@ -320,13 +325,15 @@ async function saveChunk(me: { id: string }, body: any, bytes: number) {
       applied++;
     }
   }
+  const nextVersion = queries.length ? currentVersion + 1 : currentVersion;
   try {
-    if (queries.length) await q.transaction([
+    await q.transaction([
       q`SELECT pg_advisory_xact_lock(hashtext(${`baker-save:${me.id}`}))`,
       // Version re-checked inside the transaction, under the lock:
       // a save that landed after the pre-check aborts this chunk.
       versionGuard(q, me.id, currentVersion),
       ...queries,
+      ...(queries.length ? [bumpSyncVersionQuery(q, me.id)] : []),
     ]);
   } catch (e) {
     if (String(e).includes("sync_conflict"))
@@ -339,11 +346,11 @@ async function saveChunk(me: { id: string }, body: any, bytes: number) {
   const counts = await dbCounts(q, me.id);
   const storedAvatar = (await q`SELECT avatar_url FROM bakers WHERE id = ${me.id}`)[0]?.avatar_url ?? null;
   logSave("profile_chunk_saved", { baker: me.id, bytes, items: items.length,
-    applied, syncVersion: currentVersion, counts,
+    applied, syncVersion: nextVersion, counts,
     photosMigrated: blobified.result.migrated,
     photosFallback: blobified.result.fallback });
   return NextResponse.json({ configured: true, saved: me.id,
-    syncVersion: currentVersion, counts, applied, avatarUrl: storedAvatar,
+    syncVersion: nextVersion, counts, applied, avatarUrl: storedAvatar,
     photoReplacements: blobified.result.replacements,
     photoStorage: blobConfigured() ? "blob" : "data-url-fallback" });
 }

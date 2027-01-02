@@ -3,7 +3,8 @@ import { createHash, randomInt, randomUUID, timingSafeEqual } from "crypto";
 import { bumpSyncVersionQuery, dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { sessionBaker } from "@/lib/auth";
 import { normalizeExtractorRecipe } from "@/lib/extractor-recipe";
-import { canonicalQueueUrl, queueShortcode } from "@/lib/deep-link-queue";
+import { canonicalQueueUrl, queueShortcode, shortcodeLikePattern } from "@/lib/deep-link-queue";
+import { inventedAmounts } from "@/lib/ai-guard";
 import { sendRecipeLoadedPush } from "@/lib/push";
 import { jsonError, readJsonBody, serverError, tooManyRequests } from "@/lib/api-guard";
 import { rateLimit, rateLimitUserAndIp } from "@/lib/rate-limit";
@@ -372,6 +373,13 @@ export async function POST(req: Request) {
     const photoUrl = body.photoUrl ? safeHttpsUrl(body.photoUrl) : null;
     if (body.photoUrl && !photoUrl)
       return jsonError("That photo link does not look like a valid https URL.", 400);
+    // Never silently truncate the source: extraction from a cut
+    // caption invents the missing tail. Reject oversize text so
+    // the baker can paste the recipe part only.
+    if (typeof body.text === "string" && body.text.trim().length > 20000)
+      return jsonError(
+        "That text is too long to queue whole — paste just the recipe part (under 20,000 characters) so nothing is cut off.",
+        400);
     const text = clip(body.text, 20000);
     const notes = clip(body.notes, 1000) ?? "";
     if (!url && !text && !photoUrl)
@@ -385,7 +393,7 @@ export async function POST(req: Request) {
         SELECT id, status, submitted_by_id FROM extractor_queue
         WHERE status IN ('pending','processing','done')
           AND (canonical_url = ${url} OR url = ${url}
-               OR (${shortcode}::text IS NOT NULL AND url LIKE ${`%/${shortcode}/%`}))
+               OR (${shortcode}::text IS NOT NULL AND url LIKE ${shortcodeLikePattern(shortcode)} ESCAPE '\\'))
         ORDER BY CASE status WHEN 'done' THEN 0
           WHEN 'processing' THEN 1 ELSE 2 END, created_at ASC
         LIMIT 5`;
@@ -514,7 +522,8 @@ export async function PATCH(req: Request) {
       ? validateRecipePayload(normalizeExtractorRecipe(validated)) : null;
 
     const before = await q`
-      SELECT status, submitted_by_id, claim_token, result_recipe, attempts
+      SELECT status, submitted_by_id, claim_token, result_recipe, attempts,
+             source_text
       FROM extractor_queue WHERE id = ${id}`;
     if (!before.length) return jsonError("Queue item not found.", 404);
     const current = before[0];
@@ -537,6 +546,27 @@ export async function PATCH(req: Request) {
       const recipe = resultRecipe ?? current.result_recipe;
       if (!recipe || !recipe.title)
         return jsonError("Done items need a resultRecipe with at least a title.", 400);
+      // Never invent amounts/times/temperatures: when the queue
+      // row carries the source text (pasted caption/recipe), every
+      // amount in the finished recipe must appear in it. A
+      // converted or guessed amount is rejected back to the
+      // processor instead of landing in the book as fact.
+      if (resultRecipe && typeof current.source_text === "string"
+          && current.source_text.trim()) {
+        const recipeText = [
+          ...(recipe.ingredients ?? []),
+          ...(recipe.ingredientsDetail ?? []).map(
+            (d: any) => `${d?.amount ?? ""} ${d?.name ?? ""}`),
+          ...(recipe.method ?? []),
+          recipe.timeText ?? "", recipe.yieldText ?? "",
+        ].join("\n");
+        const invented = inventedAmounts(recipeText, current.source_text, "");
+        if (invented.length)
+          return jsonError(
+            `resultRecipe states amounts the source does not: ${invented.slice(0, 8).join(", ")}. `
+            + "Remove or correct them — never invent amounts, times, or temperatures.",
+            422);
+      }
       // Unique recipe ids across the queue: a colliding id gets a
       // fresh one instead of shadowing another finished recipe.
       if (Number.isFinite(recipe.id)) {

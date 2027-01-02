@@ -2,6 +2,7 @@
  *  monolith). No JSX, no component state — guards, formatters,
  *  filters, and text shaping shared by the page's panels. Moved
  *  verbatim; behavior is unchanged. */
+import { cleanCaption as reelCleanCaption } from "@/lib/reel-caption";
 import type { Profile, ProfileDB, Recipe } from "@/lib/types";
 import { cardTime } from "@/lib/recipe-time";
 import { componentOfIngredientLine } from "@/lib/recipe-text";
@@ -184,17 +185,11 @@ export const isInspiration = (r: Recipe) => {
   return d.filter((x) => x.amount).length / d.length < 0.5;
 };
 
-/** Watch caption: one plain line about the bake. Raw AI captions that
- *  describe the creator, stop mid-sentence, or run long are replaced
- *  with a line built from the title. */
+/** Watch caption: one plain line about the bake, or "" — never a
+ *  sentence fabricated from the title (lib/reel-caption.ts). */
 export function cleanCaption(title: string, caption: string | null | undefined): string {
-  const c = String(caption ?? "").replace(/\s+/g, " ").trim();
-  const bad = !c || c.length > 110
-    || /\b(hair|wearing|outfit|dress|shirt|smiling|woman|man|girl|guy|creator|demonstrat\w*|tutorial|step-by-step|short-form|video|hands|kitchen|close-up|on-screen)\b/i.test(c)
-    || !/[.!?]$/.test(c);
-  if (!bad) return plainSummary(c);
-  const t = title.replace(/\s+/g, " ").trim();
-  return t ? `${t.charAt(0).toUpperCase() + t.slice(1)}.` : "";
+  const c = reelCleanCaption(title, caption ?? "");
+  return c ? plainSummary(c) : "";
 }
 
 /* ---------- helpers: difficulty, source, step timers ---------- */

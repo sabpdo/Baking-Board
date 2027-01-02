@@ -1,0 +1,43 @@
+/* Dark mode, split from globals.css (audit Jan 2027 monolith):
+   same warm recipe-card identity on a dark counter. Imported
+   last in app/layout.tsx, preserving the old cascade order. */
+/* ===== dark mode (latest audit 21) =====
+   Same recipe-card identity on a dark counter: warm near-black
+   paper, butter/tomato accents kept, readable contrast. */
+@media (prefers-color-scheme: dark){
+  :root{
+    --cream:#171310; --paper:#221c17; --ink:#f3e9dc; --cocoa:#d8c6b2;
+    --caramel:#e08a5a; --caramel-dark:#eda87c; --butter:#3a2d20;
+    --butter-soft:#2c231b; --berry:#e08a5a; --sage:#a9bd97;
+    --muted:#b8a58f; --line:#4a3a2c; --card-ink:#f3e9dc;
+    --butter-yellow:#f5c518; --butter-pale:#4a3a14; --tomato:#e0523f;
+    --tomato-dark:#c74332; --rust:#eda87c; --rust-soft:#3a2a1e;
+    --shadow:none; --shadow-lift:0 10px 30px -18px rgba(0,0,0,.8);
+    color-scheme:dark;
+  }
+  body{background:var(--cream);color:var(--ink)}
+  .hero{background:var(--cream)}
+  .toolbar{background:rgba(23,19,16,.94)}
+  .card,.sheet,.dialog,.pick-card,.today-card,.cookbook-card,
+  .discover-entry,.queue-item,.pantry-scan,.account-section{
+    background:var(--paper);color:var(--ink)}
+  .card p,.pick-card p{color:var(--cocoa)}
+  .btn{background:var(--paper);color:var(--ink)}
+  .btn:hover{background:var(--butter-yellow);color:#241a12}
+  .btn-primary{background:var(--tomato);color:#fff8ec}
+  .btn-primary:hover{background:var(--tomato-dark);color:#fff8ec}
+  .search{background:var(--paper)}
+  .search input{color:var(--ink)}
+  input,textarea,select{background:var(--paper);color:var(--ink);
+    border-color:var(--line)}
+  input::placeholder,textarea::placeholder{color:var(--muted)}
+  .badge,.badge.versions,.badge.fav-badge,.badge.done-badge,
+  .badge.imported-badge{background:rgba(23,19,16,.92);color:var(--cocoa)}
+  .chip{background:var(--butter-pale);color:var(--ink)}
+  .media-initial{color:#8a755a}
+  .card .media,.card .media.noembed{background:var(--butter-soft)}
+  .timer-long-note{background:var(--rust-soft);color:var(--ink)}
+  .queue-toast{background:var(--paper);color:var(--ink);
+    border:1.5px solid var(--line)}
+  a{color:var(--caramel-dark)}
+}

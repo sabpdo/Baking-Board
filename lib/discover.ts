@@ -2,6 +2,8 @@ import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import seed from "@/lib/discover-seed.json";
 import { decodeEntities } from "@/lib/import-sections";
 import { safeDiscoverMediaUrl } from "@/lib/validate";
+import { cleanCaption, truncateWords } from "@/lib/reel-caption";
+export { cleanCaption, truncateWords } from "@/lib/reel-caption";
 
 export interface DiscoverReel {
   shortcode: string; url: string; embedUrl: string; title: string;
@@ -17,25 +19,12 @@ export const SEED_REELS = seed as DiscoverReel[];
 
 const BAKING = /brookie|cookie|cake|cheesecake|tiramisu|brownie|blondie|croissant|banana bread|tart|muffin|baking|bake|pastry|bread|pavlova|meringue|macaron|scone|crumble|pie\b|frosting|icing|dough|technique|piping|buttercream|batter|macaronage|crumb coat|folding|sourdough/i;
 
-/** One plain line about the bake. Raw AI captions describing the
- *  creator, stopping mid-sentence, or running long become a line
- *  built from the title. */
-export function cleanCaption(title: string, raw: string): string {
-  const c = decodeEntities(raw).replace(/\s+/g, " ").trim();
-  const bad = !c || c.length > 110
-    || /\b(hair|wearing|outfit|dress|shirt|smiling|woman|man|girl|guy|creator|demonstrat\w*|tutorial|step-by-step|short-form|video|hands|kitchen|close-up|on-screen)\b/i.test(c)
-    || !/[.!?]$/.test(c);
-  if (!bad) return c;
-  const t = decodeEntities(title).replace(/\s+/g, " ").trim();
-  return t ? `${t.charAt(0).toUpperCase() + t.slice(1)}.` : "";
-}
-
 export function cleanReel(input: any): DiscoverReel | null {
   const url = typeof input?.url === "string" ? input.url.trim() : "";
   const m = url.match(/^https:\/\/(?:www\.)?instagram\.com\/(?:reel|p)\/([\w-]+)\/?/i);
   if (!m) return null;
   const shortcode = m[1];
-  const title = decodeEntities(String(input.title ?? "")).trim().slice(0, 140);
+  const title = truncateWords(decodeEntities(String(input.title ?? "")), 140);
   const caption = cleanCaption(title, String(input.caption ?? ""));
   if (!BAKING.test(`${title} ${caption} ${input.searchQuery ?? ""}`)) return null;
   // Stored media URLs are allowlisted to Instagram CDNs: a cron
@@ -47,7 +36,7 @@ export function cleanReel(input: any): DiscoverReel | null {
     url: `https://www.instagram.com/reel/${shortcode}/`,
     embedUrl: `https://www.instagram.com/reel/${shortcode}/embed/`,
     title: title || "Baking reel",
-    creator: decodeEntities(String(input.creator ?? "")).trim().slice(0, 80),
+    creator: truncateWords(decodeEntities(String(input.creator ?? "")), 80),
     caption, thumbnailUrl: thumb ?? `https://www.instagram.com/p/${shortcode}/media/?size=l`, videoUrl,
     searchQuery: decodeEntities(String(input.searchQuery ?? "")).trim().slice(0, 120),
     discoveredAt: null,

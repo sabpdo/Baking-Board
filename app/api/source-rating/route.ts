@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { requireSession, tooManyRequests } from "@/lib/api-guard";
 import { rateLimitUserAndIp } from "@/lib/rate-limit";
 import { safeFetch, validatePublicUrl } from "@/lib/ssrf";
+import { findRecipeAggregate } from "@/lib/source-rating";
 
 export const dynamic = "force-dynamic";
 
@@ -15,26 +16,6 @@ export const dynamic = "force-dynamic";
 const cache = new Map<string, { at: number; ttl: number; body: unknown }>();
 const POSITIVE_TTL = 24 * 3600 * 1000;
 const NEGATIVE_TTL = 3600 * 1000;
-
-function findAggregate(node: unknown, depth = 0): { rating: number; reviewCount: number } | null {
-  if (!node || typeof node !== "object" || depth > 6) return null;
-  if (Array.isArray(node)) {
-    for (const item of node) { const hit = findAggregate(item, depth + 1); if (hit) return hit; }
-    return null;
-  }
-  const obj = node as Record<string, unknown>;
-  const agg = obj.aggregateRating as Record<string, unknown> | undefined;
-  if (agg && typeof agg === "object") {
-    const rating = Number(agg.ratingValue);
-    const count = Number(agg.reviewCount ?? agg.ratingCount);
-    if (Number.isFinite(rating) && rating > 0 && rating <= 5 &&
-        Number.isFinite(count) && count > 0) {
-      return { rating: Math.round(rating * 10) / 10, reviewCount: Math.round(count) };
-    }
-  }
-  for (const v of Object.values(obj)) { const hit = findAggregate(v, depth + 1); if (hit) return hit; }
-  return null;
-}
 
 export async function GET(req: Request) {
   const { me, response } = await requireSession(req, "Log in first.");
@@ -66,7 +47,7 @@ export async function GET(req: Request) {
         /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi);
       for (const m of blocks) {
         try {
-          const found = findAggregate(JSON.parse(m[1].trim()));
+          const found = findRecipeAggregate(JSON.parse(m[1].trim()));
           if (found) {
             body = { ...found, source: target.hostname.replace(/^www\./, "") };
             ttl = POSITIVE_TTL;

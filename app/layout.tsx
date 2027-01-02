@@ -1,6 +1,8 @@
 import type { Metadata, Viewport } from "next";
 import { Fraunces, Inter } from "next/font/google";
 import "./globals.css";
+import "./mobile.css";
+import "./dark.css";
 import TimerProvider from "./TimerSystem";
 import { KeepAwakeProvider } from "./keepAwake";
 import ErrorBoundary from "./ErrorBoundary";

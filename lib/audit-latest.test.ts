@@ -175,7 +175,8 @@ test("latest audit source invariants", () => {
       "../app/api/push/route.ts"])
     assert.ok(read(f).includes("csrfOriginOk"), f);
   // 21: dark mode + verify polish + grammar.
-  assert.ok(read("../app/globals.css").includes("prefers-color-scheme: dark"));
+  assert.ok(read("../app/dark.css").includes("prefers-color-scheme: dark"));
+  assert.ok(read("../app/layout.tsx").includes('import "./dark.css"'));
   assert.ok(read("../app/verify-email/page.tsx").includes("reset-page"));
   assert.ok(page.includes('minute${m === 1 ? "" : "s"}'));
   // 22: docs env complete.

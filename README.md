@@ -73,7 +73,7 @@ Live at [baking-inspiration-board.vercel.app](https://baking-inspiration-board.v
 
 ### Accounts
 
-- **Baker accounts**: username and password, with guests free to browse everything; an optional email (set at signup or in settings) also works for login and password resets — reset links are single-use, expire in 60 minutes, and are emailed via Resend when configured
+- **Baker accounts**: username and password, with guests free to browse everything; an optional email (set at signup or in settings) also works for login and password resets — reset links are single-use, expire in 60 minutes, and are emailed via Resend when configured. Usernames may not contain `@` (that is the email field's job); legacy accounts whose username is an email address still log in by it. Merging another account (password-proved) unions everything: pantry, favorites, done dates, ratings, uploads, photos, tools, checked ingredients, reel collections/skips, follows/likes, caption, avatar, extractor queue rows, and push subscriptions
 - **Public cookbook, private pantry**: favorites, uploaded recipes, ratings, reviews, bake photos, caption, and follows are public (that is what Discover cookbooks are); pantry, done dates, checked ingredients, collections, and email are visible only to their owner. The settings screen says this plainly
 - **Claim in place**: existing named profiles are claimed by setting a password, keeping all their data
 
@@ -197,6 +197,8 @@ Baking-Board/
 │   ├── page-helpers.ts   # Pure guards/formatters/filters (split from page)
 │   ├── ui-shared.tsx     # Icons, dialogs, stars, safe image, welcome
 │   ├── discover-panel.tsx # Discover cookbooks panel
+│   ├── watch-panel.tsx   # Watch discovery feed (split from page)
+│   ├── mobile.css / dark.css # Phone layout + dark mode (split from globals.css)
 │   ├── bake-today-panel.tsx # Bake Today panel (POST body, never URL)
 │   ├── search-cookbook.tsx # Global search + print cookbook sheet
 │   ├── recipes/[id]/     # Static server-rendered recipe pages (SEO)
@@ -216,6 +218,9 @@ Baking-Board/
 │   ├── ingredients.ts    # Ingredient parsing and pantry matching
 │   ├── step-ingredients.ts # Per-step ingredient matching
 │   ├── discover.ts       # Discovery reels
+│   ├── reel-caption.ts   # Reel caption/title hygiene (never fabricated)
+│   ├── ai-guard.ts       # Amounts/times/temps must come from the source
+│   ├── source-rating.ts  # Rating only from the page's Recipe node
 │   └── pdf.ts            # Dependency-free cookbook PDF writer
 ├── public/
 │   ├── data-a.json / data-b.json  # Seed recipes and fresh ideas (split payload)
@@ -257,7 +262,7 @@ A pasted link is read for structured recipe data first (JSON-LD, then OpenGraph,
 
 ### Never Invented
 
-The importer transcribes only what the source shows. Missing amounts, times, and temperatures stay blank or are flagged as warnings; review counts are shown only when a source returns them; tools and pans appear only when the source names them. A recipe with a gap is more useful than a recipe with a confident guess.
+The importer transcribes only what the source shows. Missing amounts, times, and temperatures stay blank or are flagged as warnings; review counts are shown only when a source returns them (from its Recipe structured data, never an organization/product rating on the same page); tools and pans appear only when the source names them. The AI assistant, photo import, and extractor completion all run the same amount guard (`lib/ai-guard.ts`): mixed fractions, spelled-out numbers, and °F/°C are compared by value and scale, so a converted or guessed amount is rejected or flagged, never presented as the source's. A recipe with a gap is more useful than a recipe with a confident guess.
 
 ### Cook Mode
 

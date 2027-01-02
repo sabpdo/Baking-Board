@@ -354,10 +354,19 @@ export function toMetricAmount(amount: string): string {
   else if (/\b(?:cups?|tbsp|tablespoons?|tsp|teaspoons?|oz|ounces?|lbs?|pounds?)\b/i.test(main))
     s = s.replace(/\(\s*[\d\s/.¼½¾⅓⅔⅛⅜⅝⅞–—-]+\s*(?:ml|g|kg|l)\s*\)/gi, "")
       .replace(/\s{2,}/g, " ").trim();
+  // Small amounts keep decimals: rounding 1/8 tsp to "1 ml" (from
+  // 0.625) or 1/4 tsp to "1 ml" (from 1.25) is a 25-60% error in
+  // exactly the potent ingredients (salt, soda, spices) where it
+  // matters. Under 10: one decimal (two under 1); 10+: whole.
+  const fmtMetric = (n: number) => {
+    if (n >= 10) return String(Math.round(n));
+    const d = n >= 1 ? Math.round(n * 10) / 10 : Math.round(n * 100) / 100;
+    return String(d);
+  };
   const convert = (factor: number, unit: string) =>
     (_: string, lo: string, hi?: string) => hi
-      ? `${Math.round(val(lo) * factor)}–${Math.round(val(hi) * factor)} ${unit}`
-      : `${Math.round(val(lo) * factor)} ${unit}`;
+      ? `${fmtMetric(val(lo) * factor)}–${fmtMetric(val(hi) * factor)} ${unit}`
+      : `${fmtMetric(val(lo) * factor)} ${unit}`;
   const range = (unitRe: string) => new RegExp(
     `${NUM}(?:\\s*(?:[-–—]|to)\\s*${NUM})?\\s*(?:${unitRe})\\b`, "gi");
   return s

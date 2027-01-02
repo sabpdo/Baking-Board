@@ -28,6 +28,15 @@ export function queueShortcode(raw: string | null | undefined): string | null {
   return u.pathname.match(/^\/(?:reel|reels|p|tv)\/([\w-]+)/i)?.[1] ?? null;
 }
 
+/** LIKE pattern matching a shortcode as a whole URL path segment,
+ *  with LIKE wildcards escaped: shortcodes contain "_", which in
+ *  LIKE matches any single character, so the unescaped pattern
+ *  %/ABC_def/% also matched ABCxdef and falsely deduped a
+ *  different reel. Use with ESCAPE '\\' in SQL. */
+export function shortcodeLikePattern(code: string | null | undefined): string {
+  return `%/${(code ?? "").replace(/[\\%_]/g, (c) => `\\${c}`)}/%`;
+}
+
 /** Canonical form of a queueable URL, or null when it is not a valid
  *  http(s) link. Instagram posts collapse to one URL per shortcode;
  *  other links lose their fragment and tracking parameters but keep

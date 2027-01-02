@@ -4,6 +4,7 @@ import { jsonError, readJsonBody, requireSession, tooManyRequests } from "@/lib/
 import { csrfOriginOk } from "@/lib/csrf";
 import { rateLimit, rateLimitUserAndIp } from "@/lib/rate-limit";
 import { validPhotoDataUrl } from "@/lib/validate";
+import { inventedAmounts } from "@/lib/ai-guard";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
@@ -28,7 +29,10 @@ const PROMPT =
   "These photos show one recipe, in reading order (later photos may continue " +
   "the ingredients or the method). Transcribe it exactly as JSON: " +
   '{"title":string,"summary":string,"ingredients":string[],"method":string[],' +
-  '"timeText":string|null,"yieldText":string|null,"warnings":string[]}. ' +
+  '"timeText":string|null,"yieldText":string|null,"warnings":string[],' +
+  '"amountsSeen":string[]}. amountsSeen lists every amount, time, and ' +
+  "temperature exactly as printed in the photos (for example " +
+  '"1 1/2 cups", "350°F", "25 minutes"), copied verbatim. ' +
   "Rules: copy amounts, units, fractions, temperatures, and times exactly as " +
   "printed; keep each ingredient as one string and each method step as one " +
   "string, in order, joining lines that wrap. Section subheadings " +
@@ -100,7 +104,7 @@ export async function POST(req: Request) {
       signal: AbortSignal.timeout(55_000),
       body: JSON.stringify({
         model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-        max_tokens: 2500, temperature: 0,
+        max_tokens: 6000, temperature: 0,
         response_format: { type: "json_object" },
         messages: [{ role: "user", content: [
           { type: "text", text: PROMPT },
@@ -130,7 +134,32 @@ export async function POST(req: Request) {
     return NextResponse.json({ configured: true,
       error: "Couldn't make sense of that photo. Try a straighter, brighter shot with the whole recipe in frame." },
       { status: 502 });
+  // A truncated model reply must say so, not pass as a complete
+  // recipe with its tail invented or missing.
+  if (d?.choices?.[0]?.finish_reason === "length")
+    return NextResponse.json({ configured: true,
+      error: "That recipe was too long to read in one go — try fewer pages at a time. Your photos are kept." },
+      { status: 502 });
   const recipe = sanitizeExtractedRecipe(parsed);
+  // Amount cross-check: every amount/time/temperature in the
+  // transcribed recipe must be one the model reported seeing
+  // printed (amountsSeen, copied verbatim from the photo).
+  // Anything else is flagged by name in warnings for the baker to
+  // check against the photo before saving — never silently kept.
+  const amountsSeen = Array.isArray((parsed as any)?.amountsSeen)
+    ? (parsed as any).amountsSeen.filter((x: unknown) => typeof x === "string")
+    : null;
+  if (amountsSeen) {
+    const recipeText = [...recipe.ingredients, ...recipe.method,
+      recipe.timeText ?? "", recipe.yieldText ?? ""].join("\n");
+    const unchecked = inventedAmounts(recipeText, amountsSeen.join("\n"), "");
+    if (unchecked.length)
+      recipe.warnings = [...recipe.warnings,
+        `Check these amounts against the photo — they were not in the printed amounts read: ${unchecked.slice(0, 8).join(", ")}.`];
+  } else if (recipe.ingredients.length || recipe.method.length) {
+    recipe.warnings = [...recipe.warnings,
+      "Amounts could not be cross-checked — check every number against the photo."];
+  }
   if (!recipe.title && !recipe.ingredients.length && !recipe.method.length)
     return NextResponse.json({ configured: true,
       error: recipe.warnings[0] ??

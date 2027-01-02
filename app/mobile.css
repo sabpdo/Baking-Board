@@ -1,0 +1,48 @@
+/* Mobile layout fixes (audit Jan 2027): stats that clipped at
+   320-390px, and the Watch feed running under the fixed bottom
+   tab bar. Imported after globals.css so these win the cascade;
+   dark.css is imported after this file. */
+
+/* Recipe stat strip: two columns on phones, cells may shrink and
+   values wrap instead of clipping ("12 to get", long yields).
+   When total time is absent there are three cells; the third
+   spans the row instead of leaving a bordered hole. */
+@media (max-width: 640px) {
+  .stat-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stat-strip > div { min-width: 0; padding: 10px 12px; }
+  .stat-strip dt { font-size: .78rem; letter-spacing: .06em; }
+  .stat-strip dd {
+    font-size: 1.12rem; line-height: 1.2;
+    overflow-wrap: break-word; hyphens: auto;
+  }
+  .stat-strip > div:nth-child(3):last-child { grid-column: 1 / -1; }
+}
+
+/* Account stats: five columns at 320px clipped the labels
+   (UPLOADED / PHOTOS). Three + two rows, labels wrap. */
+@media (max-width: 640px) {
+  .account-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .account-stat { min-width: 0; padding: 10px 8px; }
+  .account-stat:nth-child(4) { border-left: 0; }
+  .account-stat:nth-child(n+4) { border-top: 1px solid var(--line); }
+  .account-stat dt { letter-spacing: .05em; overflow-wrap: break-word; }
+  .account-stat dd { font-size: 1.1rem; }
+  .baker-stats { gap: 14px; }
+  .baker-stats dt { font-size: .78rem; }
+}
+
+/* Watch feed: reserve the fixed tab bar's height (68px + safe
+   area) so the reel's bottom controls (Save/Skip, caption, Open
+   in Instagram) are never under it. The feed height formulas in
+   globals.css sized to the viewport alone. */
+@media (max-width: 760px) {
+  .watch-feed {
+    height: calc(100dvh - 384px - 68px - env(safe-area-inset-bottom));
+    min-height: 300px;
+  }
+  .watch-wrap:has(.collection-bar) .watch-feed {
+    height: calc(100dvh - 494px - 68px - env(safe-area-inset-bottom));
+    min-height: 260px;
+  }
+  .watch-wrap { padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
+}

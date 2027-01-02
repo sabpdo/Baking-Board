@@ -3,7 +3,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { cleanReel, insertReelsQuery } from "@/lib/discover";
 import { cleanIdea, insertIdeasQuery } from "@/lib/fresh-ideas";
-import { canonicalQueueUrl, queueShortcode } from "@/lib/deep-link-queue";
+import { canonicalQueueUrl, queueShortcode, shortcodeLikePattern } from "@/lib/deep-link-queue";
 import { validatePublicUrl } from "@/lib/ssrf";
 import { jsonError, readJsonBody, serverError, tooManyRequests } from "@/lib/api-guard";
 import { rateLimit } from "@/lib/rate-limit";
@@ -140,7 +140,7 @@ export async function POST(req: Request) {
           WHERE status IN ('pending','processing','done')
             AND (canonical_url = ${row.url} OR url = ${row.url}
                  OR (${row.shortcode}::text IS NOT NULL
-                     AND url LIKE ${`%/${row.shortcode}/%`})))
+                     AND url LIKE ${shortcodeLikePattern(row.shortcode)} ESCAPE '\\')))
         ON CONFLICT DO NOTHING
         RETURNING id`);
     const results = queries.length
@@ -154,12 +154,25 @@ export async function POST(req: Request) {
       (n, _row, i) => n + (results[at + i] as unknown[]).length, 0);
     const queueDuplicates = queueIn.length - queueRejected - queued;
 
+    // Every received item is accounted for exactly once:
+    // received = added/queued + duplicates + rejected. Duplicates
+    // split into in-batch repeats and already-stored rows, so the
+    // cron log can tell "seeded the same reel twice today" from
+    // "already in the book" instead of guessing from accepted.
     return NextResponse.json({
       configured: true,
       reels: { received: reelsIn.length, accepted: uniqReels.length,
-        rejected: reelsIn.length - reels.length, added: reelsAdded },
+        rejected: reelsIn.length - reels.length, added: reelsAdded,
+        duplicates: (reels.length - uniqReels.length)
+          + (uniqReels.length - reelsAdded),
+        duplicatesInBatch: reels.length - uniqReels.length,
+        duplicatesExisting: uniqReels.length - reelsAdded },
       ideas: { received: ideasIn.length, accepted: uniqIdeas.length,
-        rejected: ideasIn.length - ideas.length, added: ideasAdded },
+        rejected: ideasIn.length - ideas.length, added: ideasAdded,
+        duplicates: (ideas.length - uniqIdeas.length)
+          + (uniqIdeas.length - ideasAdded),
+        duplicatesInBatch: ideas.length - uniqIdeas.length,
+        duplicatesExisting: uniqIdeas.length - ideasAdded },
       queue: { received: queueIn.length, queued,
         duplicates: queueDuplicates, rejected: queueRejected },
     });
