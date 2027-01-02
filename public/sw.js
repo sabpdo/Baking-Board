@@ -6,9 +6,9 @@
    checks for a new worker on focus, and controllerchange reloads
    it onto the new code instead of running stale count/merge logic
    against fresh API data indefinitely. */
-const CACHE = "baking-hub-v10";
-const SHELL = ["/", "/manifest.webmanifest", "/icon.svg",
-  "/pwa-icon/192", "/pwa-icon/512", "/data-a.json", "/data-b.json"];
+const CACHE = "baking-hub-v11";
+const SHELL = ["/", "/manifest.webmanifest", "/icon.svg?v=2",
+  "/pwa-icon/192?v=2", "/pwa-icon/512?v=2", "/data-a.json", "/data-b.json"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -110,8 +110,8 @@ self.addEventListener("message", (event) => {
   if (data.type === "timer-done") {
     event.waitUntil(self.registration.showNotification(data.title || "Timer done", {
       body: data.body || "Your baking timer finished.",
-      icon: "/pwa-icon/192",
-      badge: "/pwa-icon/192",
+      icon: "/pwa-icon/192?v=2",
+      badge: "/pwa-icon/192?v=2",
       tag: data.tag || "baking-timer",
       renotify: true,
       data: { url: "/" },
@@ -125,8 +125,8 @@ self.addEventListener("push", (event) => {
   try { data = event.data ? event.data.json() : {}; } catch { /* plain text */ }
   event.waitUntil(self.registration.showNotification(data.title || "Timer done", {
     body: data.body || "Your baking timer finished — back to the oven.",
-    icon: "/pwa-icon/192",
-    badge: "/pwa-icon/192",
+    icon: "/pwa-icon/192?v=2",
+    badge: "/pwa-icon/192?v=2",
     tag: data.tag || "baking-timer",
     renotify: true,
     vibrate: [220, 110, 220],

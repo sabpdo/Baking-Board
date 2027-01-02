@@ -26,12 +26,12 @@ export const metadata: Metadata = {
   appleWebApp: { capable: true, title: "Baking Hub", statusBarStyle: "default" },
   icons: {
     icon: [
-      { url: "/favicon.svg", type: "image/svg+xml" },
-      { url: "/favicon-32.png", sizes: "32x32", type: "image/png" },
-      { url: "/pwa-icon/192", sizes: "192x192", type: "image/png" },
-      { url: "/pwa-icon/512", sizes: "512x512", type: "image/png" },
+      { url: "/favicon.svg?v=2", type: "image/svg+xml" },
+      { url: "/favicon-32.png?v=2", sizes: "32x32", type: "image/png" },
+      { url: "/pwa-icon/192?v=2", sizes: "192x192", type: "image/png" },
+      { url: "/pwa-icon/512?v=2", sizes: "512x512", type: "image/png" },
     ],
-    apple: [{ url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
+    apple: [{ url: "/apple-touch-icon.png?v=2", sizes: "180x180", type: "image/png" }],
   },
   description:
     "Sabrina's saved baking recipes — tiramisu, brown butter cookies, cakes and more — with pantry matching, baking mode and a daily bake pick.",

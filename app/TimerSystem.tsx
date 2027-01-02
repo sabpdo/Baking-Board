@@ -87,11 +87,11 @@ function notifyDone(label: string) {
     const body = "Your baking timer finished — back to the oven.";
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.ready
-        .then((reg) => reg.showNotification(title, { body, icon: "/pwa-icon/192",
-          badge: "/pwa-icon/192", tag: `baking-timer-${label}` }))
-        .catch(() => { try { new Notification(title, { body, icon: "/pwa-icon/192" }); } catch { /* in-page only */ } });
+        .then((reg) => reg.showNotification(title, { body, icon: "/pwa-icon/192?v=2",
+          badge: "/pwa-icon/192?v=2", tag: `baking-timer-${label}` }))
+        .catch(() => { try { new Notification(title, { body, icon: "/pwa-icon/192?v=2" }); } catch { /* in-page only */ } });
     } else {
-      new Notification(title, { body, icon: "/pwa-icon/192" });
+      new Notification(title, { body, icon: "/pwa-icon/192?v=2" });
     }
   } catch { /* in-page timer still shows it */ }
 }
