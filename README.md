@@ -156,7 +156,16 @@ Names only — real values live in Vercel, never in this repo or in chat.
 | `EMAIL_FROM` | Reset email sender, e.g. `Baking Hub <hello@yourdomain.com>` (verified domain; defaults to Resend's onboarding sender, which only delivers to the Resend account owner) | With `RESEND_API_KEY` |
 | `APP_URL` | Public origin used in reset links (falls back to Vercel's production URL) | Optional |
 
-`/api/health` reports which optional services are configured, without exposing values.
+`/api/health` reports which optional services are configured, without exposing values:
+`emailConfigured` (reset email; false until `RESEND_API_KEY` is set, and the UI
+labels reset as not set up until then), `aiConfigured` / `ttsConfigured` (false
+until an AI provider key is set; the assistant then answers from the recipe
+only and says so), `claimConfigured`, `pushConfigured`, `extractorConfigured`,
+`blobConfigured`, `databaseConfigured`/`databaseReachable`.
+
+CI: `.github/workflows/ci.yml` (lint + tests + build on push/PR) is in the
+source tree; the GitHub App used for snapshot pushes lacks the workflows
+permission, so that one file needs a manual push by the repo owner.
 
 ---
 
@@ -201,6 +210,10 @@ npm run build      # production build
 npm start          # production server
 npm run typecheck  # TypeScript check
 npm test           # unit tests (ingredients, versions, tools, import checks)
+npm run lint       # typecheck + repo invariants (rate limits, capped bodies, pinned OCR)
+BASE_URL=https://baking-inspiration-board.vercel.app npm run smoke
+                   # guest-state API/e2e smoke: health booleans, import 401,
+                   # CSP/headers, self-hosted OCR asset, robots/sitemap/OG
 ```
 
 ---

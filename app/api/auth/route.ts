@@ -197,6 +197,9 @@ export async function POST(req: Request) {
 async function handlePost(req: Request) {
   if (!dbConfigured())
     return json({ configured: false, error: "Accounts are unavailable right now." }, 503);
+  const preLimit = await rateLimit(req, {
+    bucket: "auth-post:ip", limit: 300, windowSeconds: 3600 });
+  if (preLimit.limited) return tooManyRequests(preLimit);
   // Byte-capped body (claim/register may carry an on-device
   // snapshot with photos, hence the generous but finite cap well
   // under the platform edge limit).

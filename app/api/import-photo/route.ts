@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { MAX_PHOTOS, sanitizeExtractedRecipe } from "@/lib/photo-prep";
 import { jsonError, readJsonBody, requireSession, tooManyRequests } from "@/lib/api-guard";
-import { rateLimitUserAndIp } from "@/lib/rate-limit";
+import { rateLimit, rateLimitUserAndIp } from "@/lib/rate-limit";
 import { validPhotoDataUrl } from "@/lib/validate";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -46,7 +46,16 @@ const PROMPT =
 export async function POST(req: Request) {
   // Paid vision calls require a session + rate limits. Checked
   // before the body is read so anonymous traffic costs nothing.
-  if (process.env.OPENAI_API_KEY) {
+  if (!process.env.OPENAI_API_KEY) {
+    // No vision key: answer before reading a multi-MB photo body,
+    // rate limited per IP. The client falls back to on-device OCR.
+    const limit = await rateLimit(req, {
+      bucket: "import-photo-unconfigured:ip", limit: 120, windowSeconds: 3600 });
+    if (limit.limited) return tooManyRequests(limit);
+    return NextResponse.json({ configured: false,
+      hint: "Photo reading service isn't set up — reading on this device instead." });
+  }
+  {
     const { me, response } = await requireSession(req, "Log in to scan a recipe photo.");
     if (response) return response;
     const limit = await rateLimitUserAndIp(req, {
@@ -80,10 +89,6 @@ export async function POST(req: Request) {
     return NextResponse.json(
       { error: "Those photos are too large together — try fewer pages, or one page at a time." },
       { status: 413 });
-  if (!process.env.OPENAI_API_KEY)
-    return NextResponse.json({ configured: false,
-      hint: "Photo reading service isn't set up — reading on this device instead." });
-
   let r: Response;
   try {
     r = await fetch("https://api.openai.com/v1/chat/completions", {

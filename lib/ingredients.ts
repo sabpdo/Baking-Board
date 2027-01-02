@@ -209,8 +209,11 @@ const PLURALS: Record<string, string> = {
   ounce: "ounces", pound: "pounds", gram: "grams",
   kilogram: "kilograms", liter: "liters", litre: "litres",
   pinch: "pinches", clove: "cloves", can: "cans", stick: "sticks",
+  package: "packages", packet: "packets", box: "boxes", jar: "jars",
+  bottle: "bottles", carton: "cartons", tub: "tubs", bag: "bags",
+  container: "containers", loaf: "loaves",
   egg: "eggs", cookie: "cookies", brownie: "brownies", muffin: "muffins",
-  cupcake: "cupcakes", slice: "slices", serving: "servings", loaf: "loaves",
+  cupcake: "cupcakes", slice: "slices", serving: "servings",
   bun: "buns", roll: "rolls", tart: "tarts", cake: "cakes", pie: "pies",
   bar: "bars", ball: "balls", piece: "pieces", person: "people",
   square: "squares", portion: "portions", round: "rounds",
@@ -230,33 +233,140 @@ function agree(word: string, value: number): string {
 const UNIT_WORDS = Object.keys(PLURALS).concat(Object.values(PLURALS))
   .sort((a, b) => b.length - a.length).join("|");
 
-/** Scale leading numbers/fractions in an amount string, once each:
- *  "½ tsp" x2 -> "1 tsp", x3 -> "1½ tsp"; "1½ cups" x2 -> "3 cups". */
-export function scaleAmount(amount: string | null, factor: number): string {
-  if (!amount) return "";
+export interface ScaledAmount {
+  text: string;
+  /** False when the amount was deliberately left as written. */
+  scaled: boolean;
+  /** Plain reason it was left alone, for the recipe warning note. */
+  warning: string | null;
+}
+
+const CONTAINER = "(?:cans?|packages?|packets?|box(?:es)?|jars?|bottles?|cartons?|tubs?|bags?|containers?)";
+const SIZE_UNIT = "(?:oz|ounces?|g|grams?|kg|ml|l|liters?|litres?|lbs?|pounds?|fl\\.?\\s*oz)";
+/** NUMBER_RE with non-capturing groups, for embedding in larger
+ *  patterns whose own group indices must stay predictable. */
+const NUM_SRC = NUMBER_RE.source.replace(/\((?!\?)/g, "(?:");
+/** Capture groups of a lone number token, for numberValue. */
+function tokenGroups(token: string): (string | undefined)[] {
+  const m = token.trim().match(new RegExp(`^(?:${NUMBER_RE.source})$`));
+  return m ? m.slice(1, 9) : [];
+}
+
+/** Scale an amount without inventing one.
+ *
+ * Package sizes are per package, never totals: "1 (14 oz) can" at 2x
+ * is "2 (14 oz) cans", not "2 (28 oz) cans". Per-piece amounts
+ * ("1 tsp per cookie", "1 tsp each") stay put. Ranges scale at both
+ * ends. Anything with no scalable number ("to taste", "a pinch") or
+ * a bare package size with no count ("8 oz package" — 2x could mean
+ * two packages or one double-size package, and the source does not
+ * say) is left exactly as written and reported via `warning` so the
+ * UI can say plainly that it was not scaled. */
+export function scaleAmountInfo(
+    amount: string | null, factor: number): ScaledAmount {
+  if (!amount) return { text: "", scaled: true, warning: null };
   const cleaned = cleanAmount(amount);
-  if (factor === 1) return cleaned;
-  // Per-piece amounts ("about 1 tsp per cookie") stay put at any scale;
-  // only the batch total / piece count grows.
-  if (/\b(per|each|for each)\s+(cookie|ball|piece|muffin|cupcake|brownie|serving|portion|slice|tart|bun|roll)s?\b/i.test(cleaned))
-    return cleaned;
-  if (cleaned === "a pinch") {
-    // Scaling a pinch: keep it a pinch until it is plainly more.
-    return factor <= 2 ? "a pinch" : `${formatNumber(factor / 16)} tsp`;
+  if (factor === 1) return { text: cleaned, scaled: true, warning: null };
+  if (/\b(?:per|for each|on each|in each|into each|each|apiece)\b/i.test(cleaned)
+      && !new RegExp(`^\\s*(?:${NUM_SRC})\\s+each\\b`, "i").test(cleaned))
+    return { text: cleaned, scaled: false,
+      warning: "per-piece amount, left as written" };
+  if (/^(?:a\s+)?pinch\b/i.test(cleaned) || !new RegExp(NUM_SRC).test(cleaned))
+    return { text: cleaned, scaled: false,
+      warning: "no exact amount to scale, left as written" };
+
+  // "2 x 400 g cans": count scales, package size does not.
+  let m = cleaned.match(new RegExp(
+    `^(\\s*(?:about\\s+)?)(${NUM_SRC})\\s*[x×]\\s*(${NUM_SRC}\\s*${SIZE_UNIT}\\s+${CONTAINER}\\b.*)$`, "i"));
+  if (m) {
+    const value = numberValue(m[2], tokenGroups(m[2])) * factor;
+    return { text: `${m[1]}${formatNumber(value)} x ${m[3]}`,
+      scaled: true, warning: null };
   }
-  // Number plus an optional following unit word, so plurals can agree:
-  // "2 cups" at ½x -> "1 cup", "1 cup" at 2x -> "2 cups".
+  // "1 (14 oz) can" / "1 can (14 oz)" / "2 packages (8 oz each)":
+  // only the leading count scales; the parenthetical size is the
+  // size of one package. A parenthetical conversion with no
+  // container ("1 cup (240 ml)") is a total and scales below.
+  m = cleaned.match(new RegExp(
+    `^(\\s*(?:about\\s+)?)(${NUM_SRC})(\\s*(?:\\([^)]*\\)\\s*)?${CONTAINER}\\b.*)$`, "i"));
+  if (m && /\(/.test(m[3])) {
+    const value = numberValue(m[2], tokenGroups(m[2])) * factor;
+    const rest = m[3].replace(new RegExp(`\\b(${CONTAINER})\\b`, "i"),
+      (w) => agree(w, value));
+    return { text: `${m[1]}${formatNumber(value)}${rest}`,
+      scaled: true, warning: null };
+  }
+  // Bare package size, no count: do not guess a count or a new size.
+  if (new RegExp(`^\\s*(?:${NUM_SRC})\\s*${SIZE_UNIT}\\s+${CONTAINER}\\b`, "i")
+        .test(cleaned))
+    return { text: cleaned, scaled: false,
+      warning: "package size with no count, left as written" };
+
+  // General case: scale each number once, except dimensions,
+  // percentages, temperatures and times, which are not amounts.
   const re = new RegExp(
-    `(?:${NUMBER_RE.source})(\\s+(?:${UNIT_WORDS})\\b)?`, "gi");
-  const scaled = cleaned.replace(re, (m, ...args) => {
-    const groups = args.slice(0, 8) as (string | undefined)[];
-    const unit = args[8] as string | undefined;
-    const value = numberValue(m, groups) * factor;
+    `(?:${NUM_SRC})(\\s+(?:${UNIT_WORDS})\\b)?`, "gi");
+  const scaled = cleaned.replace(re, (match, ...args) => {
+    const unit = args[0] as string | undefined;
+    const offset = args[1] as number;
+    const token = unit ? match.slice(0, match.length - unit.length) : match;
+    const after = cleaned.slice(offset + match.length);
+    if (/^\s*(?:[-–]\s*)?(?:inch(?:es)?|in\.|cm|mm|°|%|degrees?|minutes?|mins?|hours?|hrs?|seconds?|secs?)\b/i
+        .test(after) || /^\s*[-–x×]\s*\d+\s*[-–]?\s*(?:inch|in\.|cm)\b/i.test(after))
+      return match;
+    const value = numberValue(token, tokenGroups(token)) * factor;
     if (!unit) return formatNumber(value);
-    const word = unit.trim();
-    return `${formatNumber(value)} ${agree(word, value)}`;
+    return `${formatNumber(value)} ${agree(unit.trim(), value)}`;
   });
-  return cleanAmount(scaled);
+  return { text: cleanAmount(scaled), scaled: true, warning: null };
+}
+
+/** Scale leading numbers/fractions in an amount string, once each:
+ *  "½ tsp" x2 -> "1 tsp", "1 (14 oz) can" x2 -> "2 (14 oz) cans".
+ *  See scaleAmountInfo for the never-invent rules. */
+export function scaleAmount(amount: string | null, factor: number): string {
+  return scaleAmountInfo(amount, factor).text;
+}
+
+/** US -> metric for display, ranges included: "1–2 cups" ->
+ *  "240–480 ml", "1 to 2 tbsp" -> "15–30 ml". A parenthetical
+ *  equivalent in the other system ("1 cup (240 ml)", "200 g
+ *  (1 cup)") is dropped instead of duplicated. Package sizes
+ *  convert per package ("2 (14 oz) cans" -> "2 (392 g) cans"). */
+export function toMetricAmount(amount: string): string {
+  const FR: Record<string, number> = { "½": .5, "⅓": 1/3, "⅔": 2/3,
+    "¼": .25, "¾": .75, "⅛": .125, "⅜": 3/8, "⅝": 5/8, "⅞": 7/8 };
+  const NUM = "(\\d+\\s*[½⅓⅔¼¾⅛⅜⅝⅞]|\\d+\\s+\\d+/\\d+|\\d+/\\d+|[½⅓⅔¼¾⅛⅜⅝⅞]|[\\d.]+)";
+  const val = (t: string) => {
+    const mix = t.match(/^(\d+)\s*([½⅓⅔¼¾⅛⅜⅝⅞])$/);
+    if (mix) return +mix[1] + FR[mix[2]];
+    const ascii = t.match(/^(?:(\d+)\s+)?(\d+)\/(\d+)$/);
+    if (ascii) return +(ascii[1] ?? 0) + +ascii[2] / +ascii[3];
+    return FR[t] ?? parseFloat(t);
+  };
+  let s = amount;
+  // Drop a parenthetical equivalent when the other system is shown.
+  const parenAt = s.indexOf("(");
+  const main = parenAt >= 0 ? s.slice(0, parenAt) : s;
+  if (/\b(?:ml|g|kg|l)\b/i.test(main))
+    s = s.replace(/\(\s*[\d\s/.¼½¾⅓⅔⅛⅜⅝⅞–—-]+\s*(?:cups?|tbsp|tablespoons?|tsp|teaspoons?|oz|ounces?)\s*\)/gi, "")
+      .replace(/\s{2,}/g, " ").trim();
+  else if (/\b(?:cups?|tbsp|tablespoons?|tsp|teaspoons?|oz|ounces?|lbs?|pounds?)\b/i.test(main))
+    s = s.replace(/\(\s*[\d\s/.¼½¾⅓⅔⅛⅜⅝⅞–—-]+\s*(?:ml|g|kg|l)\s*\)/gi, "")
+      .replace(/\s{2,}/g, " ").trim();
+  const convert = (factor: number, unit: string) =>
+    (_: string, lo: string, hi?: string) => hi
+      ? `${Math.round(val(lo) * factor)}–${Math.round(val(hi) * factor)} ${unit}`
+      : `${Math.round(val(lo) * factor)} ${unit}`;
+  const range = (unitRe: string) => new RegExp(
+    `${NUM}(?:\\s*(?:[-–—]|to)\\s*${NUM})?\\s*(?:${unitRe})\\b`, "gi");
+  return s
+    .replace(range("cups?"), convert(240, "ml"))
+    .replace(range("tbsp|tablespoons?"), convert(15, "ml"))
+    .replace(range("tsp|teaspoons?"), convert(5, "ml"))
+    .replace(range("fl\\.?\\s*oz|fluid\\s+ounces?"), convert(30, "ml"))
+    .replace(range("oz|ounces?"), convert(28, "g"))
+    .replace(range("lbs?|pounds?"), convert(454, "g"));
 }
 
 /** Scale a yield line: "12 cookies" x2 -> "24 cookies",
@@ -285,7 +395,8 @@ const METHOD_UNITS = [
   "teaspoons?", "tablespoons?", "tsp", "tbsp", "cups?", "ounces?", "oz",
   "pounds?", "lbs?", "grams?", "g", "kilograms?", "kg", "milliliters?",
   "ml", "liters?", "litres?", "pinches", "pinch", "cloves?", "cans?",
-  "sticks?", "eggs?",
+  "sticks?", "eggs?", "packages?", "packets?", "box(?:es)?", "jars?",
+  "bottles?", "cartons?", "tubs?", "bags?", "containers?",
   // Piece counts written in the method scale with the batch:
   // "divide into 12 balls", "cut into 16 squares", "roll 24 pieces".
   "balls?", "pieces?", "squares?", "portions?", "rounds?", "disks?",
@@ -299,11 +410,29 @@ const METHOD_UNITS = [
  *  no ingredient unit after the number, so they stay put. */
 export function scaleMethodText(text: string, factor: number): string {
   if (factor === 1) return text;
+  // Package sizes inside steps are per package: "add 1 (14 oz) can"
+  // at 2x is "add 2 (14 oz) cans" — the 14 oz must not scale.
+  // Protect those spans, scale the rest, then restore them.
+  const protectedSpans: string[] = [];
+  const protect = (span: string) => {
+    protectedSpans.push(span);
+    return `\uE000${protectedSpans.length - 1}\uE001`;
+  };
+  let work = text
+    .replace(new RegExp(
+      `(\\(\\s*(?:${NUM_SRC})\\s*${SIZE_UNIT}[^)]*\\))(?=\\s*${CONTAINER}\\b)`, "gi"),
+      (span) => protect(span))
+    .replace(new RegExp(
+      `(${CONTAINER}\\s*)(\\(\\s*(?:${NUM_SRC})\\s*${SIZE_UNIT}[^)]*\\))`, "gi"),
+      (_m, head: string, span: string) => head + protect(span))
+    .replace(new RegExp(
+      `([x×]\\s*(?:${NUM_SRC})\\s*${SIZE_UNIT})(?=\\s+${CONTAINER}\\b)`, "gi"),
+      (span) => protect(span));
   // One pass, ranges included ("1–2 tbsp", "12-14 cookies"), so a
   // range end is never scaled a second time as a lone amount.
   const re = new RegExp(
     `(?:${NUMBER_RE.source})(?:\\s*[-–—]\\s*(?:${NUMBER_RE.source}))?(\\s*(?:${METHOD_UNITS})\\b)`, "gi");
-  return text.replace(re, (m, ...args) => {
+  const scaledWork = work.replace(re, (m, ...args) => {
     const g1 = args.slice(0, 8) as (string | undefined)[];
     const g2 = args.slice(8, 16) as (string | undefined)[];
     const unit = (args[16] as string).trim();
@@ -312,7 +441,7 @@ export function scaleMethodText(text: string, factor: number): string {
     // "1 tsp for each cookie", "2 tbsp on each ball" stay as written.
     // Batch piece counts ("divide into 12 balls") still scale, and
     // times/temperatures have no ingredient unit, so they never match.
-    const after = text.slice(offset + m.length, offset + m.length + 40);
+    const after = work.slice(offset + m.length, offset + m.length + 40);
     if (/^[^.,;]{0,30}\b(per|for each|on each|in each|into each|each)\s+(cookie|ball|piece|muffin|cupcake|brownie|serving|portion|slice|tart|bun|roll)s?\b/i.test(after))
       return m;
     const lo = numberValue(m, g1) * factor;
@@ -324,4 +453,6 @@ export function scaleMethodText(text: string, factor: number): string {
       : parseFloat(m.split(/[-–—]/)[1] ?? "")) * factor;
     return `${formatNumber(lo)}–${formatNumber(hi)} ${agree(unit, hi)}`;
   });
+  return scaledWork.replace(/\uE000(\d+)\uE001/g,
+    (_m, i: string) => protectedSpans[Number(i)] ?? _m);
 }
