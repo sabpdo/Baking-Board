@@ -3,6 +3,7 @@ import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { blobConfigured } from "@/lib/photo-storage";
 import { pushConfigured } from "@/lib/push";
 import { rateLimit } from "@/lib/rate-limit";
+import { claimCodeConfigured, claimCodeExpiryMissing } from "@/lib/claim-code";
 export const dynamic = "force-dynamic";
 
 /**
@@ -29,7 +30,21 @@ export async function GET(req: Request) {
     // claim codes) without leaking a secret.
     aiConfigured: Boolean(process.env.OPENAI_API_KEY || process.env.ANTHROPIC_API_KEY),
     ttsConfigured: Boolean(process.env.OPENAI_API_KEY),
-    claimConfigured: Boolean(process.env.BAKING_CLAIM_CODE || process.env.CLAIM_CODE),
+    claimConfigured: claimCodeConfigured(),
+    // True = operator claim code has no expiry recorded; rotate it
+    // and set BAKING_CLAIM_CODE_EXPIRES_AT (see README).
+    claimCodeExpiryMissing: claimCodeExpiryMissing(),
+    // Plain-language blockers, so "not configured" is never a
+    // mystery and never dressed up as working.
+    blockers: [
+      ...(process.env.RESEND_API_KEY ? []
+        : ["Password reset email is off: RESEND_API_KEY is not set on the server."]),
+      ...(process.env.OPENAI_API_KEY || process.env.ANTHROPIC_API_KEY ? []
+        : ["AI assistant is off: no OPENAI_API_KEY or ANTHROPIC_API_KEY is set; local recipe mode answers instead."]),
+      ...(claimCodeExpiryMissing()
+        ? ["Claim code has no expiry set: set BAKING_CLAIM_CODE_EXPIRES_AT and rotate it."]
+        : []),
+    ],
   };
   let queue: Record<string, unknown> = {};
   if (flags.databaseConfigured) {

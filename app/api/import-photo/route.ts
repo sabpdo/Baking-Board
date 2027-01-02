@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { MAX_PHOTOS, sanitizeExtractedRecipe } from "@/lib/photo-prep";
 import { jsonError, readJsonBody, requireSession, tooManyRequests } from "@/lib/api-guard";
+import { csrfOriginOk } from "@/lib/csrf";
 import { rateLimit, rateLimitUserAndIp } from "@/lib/rate-limit";
 import { validPhotoDataUrl } from "@/lib/validate";
 export const dynamic = "force-dynamic";
@@ -44,6 +45,8 @@ const PROMPT =
   'If no recipe is visible, return {"title":""} with a warning saying so.';
 
 export async function POST(req: Request) {
+  if (!csrfOriginOk(req))
+    return jsonError("That request did not come from Baking Hub.", 403);
   // Paid vision calls require a session + rate limits. Checked
   // before the body is read so anonymous traffic costs nothing.
   if (!process.env.OPENAI_API_KEY) {

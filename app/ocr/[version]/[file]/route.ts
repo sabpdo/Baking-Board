@@ -9,11 +9,15 @@ import path from "node:path";
  * origin out of the locked node_modules copies (traced into this
  * function via outputFileTracingIncludes in next.config.ts), with
  * an allowlist of filenames: this route can never become a file
- * browser. The English language DATA (not code) still comes from
- * the version-pinned jsDelivr path set in app/page.tsx.
+ * browser. The English language data is self-hosted too, from the
+ * exact-pinned @tesseract.js-data/eng package (4.0.0_best_int):
+ * no CDN code or data at runtime, and the dead 5MB eng.traineddata
+ * that used to sit unserved in the repo root is gone.
  */
 
 const FILES: Record<string, string> = {
+  "eng.traineddata.gz":
+    "node_modules/@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz",
   "worker.min.js": "node_modules/tesseract.js/dist/worker.min.js",
   "tesseract-core.wasm.js":
     "node_modules/tesseract.js-core/tesseract-core.wasm.js",
@@ -38,7 +42,8 @@ export async function GET(_req: Request,
     const body = await readFile(path.join(process.cwd(), rel));
     return new Response(body, {
       headers: {
-        "content-type": "text/javascript; charset=utf-8",
+        "content-type": file.endsWith(".gz")
+          ? "application/gzip" : "text/javascript; charset=utf-8",
         // Version is in the URL: immutable for a year.
         "cache-control": "public, max-age=31536000, immutable",
         "x-content-type-options": "nosniff",

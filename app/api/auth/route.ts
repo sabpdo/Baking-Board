@@ -18,11 +18,12 @@ import {
   validPhotoDataUrl, validateRecipePayload,
 } from "@/lib/validate";
 import { deleteUnreferencedBlobs } from "@/lib/photo-storage";
-import { timingSafeEqual } from "node:crypto";
 import { createHash } from "node:crypto";
 import type { Profile } from "@/lib/types";
 import { decodeEntitiesDeep } from "@/lib/import-sections";
 import { repairProfile } from "@/lib/sanitize";
+import { claimCodeValid } from "@/lib/claim-code";
+import { csrfOriginOk } from "@/lib/csrf";
 
 export const dynamic = "force-dynamic";
 
@@ -78,26 +79,11 @@ const json = (body: unknown, status = 200, cookie?: string) => {
 };
 
 /** Claiming an existing unclaimed profile is frozen unless the
- *  caller presents a claim code: either the operator-set
- *  BAKING_CLAIM_CODE (shared with the profile's real owner out of
- *  band) or a per-profile code whose hash is on the baker row.
- *  Without this, anyone who knew a username could take the account
- *  over by being first to set a password. */
-function claimCodeValid(given: unknown, rowHash: string | null): boolean {
-  if (typeof given !== "string" || !given.trim()) return false;
-  const code = given.trim();
-  const envCode = process.env.BAKING_CLAIM_CODE || process.env.CLAIM_CODE;
-  if (envCode) {
-    const a = Buffer.from(code), b = Buffer.from(envCode);
-    if (a.length === b.length && timingSafeEqual(a, b)) return true;
-  }
-  if (rowHash) {
-    const digest = createHash("sha256").update(code).digest("hex");
-    const a = Buffer.from(digest), b = Buffer.from(rowHash);
-    if (a.length === b.length && timingSafeEqual(a, b)) return true;
-  }
-  return false;
-}
+ *  caller presents a claim code (lib/claim-code: operator code with
+ *  expiry + rotation window, or a per-profile hashed code with its
+ *  own expiry). Without this, anyone who knew a username could take
+ *  the account over by being first to set a password. A successful
+ *  claim clears the per-profile code so it cannot be replayed. */
 
 /** Send (or label unavailable) an email-verification link. */
 async function startEmailVerification(req: Request, bakerId: string,
@@ -195,6 +181,8 @@ export async function POST(req: Request) {
 }
 
 async function handlePost(req: Request) {
+  if (!csrfOriginOk(req))
+    return json({ error: "That request did not come from Baking Hub." }, 403);
   if (!dbConfigured())
     return json({ configured: false, error: "Accounts are unavailable right now." }, 503);
   const preLimit = await rateLimit(req, {
@@ -250,17 +238,22 @@ async function handlePost(req: Request) {
       if (taken.length) return cannotUse();
     }
     let bakerId: string; let name: string;
+    // Register / device-only claim create the row already claimed
+    // (password + email in the same insert, under name+email locks)
+    // so a race loser leaves no orphan unclaimed account behind and
+    // a taken email cannot 500 after the password landed.
+    let alreadyClaimed = false;
     if (action === "claim") {
       const profileId = clip(body.profileId, 80);
       const claimName = clip(body.username, 60) ?? clip(body.name, 60)
         ?? clip(body.snapshot?.name, 60);
       if (!profileId && !claimName) return json({ error: "Enter your username first." }, 400);
       let rows = claimName
-        ? await q`SELECT id, name, password_hash, claim_code_hash FROM bakers
+        ? await q`SELECT id, name, password_hash, claim_code_hash, claim_code_expires_at, created_at FROM bakers
             WHERE lower(name) = ${claimName.toLowerCase()} ORDER BY created_at LIMIT 1`
         : [];
       if (!rows.length && profileId)
-        rows = await q`SELECT id, name, password_hash, claim_code_hash FROM bakers WHERE id = ${profileId}`;
+        rows = await q`SELECT id, name, password_hash, claim_code_hash, claim_code_expires_at, created_at FROM bakers WHERE id = ${profileId}`;
       if (!rows.length) {
         if (!profileId || !body.snapshot)
           return json({ error: "That profile could not be claimed. Check the "
@@ -275,13 +268,16 @@ async function handlePost(req: Request) {
         bakerId = profileId;
         const created = await q.transaction([
           q`SELECT pg_advisory_xact_lock(hashtext(${`baker-name:${name.toLowerCase()}`}))`,
-          q`INSERT INTO bakers (id, name, emoji)
-            SELECT ${bakerId}, ${name}, ''
+          ...(email ? [q`SELECT pg_advisory_xact_lock(hashtext(${`baker-email:${email}`}))`] : []),
+          q`INSERT INTO bakers (id, name, emoji, password_hash, claimed_at, email)
+            SELECT ${bakerId}, ${name}, '', ${preHash}, now(), ${email}
             WHERE NOT EXISTS (SELECT 1 FROM bakers
-              WHERE lower(name) = ${name.toLowerCase()} OR id = ${bakerId})
+              WHERE lower(name) = ${name.toLowerCase()} OR id = ${bakerId}
+                 OR (${email}::text IS NOT NULL AND lower(email) = ${email}))
             RETURNING id`,
         ]);
-        if (!(created[1] as any[])?.length) return cannotUse();
+        if (!(created[created.length - 1] as any[])?.length) return cannotUse();
+        alreadyClaimed = true;
       } else {
         // One generic reply for already-claimed, wrong/missing claim
         // code, and (above) no such profile with no snapshot: the
@@ -289,7 +285,10 @@ async function handlePost(req: Request) {
         // whether they are claimed. The claim form already shows
         // the code field, so the owner loses no guidance.
         if (rows[0].password_hash
-            || !claimCodeValid(body.claimCode, rows[0].claim_code_hash ?? null))
+            || !claimCodeValid(body.claimCode, {
+              hash: rows[0].claim_code_hash ?? null,
+              expiresAt: rows[0].claim_code_expires_at ?? null,
+              createdAt: rows[0].created_at ?? null }))
           return json({ error: "That profile could not be claimed. Check the "
             + "username and claim code, log in if you already have a "
             + "password, or create a new account instead.",
@@ -306,27 +305,43 @@ async function handlePost(req: Request) {
       // never says whether the existing account is claimed.
       const created = await q.transaction([
         q`SELECT pg_advisory_xact_lock(hashtext(${`baker-name:${name.toLowerCase()}`}))`,
-        q`INSERT INTO bakers (id, name, emoji)
-          SELECT ${bakerId}, ${name}, ''
+        ...(email ? [q`SELECT pg_advisory_xact_lock(hashtext(${`baker-email:${email}`}))`] : []),
+        q`INSERT INTO bakers (id, name, emoji, password_hash, claimed_at, email)
+          SELECT ${bakerId}, ${name}, '', ${preHash}, now(), ${email}
           WHERE NOT EXISTS (SELECT 1 FROM bakers
-            WHERE lower(name) = ${name.toLowerCase()})
+            WHERE lower(name) = ${name.toLowerCase()}
+               OR (${email}::text IS NOT NULL AND lower(email) = ${email}))
           RETURNING id`,
       ]);
-      if (!(created[1] as any[])?.length) return cannotUse();
+      if (!(created[created.length - 1] as any[])?.length) return cannotUse();
+      alreadyClaimed = true;
     }
-    const hash = preHash;
-    // Claim is a one-time, first-come step: the UPDATE only lands while
-    // password_hash is still NULL, so two racing claims cannot both win.
-    const claimed = await q`
-      UPDATE bakers SET password_hash = ${hash}, claimed_at = now()
-      WHERE id = ${bakerId} AND password_hash IS NULL RETURNING id`;
-    if (!claimed.length) return cannotUse();
+    if (!alreadyClaimed) {
+      // Existing-profile claim, one atomic step under the email
+      // lock: password + email land together, only while still
+      // unclaimed, only if the email is not another baker's, and
+      // the per-profile claim code is cleared so it cannot replay.
+      // Two racing claims (or a claim racing a register for the
+      // same email) cannot both win or half-land.
+      const claimedTxn = await q.transaction([
+        ...(email ? [q`SELECT pg_advisory_xact_lock(hashtext(${`baker-email:${email}`}))`] : []),
+        q`UPDATE bakers SET password_hash = ${preHash}, claimed_at = now(),
+             email = COALESCE(${email}, email),
+             email_verified_at = CASE WHEN ${email}::text IS NOT NULL
+               THEN NULL ELSE email_verified_at END,
+             claim_code_hash = NULL, claim_code_expires_at = NULL
+           WHERE id = ${bakerId} AND password_hash IS NULL
+             AND (${email}::text IS NULL OR NOT EXISTS (
+               SELECT 1 FROM bakers other
+               WHERE other.id <> ${bakerId} AND lower(other.email) = ${email}))
+           RETURNING id`,
+      ]);
+      if (!(claimedTxn[claimedTxn.length - 1] as any[])?.length)
+        return cannotUse();
+    }
     let emailVerification: string | undefined;
-    if (email) {
-      await q`UPDATE bakers SET email = ${email}, email_verified_at = NULL
-        WHERE id = ${bakerId}`;
+    if (email)
       emailVerification = await startEmailVerification(req, bakerId, name, email);
-    }
     await mergeSnapshot(bakerId, body.snapshot);
     return json({ ok: true, emailVerification,
       me: { id: bakerId, name, email, emailVerified: false } },
@@ -464,8 +479,17 @@ async function handlePost(req: Request) {
       if (taken.length)
         return json({ error: "That email cannot be used here — try another." }, 409);
     }
-    await q`UPDATE bakers SET email = ${email}, email_verified_at = NULL
-      WHERE id = ${me.id}`;
+    const emailTxn = await q.transaction([
+      ...(email ? [q`SELECT pg_advisory_xact_lock(hashtext(${`baker-email:${email}`}))`] : []),
+      q`UPDATE bakers SET email = ${email}, email_verified_at = NULL
+        WHERE id = ${me.id}
+          AND (${email}::text IS NULL OR NOT EXISTS (
+            SELECT 1 FROM bakers other
+            WHERE other.id <> ${me.id} AND lower(other.email) = ${email}))
+        RETURNING id`,
+    ]);
+    if (!(emailTxn[emailTxn.length - 1] as any[])?.length)
+      return json({ error: "That email cannot be used here — try another." }, 409);
     // Any reset links sent to the old address stop working, and the
     // new address cannot receive resets until it is verified.
     await q`UPDATE password_reset_tokens SET used_at = now()
@@ -485,7 +509,8 @@ async function handlePost(req: Request) {
       message: emailConfigured()
         ? "If an account matches and has an email on file, a reset link is on its way. "
           + `It works once and expires in ${RESET_TOKEN_MINUTES} minutes.`
-        : "Password reset email is not set up yet, so nothing was sent. "
+        : "Password reset email is not set up yet (the Resend email "
+          + "key is missing on the server), so nothing was sent. "
           + "If you can still log in, add an email in settings for next time." });
     const identifier = clip(body.identifier, 254) ?? clip(body.username, 254)
       ?? clip(body.email, 254);

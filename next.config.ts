@@ -41,7 +41,7 @@ const CSP = [
   "img-src 'self' data: blob: https:",
   "media-src 'self' blob: https:",
   "frame-src https://www.instagram.com https://www.tiktok.com https://www.youtube.com https://www.youtube-nocookie.com",
-  "connect-src 'self' https://cdn.jsdelivr.net",
+  "connect-src 'self'",
   "worker-src 'self' blob:",
   "manifest-src 'self'",
   "object-src 'none'",
@@ -71,6 +71,7 @@ const nextConfig: NextConfig = {
     "/ocr/[version]/[file]": [
       "./node_modules/tesseract.js/dist/worker.min.js",
       "./node_modules/tesseract.js-core/*.wasm.js",
+      "./node_modules/@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz",
     ],
   },
   images: {

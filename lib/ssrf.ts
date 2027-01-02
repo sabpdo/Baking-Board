@@ -45,6 +45,8 @@ export function isPrivateIpv4(ip: string): boolean {
   if (a === 169 && b === 254) return true;                    // link-local (cloud metadata)
   if (a === 172 && b >= 16 && b <= 31) return true;           // private
   if (a === 192 && (b === 0 || b === 88 || b === 168)) return true; // IETF special, 6to4 relay, private
+  if (a === 192 && ((b === 31 && p[2] === 196) || (b === 52 && p[2] === 193)
+      || (b === 12 && p[2] === 109) || (b === 175 && p[2] === 48))) return true; // AS112/AMT/direct-delegation specials
   if (a === 198 && (b === 18 || b === 19 || b === 51)) return true; // benchmarking, TEST-NET-2
   if (a === 203 && b === 0) return true;                       // TEST-NET-3
   if (a >= 224) return true;                                  // multicast + reserved + broadcast
@@ -95,16 +97,29 @@ export function isPrivateIpv6(ip: string): boolean {
   if ((a & 0xffc0) === 0xfe80) return true;                   // fe80::/10 link-local
   if ((a & 0xfe00) === 0xfc00) return true;                   // fc00::/7 unique-local
   if ((a & 0xff00) === 0xff00) return true;                   // multicast
-  if (a === 0x0100 && (b & 0xffc0) === 0) return true;        // 100::/64 discard-only (approx /64)
+  if (a === 0x0100 && b === 0 && h[2] === 0 && h[3] === 0) return true; // 100::/64 discard-only
+  // NAT64 embeds an IPv4 address: judge the embedded address, and
+  // never trust the local-use prefix at all.
+  if (a === 0x0064 && b === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0)
+    return isPrivateIpv4(`${h[6] >> 8}.${h[6] & 255}.${h[7] >> 8}.${h[7] & 255}`);
+  if (a === 0x0064 && b === 0xff9b && h[2] === 0x0001) return true; // 64:ff9b:1::/48 local NAT64
+  if (a === 0x2001 && (b & 0xfe00) === 0x0000) return true;   // 2001::/23 IETF special (Teredo, benchmarking, ORCHID, AMT, AS112)
   if (a === 0x2001 && b === 0x0db8) return true;              // documentation
-  if (a === 0x2001 && (b & 0xfff0) === 0x0000) return true;   // 2001::/32 Teredo + special
   if (a === 0x2002) return true;                              // 6to4 (embeds a v4 we cannot trust here)
+  if (a === 0x3fff && (b & 0xf000) === 0) return true;         // 3fff::/20 documentation
+  if (a === 0x5f00) return true;                              // SRv6 SIDs
+  if ((a & 0xffc0) === 0xfec0) return true;                   // fec0::/10 site-local (deprecated)
   if ((a & 0xe000) !== 0x2000) return true;                   // outside global unicast 2000::/3
   return false;
 }
 
 export const isPrivateIp = (ip: string): boolean =>
   isIP(ip) === 4 ? isPrivateIpv4(ip) : isIP(ip) === 6 ? isPrivateIpv6(ip) : true;
+
+/** URL.hostname keeps brackets on IPv6 literals ("[2606::1]");
+ *  DNS, TLS servername and IP checks all need the bare form. */
+export const bareHost = (host: string): string =>
+  host.replace(/^\[|\]$/g, "").split("%")[0];
 
 const BLOCKED_SUFFIX = /\.(local|internal|home\.arpa|lan|intranet|corp|onion)$/i;
 
@@ -122,10 +137,10 @@ export function validatePublicUrl(raw: unknown): URL {
   if (u.username || u.password) throw new SsrfError("URLs with credentials are not allowed.");
   if (u.port && u.port !== "80" && u.port !== "443")
     throw new SsrfError("Only ports 80 and 443 are allowed.");
-  const host = u.hostname.toLowerCase().replace(/\.$/, "");
+  const host = bareHost(u.hostname.toLowerCase()).replace(/\.$/, "");
   if (!host || host === "localhost" || BLOCKED_SUFFIX.test(host))
     throw new SsrfError("That host is not public.");
-  const ipKind = isIP(host.replace(/^\[|\]$/g, ""));
+  const ipKind = isIP(host);
   if (ipKind) {
     if (isPrivateIp(host)) throw new SsrfError("That host is not public.");
   } else {
@@ -134,7 +149,8 @@ export function validatePublicUrl(raw: unknown): URL {
     if (!/^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(host))
       throw new SsrfError("That host is not public.");
   }
-  u.hostname = host;
+  // Keep the URL canonical: brackets go back on IPv6 literals.
+  u.hostname = isIP(host) === 6 ? `[${host}]` : host;
   return u;
 }
 
@@ -148,15 +164,32 @@ const defaultResolver: Resolver = async (host) =>
 
 /** Resolve and require every answer to be a public address. */
 export async function resolvePublic(host: string,
-    resolve: Resolver = defaultResolver): Promise<{ address: string; family: number }[]> {
-  const bare = host.replace(/^\[|\]$/g, "");
+    resolve: Resolver = defaultResolver,
+    deadline = Date.now() + 12_000): Promise<{ address: string; family: number }[]> {
+  const bare = bareHost(host);
   if (isIP(bare)) {
     if (isPrivateIp(bare)) throw new SsrfError("That host is not public.");
     return [{ address: bare, family: isIP(bare) }];
   }
   let answers: { address: string; family: number }[];
-  try { answers = await resolve(bare); }
-  catch { throw new SsrfError("That host could not be resolved."); }
+  try {
+    // DNS is inside the caller's deadline: a resolver that hangs
+    // must not hold the request past it (the lookup itself cannot
+    // be cancelled, but we stop waiting for it).
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new SsrfError("Request timed out.");
+    answers = await Promise.race([
+      resolve(bare),
+      new Promise<never>((_res, rej) => {
+        const t = setTimeout(
+          () => rej(new SsrfError("Request timed out.")), remaining);
+        t.unref?.();
+      }),
+    ]);
+  } catch (e) {
+    if (e instanceof SsrfError) throw e;
+    throw new SsrfError("That host could not be resolved.");
+  }
   if (!answers.length || answers.some((a) => isPrivateIp(a.address)))
     throw new SsrfError("That host is not public.");
   return answers;
@@ -184,9 +217,10 @@ function fetchOnce(u: URL, pinned: { address: string; family: number },
     deadline: number): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }> {
   return new Promise((resolvePromise, reject) => {
     const lib = u.protocol === "https:" ? https : http;
+    const host = bareHost(u.hostname);
     const req = lib.request({
       protocol: u.protocol,
-      hostname: u.hostname,
+      hostname: host,
       port: u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80,
       path: u.pathname + u.search,
       method: "GET",
@@ -198,9 +232,14 @@ function fetchOnce(u: URL, pinned: { address: string; family: number },
       },
       // Pin the connection to the validated address; TLS still
       // verifies against the original hostname via servername.
-      lookup: ((_host: string, _o: unknown, cb: (e: Error | null, a: string, f: number) => void) =>
-        cb(null, pinned.address, pinned.family)) as never,
-      servername: u.protocol === "https:" && !isIP(u.hostname) ? u.hostname : undefined,
+      // Node may ask for all addresses (Happy Eyeballs); answer in
+      // the shape it asked for, always the one validated address.
+      lookup: ((_host: string, o: { all?: boolean } | undefined,
+          cb: (e: Error | null, a: unknown, f?: number) => void) =>
+        o?.all
+          ? cb(null, [{ address: pinned.address, family: pinned.family }])
+          : cb(null, pinned.address, pinned.family)) as never,
+      servername: u.protocol === "https:" && !isIP(host) ? host : undefined,
       timeout: Math.max(1, deadline - Date.now()),
     }, (res) => {
       const chunks: Buffer[] = [];
@@ -221,6 +260,14 @@ function fetchOnce(u: URL, pinned: { address: string; family: number },
     });
     req.on("timeout", () => req.destroy(new SsrfError("Request timed out.")));
     req.on("error", reject);
+    // Overall deadline, not just socket inactivity: a slow-drip
+    // response that keeps resetting the socket timeout still dies
+    // at the deadline.
+    const killer = setTimeout(
+      () => req.destroy(new SsrfError("Request timed out.")),
+      Math.max(1, deadline - Date.now()));
+    killer.unref?.();
+    req.on("close", () => clearTimeout(killer));
     req.end();
   });
 }
@@ -240,7 +287,7 @@ export async function safeFetch(raw: unknown,
   let current = validatePublicUrl(raw);
   for (let hop = 0; hop <= maxRedirects; hop++) {
     if (Date.now() >= deadline) throw new SsrfError("Request timed out.");
-    const answers = await resolvePublic(current.hostname, options.resolve);
+    const answers = await resolvePublic(current.hostname, options.resolve, deadline);
     const res = await fetchOnce(current, answers[0],
       { ...options, timeoutMs, maxBytes }, deadline);
     const location = res.headers.location;

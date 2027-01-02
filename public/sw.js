@@ -6,7 +6,7 @@
    checks for a new worker on focus, and controllerchange reloads
    it onto the new code instead of running stale count/merge logic
    against fresh API data indefinitely. */
-const CACHE = "baking-hub-v9";
+const CACHE = "baking-hub-v10";
 const SHELL = ["/", "/manifest.webmanifest", "/icon.svg",
   "/pwa-icon/192", "/pwa-icon/512", "/data-a.json", "/data-b.json"];
 
@@ -32,21 +32,32 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   // Account / queue / search APIs are always live, never cached.
   if (url.pathname.startsWith("/api/")) return;
+  // Token-bearing URLs are never cached, in any form: a reset or
+  // verify link in Cache Storage is a credential at rest, and its
+  // page must never become the offline shell.
+  const sensitive = url.pathname === "/reset-password"
+    || url.pathname === "/verify-email"
+    || [...url.searchParams.keys()].some((k) =>
+      /token|code|password|secret|queue/i.test(k));
+  if (sensitive) return;
 
   if (request.mode === "navigate") {
     // Network first so deploys land immediately; cached shell offline.
     event.respondWith(
       fetch(request)
         .then((res) => {
-          // Never cache an error navigation: a 404/500 shell would
-          // otherwise be served offline as if it were the app.
-          if (res.ok) {
+          // Only the plain home navigation becomes the offline
+          // shell; never an error page, and never another route's
+          // HTML wearing the home URL.
+          if (res.ok && url.pathname === "/" && !url.search) {
             const copy = res.clone();
             caches.open(CACHE).then((cache) => cache.put("/", copy));
           }
           return res;
         })
-        .catch(() => caches.match("/").then((hit) => hit || Response.error())));
+        .catch(() => url.pathname === "/"
+          ? caches.match("/").then((hit) => hit || Response.error())
+          : Response.error()));
     return;
   }
 
@@ -66,7 +77,16 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Static assets: cache first, refresh in background.
+  // Static assets: cache first, refresh in background — an
+  // allowlist only, so arbitrary same-origin GETs (and anything
+  // with a query string) never land in Cache Storage.
+  const cacheable = !url.search && (
+    url.pathname.startsWith("/_next/static/")
+    || url.pathname.startsWith("/pwa-icon/")
+    || url.pathname.startsWith("/ocr/")
+    || ["/icon.svg", "/favicon.svg", "/manifest.webmanifest"]
+      .includes(url.pathname));
+  if (!cacheable) return;
   event.respondWith(
     caches.match(request).then((hit) => {
       const refresh = fetch(request)

@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { jsonError, readJsonBody, requireSession, tooManyRequests } from "@/lib/api-guard";
+import { csrfOriginOk } from "@/lib/csrf";
 import { rateLimitUserAndIp } from "@/lib/rate-limit";
 export const dynamic = "force-dynamic";
 
@@ -10,6 +11,8 @@ export const dynamic = "force-dynamic";
  * the client falls back to its ranked browser voice.
  */
 export async function POST(req: Request) {
+  if (!csrfOriginOk(req))
+    return jsonError("That request did not come from Baking Hub.", 403);
   const key = process.env.OPENAI_API_KEY;
   if (!key) return NextResponse.json({ configured: false }, { status: 501 });
   const { me, response } = await requireSession(req, "Log in to use read-aloud.");

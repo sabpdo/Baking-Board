@@ -4,6 +4,7 @@ import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { MAX_TIMER_FIRE_AHEAD_MS, pushConfigured } from "@/lib/push";
 import { sessionBaker } from "@/lib/auth";
 import { jsonError, readJsonBody, requireSession, serverError, tooManyRequests } from "@/lib/api-guard";
+import { csrfOriginOk } from "@/lib/csrf";
 import { rateLimit, rateLimitUserAndIp } from "@/lib/rate-limit";
 import { clip, safePushEndpoint } from "@/lib/validate";
 
@@ -72,6 +73,8 @@ function kickDispatch(req: Request) {
 }
 
 export async function POST(req: Request) {
+  if (!csrfOriginOk(req))
+    return jsonError("That request did not come from Baking Hub.", 403);
   if (!pushConfigured() || !dbConfigured())
     return jsonError("Push is not set up on the server yet.", 503);
   const { me, response } = await requireSession(req, "Log in to use timer alerts.");

@@ -16,7 +16,7 @@ import { DEFAULT_RATE, loadVoices, pauseSpeaking, previewVoice, resumeSpeaking,
 import { downloadPdf } from "@/lib/pdf";
 import { repairProfile, repairRecipes } from "@/lib/sanitize";
 import ErrorBoundary from "./ErrorBoundary";
-import { cleanIngredient, displayIngredient, missingIngredients, pantryHas, scaleAmount, scaleMethodText, scaleYield } from "@/lib/ingredients";
+import { cleanIngredient, displayIngredient, missingIngredients, pantryHas, scaleAmount, scaleAmountInfo, scaleMethodText, scaleYield, toMetricAmount } from "@/lib/ingredients";
 import { cardTime, durationAdjective } from "@/lib/recipe-time";
 import { ingredientsForSteps } from "@/lib/step-ingredients";
 import { MAX_PHOTOS, REQUEST_BUDGET_CHARS, VISION_STEPS, cleanOcrText,
@@ -86,12 +86,11 @@ const safePhoto = (u: string | null | undefined): string | null => {
  *  a wait, not a failure (429). Server text is only a fallback. */
 /** On-device OCR assets: worker + WASM core are self-hosted from
  *  our origin at the pinned tesseract.js 7.0.0 (app/ocr route) —
- *  no CDN code. Only the English language DATA comes from the
- *  version-pinned jsDelivr path below. */
+ *  no CDN code or data: language data is self-hosted too. */
 const OCR_OPTIONS = {
   workerPath: "/ocr/7.0.0/worker.min.js",
   corePath: "/ocr/7.0.0",
-  langPath: "https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng/4.0.0_best_int",
+  langPath: "/ocr/7.0.0",
   workerBlobURL: false,
 };
 const apiMsg = (status: number, d: any, fallback: string): string =>
@@ -127,11 +126,47 @@ const queueAge = (iso: string | null | undefined): string => {
  *  (bounded) and hand callers one merged payload, same shape as
  *  before — stopping at page one silently dropped every baker
  *  past the first 200, including possibly the logged-in one. */
-async function fetchAllState(): Promise<any> {
+/* Delta polling state: the summary stamp + ETags from the last
+ * full payloads, so the 45s poll (guest or logged in) usually
+ * transfers only the small summary and answers 304/unchanged
+ * instead of re-downloading every profile and finished recipe. */
+let lastStateStamp: string | null = null;
+let lastFullState: any = null;
+let summaryEtag: string | null = null;
+let stateEtag: string | null = null;
+let extractorEtag: string | null = null;
+let discoverEtag: string | null = null;
+
+async function fetchAllState(forceFull = false): Promise<any> {
+  if (!forceFull && lastFullState) {
+    try {
+      const res = await fetch("/api/state?view=summary", {
+        headers: summaryEtag ? { "if-none-match": summaryEtag } : undefined,
+      });
+      if (res.status === 304) return lastFullState;
+      if (res.ok) {
+        summaryEtag = res.headers.get("etag") ?? summaryEtag;
+        const summary = await res.json().catch(() => null);
+        if (summary?.publicStamp
+            && summary.publicStamp === lastStateStamp
+            && (summary.me?.id ?? null) === (lastFullState.me?.id ?? null))
+          return lastFullState;
+        if (summary?.publicStamp) lastStateStamp = summary.publicStamp;
+      }
+    } catch { /* fall through to the full fetch */ }
+  }
   let url = "/api/state";
   let merged: any = null;
   for (let page = 0; page < 25; page++) {
-    const d = await (await fetch(url, { cache: "no-store" })).json().catch(() => null);
+    const res = await fetch(url, {
+      headers: page === 0 && stateEtag && !forceFull
+        ? { "if-none-match": stateEtag } : undefined,
+    }).catch(() => null);
+    if (!res) return merged ?? lastFullState;
+    if (res.status === 304 && page === 0 && lastFullState)
+      return lastFullState;
+    if (page === 0) stateEtag = res.headers.get("etag") ?? stateEtag;
+    const d = await res.json().catch(() => null);
     if (!d) return merged;
     if (!merged) merged = { ...d, profiles: [...(d.profiles ?? [])] };
     else {
@@ -147,6 +182,16 @@ async function fetchAllState(): Promise<any> {
     const cursor = d.nextCursor ?? d.cursor ?? null;
     if (!cursor || d.hasMore === false) break;
     url = `/api/state?cursor=${encodeURIComponent(String(cursor))}`;
+  }
+  if (merged?.configured) {
+    lastFullState = merged;
+    // Learn the stamp for the next poll without blocking on it.
+    fetch("/api/state?view=summary").then(async (res) => {
+      if (!res.ok) return;
+      summaryEtag = res.headers.get("etag") ?? summaryEtag;
+      const summary = await res.json().catch(() => null);
+      if (summary?.publicStamp) lastStateStamp = summary.publicStamp;
+    }).catch(() => {});
   }
   return merged;
 }
@@ -639,16 +684,33 @@ export default function Home() {
     /* Start the account-state request alongside the recipe data instead
        of after it: the merge below is unchanged, only the waterfall goes. */
     const stateP = fetchAllState().catch(() => null);
-    Promise.all(["/data-a.json", "/data-b.json"].map((u) => fetch(u).then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })))
-      .then(([a, b]) => {
-        const d: BoardData = {
-          recipes: repairRecipes([...(a.recipes ?? []), ...(b.recipes ?? [])],
-            { requireId: true, max: 2000 }).recipes,
-          ideas: (Array.isArray(b.ideas) ? b.ideas : []).filter((i: any) =>
+    Promise.all([
+      ...["/data-a.json", "/data-b.json"].map((u) => fetch(u).then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })),
+      // Daily-seeded Fresh Ideas from Neon; failure just means the
+      // static ideas below still show.
+      fetch("/api/ideas").then((r) => r.ok ? r.json() : { ideas: [] }).catch(() => ({ ideas: [] })),
+    ])
+      .then(([a, b, seeded]) => {
+        const cleanIdeas = (list: any) => (Array.isArray(list) ? list : []).filter((i: any) =>
             i && typeof i.title === "string" && Number.isFinite(i.id))
             .map((i: any) => ({ ...i, tags: Array.isArray(i.tags) ? i.tags : [],
               creator: typeof i.creator === "string" ? i.creator : "",
-              summary: typeof i.summary === "string" ? i.summary : "" })),
+              summary: typeof i.summary === "string" ? i.summary : "" }));
+        // Seeded ideas first (newest), static originals after;
+        // dedupe by source URL, then title.
+        const ideaSeen = new Set<string>();
+        const mergedIdeas = [...cleanIdeas(seeded?.ideas), ...cleanIdeas(b.ideas)]
+          .filter((i: any) => {
+            const key = String(i.sourceUrl ?? "").toLowerCase().replace(/\/$/, "")
+              || `title:${i.title.toLowerCase()}`;
+            if (ideaSeen.has(key)) return false;
+            ideaSeen.add(key);
+            return true;
+          });
+        const d: BoardData = {
+          recipes: repairRecipes([...(a.recipes ?? []), ...(b.recipes ?? [])],
+            { requireId: true, max: 2000 }).recipes,
+          ideas: mergedIdeas,
           pantry: Array.isArray(b.pantry)
             ? b.pantry.filter((x: unknown) => typeof x === "string") : [] };
         setData(d);
@@ -709,9 +771,17 @@ export default function Home() {
   // navigation and on a timer too — a long-lived tab used to show
   // yesterday's queue until a manual reload.
   const refreshFeeds = (deferDiscover = false) => {
-    fetch("/api/extractor", { cache: "no-store" }).then(r => r.json())
+    // Delta polling: revalidate with the last ETag; a 304 means the
+    // queue and finished recipes are unchanged, so nothing re-renders.
+    fetch("/api/extractor", {
+      headers: extractorEtag ? { "if-none-match": extractorEtag } : undefined,
+    }).then(async (r) => {
+        if (r.status === 304) return null;
+        extractorEtag = r.headers.get("etag") ?? extractorEtag;
+        return r.json();
+      })
       .then(d => {
-        if (!d.configured) return;
+        if (!d?.configured) return;
         setExtracted(repairRecipes(d.recipes ?? [],
           { requireId: true, keepOwner: true, max: 1000 }).recipes);
         // Pop up once when a recipe I queued finishes loading.
@@ -732,8 +802,14 @@ export default function Home() {
         } catch { /* storage unavailable: grid still updates */ }
       })
       .catch(() => {}).finally(() => setExtractedReady(true));
-    const loadDiscover = () => fetch("/api/discover", { cache: "no-store" }).then(r => r.json())
-      .then(d => { if (d.queue) setQueueStatus(d.queue); }).catch(() => {});
+    const loadDiscover = () => fetch("/api/discover", {
+        headers: discoverEtag ? { "if-none-match": discoverEtag } : undefined,
+      }).then(async (r) => {
+        if (r.status === 304) return null;
+        discoverEtag = r.headers.get("etag") ?? discoverEtag;
+        return r.json();
+      })
+      .then(d => { if (d?.queue) setQueueStatus(d.queue); }).catch(() => {});
     /* On first load the Watch queue map must not compete with the
        recipe data / account state; later refreshes stay immediate. */
     if (deferDiscover) setTimeout(loadDiscover, 1500); else loadDiscover();
@@ -941,7 +1017,7 @@ export default function Home() {
       // with this tab's edits (tombstones respected in mergeProfile),
       // then the effect re-saves the union. The richer tab wins;
       // nothing downgrades to the poorer copy.
-      const s = await fetchAllState();
+      const s = await fetchAllState(true);
       const serverMine = (s.profiles as Profile[] | undefined)?.find((sp) => sp.id === meId);
       if (serverMine) {
         syncedRef.current = JSON.stringify(serverMine);
@@ -1107,16 +1183,32 @@ export default function Home() {
       window.removeEventListener("focus", onVisible);
       document.removeEventListener("visibilitychange", onVisible); };
   }, []);
+  const [updateReady, setUpdateReady] = useState(false);
   // Service worker: offline shell + background timer alerts.
   useEffect(() => {
     if ("serviceWorker" in navigator) {
       // Auto-refresh to new deploys: check for a new worker whenever
       // the tab regains focus, and reload once when it takes over
-      // (not on first install, when there is nothing to replace).
+      // (not on first install, when there is nothing to replace) —
+      // but never over an unsaved draft. A dirty form field, an open
+      // dialog/sheet, or a saved import draft defers the reload to
+      // an "update ready" banner the baker taps when ready.
       const hadController = Boolean(navigator.serviceWorker.controller);
       let reloading = false;
+      const hasUnsavedDraft = () => {
+        try {
+          if (localStorage.getItem("bakingHubImportDraftV1")) return true;
+        } catch { /* storage unavailable */ }
+        if (document.querySelector('[role="dialog"], .sheet')) return true;
+        return [...document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+          "input, textarea")].some((el) =>
+          el.type !== "search" && !el.closest(".search") && el.value.trim()
+          && el.value !== el.defaultValue);
+      };
       navigator.serviceWorker.addEventListener("controllerchange", () => {
-        if (hadController && !reloading) { reloading = true; window.location.reload(); }
+        if (!hadController || reloading) return;
+        if (hasUnsavedDraft()) { setUpdateReady(true); return; }
+        reloading = true; window.location.reload();
       });
       navigator.serviceWorker.register("/sw.js").then((reg) => {
         const check = () => { if (document.visibilityState === "visible") reg.update().catch(() => {}); };
@@ -1353,6 +1445,13 @@ export default function Home() {
     catch { setSplitNoteDismissed(false); }
   }, [splitNoteKey]);
 
+  const updateBannerEl = updateReady && (
+    <div className="queue-toast" role="status">
+      <span>A Baking Hub update is ready. Your draft is kept as it is — reload when you are ready.</span>
+      <button type="button" onClick={() => window.location.reload()}>Reload now</button>
+      <button type="button" aria-label="Dismiss update notice"
+        onClick={() => setUpdateReady(false)}>×</button>
+    </div>);
   const queueToastEl = queueToast && (
     <div className="queue-toast" role={/could not|failed|unavailable|too many|log in to/i.test(queueToast.msg) ? "alert" : "status"}>
       <span>{queueToast.msg}</span>
@@ -1402,6 +1501,7 @@ export default function Home() {
           </div>)}
       </>)}
     </main>
+    {updateBannerEl}
     {queueToastEl}
     {welcomeOpen && <WelcomeScreen onClose={() => closeWelcome()}
       onLogin={() => closeWelcome(() => setSheet("profile"))} />}
@@ -1945,7 +2045,8 @@ export default function Home() {
         onLogin={() => closeWelcome(() => setSheet("profile"))} />}
       {cookbookOpen && <CookbookSheet recipes={recipesOnly} me={me} loggedIn={loggedIn}
         backLabel={`← ${viewLabel}`} onClose={() => setCookbookOpen(false)} />}
-      {queueToastEl}
+      {updateBannerEl}
+    {queueToastEl}
     </>
   );
 }
@@ -3083,14 +3184,16 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
   const load = async (query: string) => {
     const seq = ++loadSeq.current;
     setBusy(true);
-    const params = new URLSearchParams({ q: query, seed });
-    // Interests from her book: favorite categories/tags + pantry staples.
-    params.set("pantry", [...pantry].slice(0, 30).join(","));
-    params.set("favs", me.favs.join(","));
-    if (interests.length) params.set("interests", interests.join(","));
-    // Client cache: yesterday's picks on this device show at once
-    // (and survive a failed refresh) instead of a blank panel.
-    const cacheKey = `bakingHubBakeTodayV1:${params.toString()}`;
+    // Query, pantry and favorites go in the POST body, never the
+    // URL (logs/history/referers) and never in the localStorage key
+    // in plain text — the cache key is a hash of the request.
+    const requestBody = { q: query, seed,
+      pantry: [...pantry].slice(0, 30), favs: me.favs, interests };
+    let hash = 2166136261;
+    for (const c of JSON.stringify(requestBody)) {
+      hash ^= c.charCodeAt(0); hash = Math.imul(hash, 16777619);
+    }
+    const cacheKey = `bakingHubBakeTodayV2:${(hash >>> 0).toString(36)}`;
     try {
       const cached = JSON.parse(localStorage.getItem(cacheKey) ?? "null");
       if (cached?.results?.length && seq === loadSeq.current) {
@@ -3099,7 +3202,9 @@ function BakeTodayPanel({ query, onQuery, me, pantry, loggedIn, recipes, interes
       }
     } catch { /* no cache */ }
     try {
-      const res = await fetch(`/api/bake-today?${params}`, { cache: "no-store" });
+      const res = await fetch("/api/bake-today", { method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(requestBody) });
       const d = await res.json().catch(() => ({}));
       if (seq !== loadSeq.current) return; // stale response, newer search wins
       if (!res.ok) {
@@ -3397,24 +3502,9 @@ function Backdrop({ onClose, children }: { onClose: () => void; children: React.
     onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>{children}</div>;
 }
 
-/** Rough US->metric for amounts that don't already carry metric: cups/tbsp/tsp/oz. */
-function toMetric(amount: string): string {
-  if (/\b(ml|g|kg)\b/i.test(amount)) return amount;
-  const FR: Record<string, number> = { "½": .5, "⅓": 1/3, "⅔": 2/3, "¼": .25, "¾": .75, "⅛": .125, "⅜": 3/8, "⅝": 5/8, "⅞": 7/8 };
-  const NUM = "(\\d+\\s*[½⅓⅔¼¾⅛⅜⅝⅞]|\\d+\\s+\\d+/\\d+|\\d+/\\d+|[½⅓⅔¼¾⅛⅜⅝⅞]|[\\d.]+)";
-  const val = (t: string) => {
-    const mix = t.match(/^(\d+)\s*([½⅓⅔¼¾⅛⅜⅝⅞])$/);
-    if (mix) return +mix[1] + FR[mix[2]];
-    const ascii = t.match(/^(?:(\d+)\s+)?(\d+)\/(\d+)$/);
-    if (ascii) return +(ascii[1] ?? 0) + +ascii[2] / +ascii[3];
-    return FR[t] ?? parseFloat(t);
-  };
-  return amount
-    .replace(new RegExp(`${NUM}\\s*cups?\\b`, "gi"), (_, n) => `${Math.round(val(n) * 240)} ml`)
-    .replace(new RegExp(`${NUM}\\s*(?:tbsp|tablespoons?)\\b`, "gi"), (_, n) => `${Math.round(val(n) * 15)} ml`)
-    .replace(new RegExp(`${NUM}\\s*(?:tsp|teaspoons?)\\b`, "gi"), (_, n) => `${Math.round(val(n) * 5)} ml`)
-    .replace(new RegExp(`${NUM}\\s*oz\\b`, "gi"), (_, n) => `${Math.round(val(n) * 28)} g`);
-}
+/** US->metric display (lib/ingredients: ranges convert at both
+ *  ends, parenthetical equivalents are not duplicated). */
+const toMetric = toMetricAmount;
 
 function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, onRequireLogin, onSwitch, onClose, backLabel, onNotify }: {
   recipe: Recipe; variants: Recipe[]; me: Profile; db: ProfileDB; pantry: Set<string>;
@@ -3629,14 +3719,24 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
     navigator.clipboard?.writeText(lines.join("\n")).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1600); }).catch(() => {});
   };
   const fileToPhoto = (file: File, done: (dataUrl: string) => void) => {
-    const img = new Image(); const url = URL.createObjectURL(file);
-    img.onload = () => {
-      const c = document.createElement("canvas"); const s = Math.min(1, 900 / img.width);
-      c.width = img.width * s; c.height = img.height * s;
-      c.getContext("2d")?.drawImage(img, 0, 0, c.width, c.height);
-      URL.revokeObjectURL(url);
-      done(c.toDataURL("image/jpeg", 0.82));
-    }; img.src = url;
+    // decodePhoto applies EXIF orientation (a sideways phone photo
+    // stays upright) and throws on formats this browser cannot
+    // open (HEIC in Chrome) — say so plainly instead of silence.
+    decodePhoto(file).then((photo) => {
+      try {
+        const c = document.createElement("canvas");
+        const scale = Math.min(1, 900 / Math.max(photo.width, photo.height));
+        c.width = Math.max(1, Math.round(photo.width * scale));
+        c.height = Math.max(1, Math.round(photo.height * scale));
+        const ctx = c.getContext("2d");
+        if (!ctx) throw new Error("canvas unavailable");
+        ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, c.width, c.height);
+        ctx.drawImage(photo.source, 0, 0, c.width, c.height);
+        done(c.toDataURL("image/jpeg", 0.82));
+      } finally { photo.close(); }
+    }).catch(() => onNotify(isHeic(file)
+      ? "This browser can't open HEIC photos. Screenshot it, or export it as JPG, then add that."
+      : "That photo couldn't be opened here. A JPG, PNG, or screenshot works."));
   };
   const addPhoto = (file: File) => fileToPhoto(file, (dataUrl) =>
     updateMe((p) => ({ ...p,
@@ -3760,6 +3860,17 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
             {(isInspiration(r) || isTechnique(r)) ? null : <>
             <span className="scale no-print" role="group" aria-label="Scale recipe">{[0.5, 1, 2, 3].map((s) => (
               <button key={s} className={scale === s ? "on" : ""} onClick={() => setScale(s)}>{s}×</button>))}</span>
+            {scale !== 1 && (() => {
+              const unscaled = detail
+                .map((ing) => ing.amount ? scaleAmountInfo(ing.amount, scale) : null)
+                .filter((x) => x && !x.scaled);
+              return unscaled.length ? (
+                <p className="scale-warning" role="note">
+                  Not scaled at {scale}×: {unscaled.map((x) => x!.text).join(", ")}
+                  {" "}— {unscaled[0]!.warning}. Amounts are never guessed;
+                  check those against the original.
+                </p>) : null;
+            })()}
             <span className="scale no-print" role="group" aria-label="Units">
               <button className={!metric ? "on" : ""} onClick={() => setMetric(false)}>US</button>
               <button className={metric ? "on" : ""} onClick={() => setMetric(true)}>Metric</button>
@@ -3982,7 +4093,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
           onDrop={(e) => { e.preventDefault(); const f = e.dataTransfer.files?.[0];
             if (f) { if (loggedIn) addPhoto(f); else onRequireLogin(); } }}>
           <Icon name="camera" /> Add your bake photo
-          <input type="file" accept="image/*" className="sr-only-file" aria-label="Add your bake photo"
+          <input type="file" accept="image/*,.heic,.heif" className="sr-only-file" aria-label="Add your bake photo"
             onChange={(e) => e.target.files?.[0] && (loggedIn ? addPhoto(e.target.files[0]) : onRequireLogin())} />
         </label>
       </section>
@@ -4009,7 +4120,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                 <div className="draft-photo-actions">
                   <label className="mini-btn upload-label">
                     <Icon name="camera" /> Replace photo
-                    <input type="file" accept="image/*" className="sr-only-file" aria-label="Replace bake photo"
+                    <input type="file" accept="image/*,.heic,.heif" className="sr-only-file" aria-label="Replace bake photo"
                       onChange={(e) => e.target.files?.[0] && fileToPhoto(e.target.files[0], setDraftPhoto)} />
                   </label>
                   <button type="button" className="mini-btn" onClick={() => setDraftPhoto(null)}>Remove</button>
@@ -4021,7 +4132,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                   onDrop={(e) => { e.preventDefault(); const f = e.dataTransfer.files?.[0];
                     if (f) fileToPhoto(f, setDraftPhoto); }}>
                   <Icon name="camera" /> Add your bake photo — or drop one here
-                  <input type="file" accept="image/*" className="sr-only-file" aria-label="Add your bake photo"
+                  <input type="file" accept="image/*,.heic,.heif" className="sr-only-file" aria-label="Add your bake photo"
                     onChange={(e) => e.target.files?.[0] && fileToPhoto(e.target.files[0], setDraftPhoto)} />
                 </label>
                 <label className="field-label">…or link a photo
@@ -4088,7 +4199,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                 <div className="draft-photo-actions">
                   <label className="mini-btn upload-label">
                     <Icon name="camera" /> Replace photo
-                    <input type="file" accept="image/*" className="sr-only-file" aria-label="Replace recipe photo"
+                    <input type="file" accept="image/*,.heic,.heif" className="sr-only-file" aria-label="Replace recipe photo"
                       onChange={(e) => e.target.files?.[0] &&
                         fileToPhoto(e.target.files[0], (u) => setEditDraft((d) => d && { ...d, imageUrl: u }))} />
                   </label>
@@ -4101,7 +4212,7 @@ function RecipeModal({ recipe: r, variants, me, db, pantry, updateMe, loggedIn, 
                 onDrop={(e) => { e.preventDefault(); const f = e.dataTransfer.files?.[0];
                   if (f) fileToPhoto(f, (u) => setEditDraft((d) => d && { ...d, imageUrl: u })); }}>
                 <Icon name="camera" /> Add a photo — or drop one here
-                <input type="file" accept="image/*" className="sr-only-file" aria-label="Add recipe photo"
+                <input type="file" accept="image/*,.heic,.heif" className="sr-only-file" aria-label="Add recipe photo"
                   onChange={(e) => e.target.files?.[0] &&
                     fileToPhoto(e.target.files[0], (u) => setEditDraft((d) => d && { ...d, imageUrl: u }))} />
               </label>)}
@@ -4445,7 +4556,7 @@ function localAnswer(qRaw: string, r: Recipe, step: number): { text: string; act
   if (/\b(repeat|again|what was that)\b/.test(q)) return { text: "", action: "repeat" };
   const timer = q.match(/timer(?: for)?\s*(\d+)\s*(min|hour)/);
   if (timer) { const m = parseInt(timer[1]) * (timer[2] === "hour" ? 60 : 1);
-    return { text: `Timer set for ${m} minutes.`, action: m }; }
+    return { text: `Timer set for ${m} minute${m === 1 ? "" : "s"}.`, action: m }; }
   const detail = r.ingredientsDetail?.length ? r.ingredientsDetail : r.ingredients.map((name) => ({ amount: null, name }));
   if (/ingredient|what do i need|shopping/.test(q))
     return { text: "You'll need: " + detail.map((i) => `${i.amount ?? ""} ${i.name}`).join(", ") + "." };
@@ -4939,16 +5050,22 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
     setStatus("Parsed — check it over, then save.");
   };
   const addPersonalPhoto = (file: File) => {
-    const img = new Image(); const url = URL.createObjectURL(file);
-    img.onload = () => {
-      const c = document.createElement("canvas");
-      const sc = Math.min(1, 900 / img.width);
-      c.width = img.width * sc; c.height = img.height * sc;
-      c.getContext("2d")?.drawImage(img, 0, 0, c.width, c.height);
-      URL.revokeObjectURL(url);
-      setPersonalPhotos((prev) => [...prev, c.toDataURL("image/jpeg", 0.82)].slice(0, 12));
-    };
-    img.src = url;
+    decodePhoto(file).then((photo) => {
+      try {
+        const c = document.createElement("canvas");
+        const sc = Math.min(1, 900 / Math.max(photo.width, photo.height));
+        c.width = Math.max(1, Math.round(photo.width * sc));
+        c.height = Math.max(1, Math.round(photo.height * sc));
+        const ctx = c.getContext("2d");
+        if (!ctx) throw new Error("canvas unavailable");
+        ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, c.width, c.height);
+        ctx.drawImage(photo.source, 0, 0, c.width, c.height);
+        setPersonalPhotos((prev) =>
+          [...prev, c.toDataURL("image/jpeg", 0.82)].slice(0, 12));
+      } finally { photo.close(); }
+    }).catch(() => setStatus(isHeic(file)
+      ? "This browser can't open HEIC photos. Screenshot it, or export it as JPG, then add that."
+      : "That photo couldn't be opened here. A JPG, PNG, or screenshot works."));
   };
   const save = () => {
     if (!draft) return;
@@ -5147,7 +5264,7 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
                 for (const f of Array.from(e.dataTransfer.files ?? []))
                   if (f.type.startsWith("image/")) addPersonalPhoto(f); }}>
               <Icon name="camera" /> Add your photos — or drop them here
-              <input type="file" accept="image/*" multiple className="sr-only-file"
+              <input type="file" accept="image/*,.heic,.heif" multiple className="sr-only-file"
                 aria-label="Add your photos of this bake"
                 onChange={(e) => { for (const f of Array.from(e.target.files ?? []))
                   addPersonalPhoto(f); e.target.value = ""; }} />
@@ -5742,37 +5859,32 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
   // URL on the profile (same storage pattern as bake photos).
   const setProfilePhoto = async (file: File) => {
     try {
-      let bmp: ImageBitmap | HTMLImageElement;
-      try { bmp = await createImageBitmap(file); }
-      catch {
-        const url = URL.createObjectURL(file);
-        try {
-          bmp = await new Promise<HTMLImageElement>((resolve, reject) => {
-            const img = new Image();
-            img.onload = () => resolve(img);
-            img.onerror = reject;
-            img.src = url;
-          });
-        } finally { URL.revokeObjectURL(url); }
-      }
-      const w = bmp instanceof HTMLImageElement ? bmp.naturalWidth : bmp.width;
-      const h = bmp instanceof HTMLImageElement ? bmp.naturalHeight : bmp.height;
-      if (!w || !h) throw new Error("empty image");
-      const side = Math.min(w, h);
-      const canvas = document.createElement("canvas");
-      canvas.width = canvas.height = 512;
-      canvas.getContext("2d")!.drawImage(bmp,
-        (w - side) / 2, (h - side) / 2, side, side, 0, 0, 512, 512);
-      if (bmp instanceof ImageBitmap) bmp.close();
-      // Shrink until safely under the server avatar limit: a noisy
-      // 512px JPEG can exceed it and used to be silently dropped.
-      let quality = 0.85, url = canvas.toDataURL("image/jpeg", quality);
-      while (url.length > 400_000 && quality > 0.4) {
-        quality -= 0.15; url = canvas.toDataURL("image/jpeg", quality);
-      }
-      setAvatar(url);
+      // decodePhoto applies EXIF orientation, so a portrait phone
+      // photo does not land sideways as the avatar.
+      const photo = await decodePhoto(file);
+      try {
+        const { width: w, height: h } = photo;
+        if (!w || !h) throw new Error("empty image");
+        const side = Math.min(w, h);
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 512;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("canvas unavailable");
+        ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, 512, 512);
+        ctx.drawImage(photo.source,
+          (w - side) / 2, (h - side) / 2, side, side, 0, 0, 512, 512);
+        // Shrink until safely under the server avatar limit: a noisy
+        // 512px JPEG can exceed it and used to be silently dropped.
+        let quality = 0.85, url = canvas.toDataURL("image/jpeg", quality);
+        while (url.length > 400_000 && quality > 0.4) {
+          quality -= 0.15; url = canvas.toDataURL("image/jpeg", quality);
+        }
+        setAvatar(url);
+      } finally { photo.close(); }
     } catch {
-      setPhotoStatus("That photo couldn't be read here — try a JPG or PNG screenshot of it.");
+      setPhotoStatus(isHeic(file)
+        ? "This browser can't open HEIC photos. Screenshot it, or export it as JPG, then add that."
+        : "That photo couldn't be read here — try a JPG or PNG screenshot of it.");
     }
   };
   const rated = Object.values(me.ratings).filter((r) => (r.stars ?? 0) > 0);
@@ -5843,7 +5955,7 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
               ? <img src={safePhoto(me.avatarUrl)!} alt="" />
               : me.name.trim().charAt(0).toUpperCase() || "B"}
             <span className="account-avatar-cam" aria-hidden="true"><Icon name="camera" /></span>
-            <input type="file" accept="image/*" className="visually-hidden"
+            <input type="file" accept="image/*,.heic,.heif" className="visually-hidden"
               aria-label="Change profile photo"
               onChange={(e) => { const f = e.target.files?.[0]; e.target.value = "";
                 if (f) void setProfilePhoto(f); }} />
@@ -5916,8 +6028,11 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
               <p className="auth-note">Enter your username or the email on your account.
                 If that account has an email on file, we will send it a link to set a new password.</p>)}
             {mode === "forgot" && emailConfigured === false && (
-              <p className="auth-note">Reset email is not set up yet, so no link can be sent.
-                Accounts with an email on file will be able to reset once it is.</p>)}
+              <p className="auth-note" role="alert">Password reset email is
+                not set up yet — the Resend email key is missing on the
+                server, so no reset link can be sent right now. If you
+                remember your password, log in and add an email in
+                settings for when it is set up.</p>)}
             <label>{mode === "login" || mode === "forgot" ? "Username or email" : "Username"}
               <input type="text" value={username} autoComplete="username" autoCapitalize="none"
                 onChange={(e) => { setUsername(e.target.value); setStatus(""); }}
@@ -5929,12 +6044,15 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                   autoComplete={mode === "login" ? "current-password" : "new-password"}
                   onChange={(e) => { setPassword(e.target.value); setStatus(""); }}
                   placeholder={mode === "login" ? "Your password" : "At least 8 characters"} /></label>)}
-            {mode === "claim" && needsClaimCode && (
+            {mode === "claim" && (
               <label>Claim code
                 <input type="text" value={claimCode} autoComplete="one-time-code"
                   autoCapitalize="none" autoCorrect="off" spellCheck={false}
                   onChange={(e) => { setClaimCode(e.target.value); setStatus(""); }}
-                  placeholder="Code you were given for this account" /></label>)}
+                  placeholder="Code you were given for this account" />
+                <span className="field-hint">Required for an existing
+                  profile. Codes expire — if yours stopped working, ask
+                  for a fresh one.</span></label>)}
             {(mode === "register" || mode === "claim") && (<>
               <label>Password again
                 <input type="password" value={confirm} autoComplete="new-password"
@@ -5951,7 +6069,9 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
               {busy ? "One moment…"
                 : mode === "register" ? "Create my account"
                 : mode === "claim" ? "Set password and log in"
-                : mode === "forgot" ? "Email me a reset link"
+                : mode === "forgot"
+                  ? emailConfigured === false
+                    ? "Reset email not set up yet" : "Email me a reset link"
                 : "Log in"}</button>
           </form>
           {mode === "login" && (
@@ -6251,7 +6371,10 @@ function ProfileSheet({ db, setDb, data, recipes, loggedIn, cloud, meId, onAuth,
                 {accountEmail && !emailInput.trim() ? "Remove email" : "Save email"}</button>
             </form>
             {emailConfigured === false && (
-              <p className="auth-note">Heads up: password-reset email is not set up yet, so a saved email can log in but cannot receive a reset link until then.</p>)}
+              <p className="auth-note">Heads up: password-reset email is not
+                set up yet (the Resend email key is missing on the server),
+                so a saved email can log in but cannot receive a reset
+                link until then.</p>)}
             <h3 className="settings-subhead">Change password</h3>
             <form className="auth-form" onSubmit={async (e) => {
               e.preventDefault();

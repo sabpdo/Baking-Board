@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { cleanReel, insertReels, listReels } from "@/lib/discover";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { sessionBaker } from "@/lib/auth";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { jsonError, readJsonBody, serverError, tooManyRequests } from "@/lib/api-guard";
 import { rateLimit } from "@/lib/rate-limit";
 
@@ -56,11 +56,16 @@ export async function GET(req: Request) {
     // in a short shared cache; a session response carries the
     // baker's own pending/processing map and stays private.
     // Vary: Cookie keeps the variants apart at the CDN.
-    return NextResponse.json({ configured, count: reels.length, reels, queue },
-      { headers: me
-        ? { "Cache-Control": "private, no-cache", Vary: "Cookie" }
-        : { "Cache-Control": "public, s-maxage=60, stale-while-revalidate=120",
-            Vary: "Cookie" } });
+    const payload = { configured, count: reels.length, reels, queue };
+    const etag = `"${createHash("sha256")
+      .update(JSON.stringify(payload)).digest("hex").slice(0, 32)}"`;
+    const headers = me
+      ? { "Cache-Control": "private, no-cache", Vary: "Cookie", ETag: etag }
+      : { "Cache-Control": "public, s-maxage=60, stale-while-revalidate=120",
+          Vary: "Cookie", ETag: etag };
+    if (req.headers.get("if-none-match") === etag)
+      return new NextResponse(null, { status: 304, headers });
+    return NextResponse.json(payload, { headers });
   } catch (e) {
     return serverError("discover_get_failed", e,
       "Discovery is unavailable right now.");

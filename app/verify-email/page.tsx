@@ -14,7 +14,13 @@ export default function VerifyEmail() {
   const [state, setState] = useState<"ready" | "missing" | "busy" | "done" | "failed">("missing");
   const [msg, setMsg] = useState("");
   useEffect(() => {
-    const token = new URLSearchParams(window.location.search).get("token");
+    let token: string | null = null;
+    try {
+      token = sessionStorage.getItem("bakingVerifyToken")
+        ?? new URLSearchParams(window.location.search).get("token");
+    } catch {
+      token = new URLSearchParams(window.location.search).get("token");
+    }
     // Strip the token from the URL before anything else can copy it.
     window.history.replaceState(null, "", window.location.pathname);
     if (token) { tokenRef.current = token; setState("ready"); }
@@ -29,6 +35,7 @@ export default function VerifyEmail() {
       const d = await r.json().catch(() => ({}));
       if (r.ok) {
         tokenRef.current = null;
+        try { sessionStorage.removeItem("bakingVerifyToken"); } catch { /* noop */ }
         setState("done");
         setMsg("Email verified. Password reset links can now be sent to it.");
       } else {
@@ -40,22 +47,21 @@ export default function VerifyEmail() {
       setMsg("Could not reach the server. Check your connection and tap Verify again.");
     }
   };
-  return <main style={{ padding: 32, fontFamily: "system-ui" }}>
-    <h1>Baking Hub</h1>
+  return <main className="reset-page">
+    <p className="eyebrow">Baking Hub</p>
+    <h1>Verify your email</h1>
     {state === "missing" && <p role="status">This link is missing its token. Log in and resend the verification email from your account settings.</p>}
     {state === "ready" && <>
       <p>Tap the button to verify your email for Baking Hub.</p>
       <p><button type="button" onClick={() => void verify()}
-        style={{ font: "inherit", padding: "10px 18px", borderRadius: 999,
-          border: "1px solid #999", cursor: "pointer" }}>
+        className="btn btn-primary">
         Verify my email</button></p>
     </>}
     {state === "busy" && <p role="status">Verifying your email…</p>}
     {(state === "done" || state === "failed") && <p role="status">{msg}</p>}
     {state === "failed" && tokenRef.current && (
       <p><button type="button" onClick={() => void verify()}
-        style={{ font: "inherit", padding: "10px 18px", borderRadius: 999,
-          border: "1px solid #999", cursor: "pointer" }}>
+        className="btn">
         Try again</button></p>)}
-    <p><a href="/">Back to Baking Hub</a></p></main>;
+    <p><a className="btn" href="/">Back to Baking Hub</a></p></main>;
 }

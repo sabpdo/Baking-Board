@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { readBodyCapped, serverError, tooManyRequests } from "@/lib/api-guard";
 import { rateLimit, rateLimitUserAndIp } from "@/lib/rate-limit";
 import { repairProfile, repairRecipes } from "@/lib/sanitize";
+import { csrfOriginOk } from "@/lib/csrf";
 import {
   normalizeStars, ratingWorthStoring, safeHttpsUrl, safeImageUrl,
   validPhotoDataUrl, validateRecipePayload,
@@ -53,6 +54,56 @@ export async function GET(req: Request) {
         return NextResponse.json({ configured: true, me, unchanged: true,
           syncVersion: current, profiles: [] },
           { headers: { "Cache-Control": "private, no-cache", Vary: "Cookie" } });
+    }
+    // Summary view (payload split): slim profiles + a public stamp
+    // covering every public row count/version, so guests (and clean
+    // logged-in tabs) poll this small payload and only fetch the
+    // full profiles when the stamp moves.
+    if (params.get("view") === "summary") {
+      const [bakers, stampRows, ownRows] = await Promise.all([
+        q`SELECT b.id, b.name, b.emoji, b.avatar_url,
+             e.data->>'caption' AS caption,
+             e.data->'followingCookbooks' AS following
+           FROM bakers b LEFT JOIN baker_extras e ON e.baker_id = b.id
+           ORDER BY b.created_at LIMIT ${profileLimit} OFFSET ${profileOffset}`,
+        q`SELECT
+            (SELECT count(*) FROM bakers)::int AS bakers,
+            (SELECT COALESCE(sum(sync_version),0) FROM baker_extras)::bigint AS versions,
+            (SELECT count(*) FROM favorites)::int AS favs,
+            (SELECT count(*) FROM ratings)::int AS ratings,
+            (SELECT count(*) FROM bake_photos)::int AS photos,
+            (SELECT count(*) FROM imported_recipes)::int AS imported,
+            (SELECT COALESCE(max(id),0) FROM bake_photos)::bigint AS photo_max`,
+        me ? q`SELECT sync_version FROM baker_extras WHERE baker_id = ${me.id}`
+           : Promise.resolve([]),
+      ]);
+      const stamp = createHash("sha256")
+        .update(JSON.stringify(stampRows[0] ?? {})).digest("hex").slice(0, 24);
+      const profiles = (bakers as any[]).map((b) => ({
+        id: b.id, name: b.name, emoji: b.emoji ?? "",
+        avatarUrl: safeImageUrl(b.avatar_url), claimed: true,
+        caption: String(b.caption ?? "").slice(0, 160),
+        pantry: [], pantryMeta: {}, favs: [], done: {}, ratings: {},
+        imported: [], photos: {},
+        followingCookbooks: Array.isArray(b.following)
+          ? b.following.filter((x: any) => typeof x === "string").slice(0, 500) : [],
+      }));
+      const body = { configured: true, me, profiles, summary: true,
+        publicStamp: stamp,
+        syncVersion: Number((ownRows as any[])[0]?.sync_version ?? 0),
+        pagination: { profileLimit, profileOffset,
+          returned: profiles.length,
+          nextOffset: profiles.length === profileLimit
+            ? profileOffset + profileLimit : null } };
+      const etag = `"${createHash("sha256")
+        .update(JSON.stringify(body)).digest("hex").slice(0, 32)}"`;
+      const headers = me
+        ? { "Cache-Control": "private, no-cache", Vary: "Cookie", ETag: etag }
+        : { "Cache-Control": "public, s-maxage=30, stale-while-revalidate=60",
+            Vary: "Cookie", ETag: etag };
+      if (req.headers.get("if-none-match") === etag)
+        return new NextResponse(null, { status: 304, headers });
+      return NextResponse.json(body, { headers });
     }
     // Page of bakers first; every subquery below is scoped to this
     // page's ids, so pagination actually bounds the payload work
@@ -298,6 +349,9 @@ async function saveChunk(me: { id: string }, body: any, bytes: number) {
 }
 
 export async function POST(req: Request) {
+  if (!csrfOriginOk(req))
+    return NextResponse.json(
+      { error: "That request did not come from Baking Hub." }, { status: 403 });
   // Cap enforced before/while streaming (content-length + running
   // total), not after buffering the whole save.
   const capped = await readBodyCapped(req, MAX_CHUNK_BYTES + 700_000);
@@ -389,53 +443,151 @@ export async function POST(req: Request) {
     avatar === undefined
       ? q`UPDATE bakers SET emoji = ${bp.emoji ?? ""} WHERE id = ${me.id}`
       : q`UPDATE bakers SET emoji = ${bp.emoji ?? ""}, avatar_url = ${avatar} WHERE id = ${me.id}`,
-    q`DELETE FROM pantry_items WHERE baker_id = ${me.id}`,
-    q`DELETE FROM favorites WHERE baker_id = ${me.id}`,
-    q`DELETE FROM bakes_done WHERE baker_id = ${me.id}`,
-    q`DELETE FROM ratings WHERE baker_id = ${me.id}`,
-    q`DELETE FROM bake_photos WHERE baker_id = ${me.id}`,
-    q`DELETE FROM imported_recipes WHERE baker_id = ${me.id}`,
   ];
+  // Incremental save: diff desired rows against what is stored and
+  // write only the changes. The old whole-profile save deleted and
+  // reinserted every pantry/fav/done/rating/photo/imported row on
+  // every keystroke-debounced save — O(profile) writes, churned ids,
+  // and a much bigger blast radius if anything mid-save went wrong.
+  // The version guard inside the transaction still aborts the whole
+  // save if another tab landed first, so diffing against this
+  // snapshot is safe.
+  const [exPantry, exFavs, exDone, exRatings, exPhotos, exImported] =
+    await Promise.all([
+      q`SELECT ingredient, expires_on::text AS expires_on, quantity
+        FROM pantry_items WHERE baker_id = ${me.id}`,
+      q`SELECT recipe_id::text AS recipe_id FROM favorites WHERE baker_id = ${me.id}`,
+      q`SELECT recipe_id::text AS recipe_id, done_at::text AS done_at
+        FROM bakes_done WHERE baker_id = ${me.id}`,
+      q`SELECT recipe_id::text AS recipe_id, stars, review, photo
+        FROM ratings WHERE baker_id = ${me.id}`,
+      q`SELECT id, recipe_id::text AS recipe_id, url
+        FROM bake_photos WHERE baker_id = ${me.id} ORDER BY id`,
+      q`SELECT recipe_id::text AS recipe_id, recipe
+        FROM imported_recipes WHERE baker_id = ${me.id}`,
+    ]);
+  const wantPantry = new Map<string, { expires: string | null; quantity: string }>();
   for (const ing of (bp.pantry ?? []).slice(0, 500)) {
     if (typeof ing !== "string" || !ing.trim()) continue;
     const meta = bp.pantryMeta?.[ing.trim().toLowerCase()] ?? {};
-    queries.push(q`INSERT INTO pantry_items (baker_id, ingredient, expires_on, quantity)
-      VALUES (${me.id}, ${ing.trim().slice(0, 120)},
-        ${/^\d{4}-\d{2}-\d{2}$/.test(meta.expires ?? "") ? meta.expires : null},
-        ${(meta.quantity ?? "").slice(0, 60)})
-      ON CONFLICT (baker_id, ingredient) DO NOTHING`);
+    wantPantry.set(ing.trim().slice(0, 120), {
+      expires: /^\d{4}-\d{2}-\d{2}$/.test(meta.expires ?? "") ? meta.expires! : null,
+      quantity: (meta.quantity ?? "").slice(0, 60) });
   }
-  for (const id of (bp.favs ?? []).slice(0, 2000))
-    if (Number.isFinite(id)) queries.push(q`INSERT INTO favorites VALUES (${me.id}, ${Number(id)}) ON CONFLICT DO NOTHING`);
+  const havePantry = new Map((exPantry as any[]).map((r) =>
+    [r.ingredient, { expires: r.expires_on ?? null, quantity: r.quantity ?? "" }]));
+  for (const ing of havePantry.keys())
+    if (!wantPantry.has(ing))
+      queries.push(q`DELETE FROM pantry_items
+        WHERE baker_id = ${me.id} AND ingredient = ${ing}`);
+  for (const [ing, meta] of wantPantry) {
+    const have = havePantry.get(ing);
+    if (!have)
+      queries.push(q`INSERT INTO pantry_items (baker_id, ingredient, expires_on, quantity)
+        VALUES (${me.id}, ${ing}, ${meta.expires}, ${meta.quantity})
+        ON CONFLICT (baker_id, ingredient) DO UPDATE
+          SET expires_on = EXCLUDED.expires_on, quantity = EXCLUDED.quantity`);
+    else if (have.expires !== meta.expires || have.quantity !== meta.quantity)
+      queries.push(q`UPDATE pantry_items
+        SET expires_on = ${meta.expires}, quantity = ${meta.quantity}
+        WHERE baker_id = ${me.id} AND ingredient = ${ing}`);
+  }
+  const wantFavs = new Set((bp.favs ?? []).slice(0, 2000)
+    .filter((id) => Number.isFinite(id)).map(Number));
+  const haveFavs = new Set((exFavs as any[]).map((r) => Number(r.recipe_id)));
+  for (const id of haveFavs)
+    if (!wantFavs.has(id))
+      queries.push(q`DELETE FROM favorites WHERE baker_id = ${me.id} AND recipe_id = ${id}`);
+  for (const id of wantFavs)
+    if (!haveFavs.has(id))
+      queries.push(q`INSERT INTO favorites VALUES (${me.id}, ${id}) ON CONFLICT DO NOTHING`);
+  const wantDone = new Map<number, string>();
   for (const [id, at] of Object.entries(bp.done ?? {}).slice(0, 2000))
     if (/^\d{4}-\d{2}-\d{2}/.test(String(at)))
-      queries.push(q`INSERT INTO bakes_done VALUES (${me.id}, ${Number(id)}, ${String(at).slice(0, 10)}) ON CONFLICT DO NOTHING`);
+      wantDone.set(Number(id), String(at).slice(0, 10));
+  const haveDone = new Map((exDone as any[]).map((r) =>
+    [Number(r.recipe_id), String(r.done_at).slice(0, 10)]));
+  for (const id of haveDone.keys())
+    if (!wantDone.has(id))
+      queries.push(q`DELETE FROM bakes_done WHERE baker_id = ${me.id} AND recipe_id = ${id}`);
+  for (const [id, at] of wantDone)
+    if (!haveDone.has(id))
+      queries.push(q`INSERT INTO bakes_done VALUES (${me.id}, ${id}, ${at}) ON CONFLICT DO NOTHING`);
+    else if (haveDone.get(id) !== at)
+      queries.push(q`UPDATE bakes_done SET done_at = ${at}
+        WHERE baker_id = ${me.id} AND recipe_id = ${id}`);
+  const wantRatings = new Map<number,
+    { stars: number | null; review: string; photo: string | null }>();
   for (const [id, r] of Object.entries(bp.ratings ?? {}).slice(0, 2000)) {
     const stars = r ? normalizeStars(r.stars) : undefined;
     const review = String(r?.review ?? "").slice(0, 4000);
     const photo = r && photoAccepted(me.id, Number(id), r.photo)
       && (validPhotoDataUrl(r.photo) || safeHttpsUrl(r.photo)) ? r.photo : null;
     if (stars !== undefined && ratingWorthStoring(stars, review, photo))
+      wantRatings.set(Number(id), { stars: stars ?? null, review, photo });
+  }
+  const haveRatings = new Map((exRatings as any[]).map((r) =>
+    [Number(r.recipe_id),
+     { stars: r.stars ?? null, review: r.review ?? "", photo: r.photo ?? null }]));
+  for (const id of haveRatings.keys())
+    if (!wantRatings.has(id))
+      queries.push(q`DELETE FROM ratings WHERE baker_id = ${me.id} AND recipe_id = ${id}`);
+  for (const [id, r] of wantRatings) {
+    const have = haveRatings.get(id);
+    if (!have || have.stars !== r.stars || have.review !== r.review
+        || have.photo !== r.photo)
       queries.push(q`INSERT INTO ratings (baker_id, recipe_id, stars, review, photo)
-        VALUES (${me.id}, ${Number(id)}, ${stars}, ${review}, ${photo})
-        ON CONFLICT DO NOTHING`);
+        VALUES (${me.id}, ${id}, ${r.stars}, ${r.review}, ${r.photo})
+        ON CONFLICT (baker_id, recipe_id) DO UPDATE
+          SET stars = EXCLUDED.stars, review = EXCLUDED.review,
+              photo = EXCLUDED.photo`);
   }
   const deletedIds = new Set((Array.isArray(bp.deletedImportedIds)
     ? bp.deletedImportedIds : []).filter((n: any) => Number.isFinite(n)).map(Number));
+  const wantImported = new Map<number, string>();
   for (const r of (bp.imported ?? []).slice(0, 500)) {
     if (!r || !Number.isFinite(r.id) || deletedIds.has(Number(r.id))) continue;
     const validated = validateRecipePayload(decodeEntitiesDeep(r));
     if (!validated) continue;
     validated.id = Math.trunc(r.id);
-    queries.push(q`INSERT INTO imported_recipes VALUES (${me.id}, ${validated.id}, ${JSON.stringify(validated)}::jsonb) ON CONFLICT DO NOTHING`);
+    wantImported.set(validated.id, JSON.stringify(validated));
   }
+  const haveImported = new Map((exImported as any[]).map((r) => {
+    const v = validateRecipePayload(decodeEntitiesDeep(r.recipe));
+    if (v) v.id = Number(r.recipe_id);
+    return [Number(r.recipe_id), v ? JSON.stringify(v) : ""] as const;
+  }));
+  for (const id of haveImported.keys())
+    if (!wantImported.has(id))
+      queries.push(q`DELETE FROM imported_recipes
+        WHERE baker_id = ${me.id} AND recipe_id = ${id}`);
+  for (const [id, json] of wantImported)
+    if (haveImported.get(id) !== json)
+      queries.push(q`INSERT INTO imported_recipes
+        VALUES (${me.id}, ${id}, ${json}::jsonb)
+        ON CONFLICT (baker_id, recipe_id) DO UPDATE SET recipe = EXCLUDED.recipe`);
+  const wantPhotos = new Set<string>();
   for (const [id, urls] of Object.entries(bp.photos ?? {}).slice(0, 500))
     // Deduped: counts ack unique photos, and the deleted floor-plan
     // upload must never be re-saved from a stale on-device copy.
     for (const url of [...new Set(urls ?? [])].slice(0, 20))
       if (photoAccepted(me.id, Number(id), url)
           && (validPhotoDataUrl(url) || safeHttpsUrl(url)))
-        queries.push(q`INSERT INTO bake_photos (baker_id, recipe_id, url) VALUES (${me.id}, ${Number(id)}, ${url})`);
+        wantPhotos.add(`${Number(id)}\n${url}`);
+  const havePhotos = new Set<string>();
+  for (const r of exPhotos as any[]) {
+    const key = `${Number(r.recipe_id)}\n${r.url}`;
+    // Removed or duplicate rows go; kept rows keep their id/order.
+    if (!wantPhotos.has(key) || havePhotos.has(key))
+      queries.push(q`DELETE FROM bake_photos WHERE id = ${r.id}`);
+    else havePhotos.add(key);
+  }
+  for (const key of wantPhotos)
+    if (!havePhotos.has(key)) {
+      const [id, url] = key.split("\n");
+      queries.push(q`INSERT INTO bake_photos (baker_id, recipe_id, url)
+        VALUES (${me.id}, ${Number(id)}, ${url})`);
+    }
   // Deleted-upload tombstones: an older client that does not send the
   // field must not wipe them (its stale copy would resurrect uploads).
   const prevExtras = Array.isArray(bp.deletedImportedIds) ? null : prevRow;

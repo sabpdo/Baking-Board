@@ -5,6 +5,7 @@ import { extractTools } from "@/lib/recipe-tools";
 import { bestSrcsetUrl, parseSrcset, socialPlatform } from "@/lib/import-url";
 import { recipeTimeText } from "@/lib/import-sections";
 import { jsonError, readJsonBody, requireSession, tooManyRequests } from "@/lib/api-guard";
+import { csrfOriginOk } from "@/lib/csrf";
 import { rateLimitUserAndIp } from "@/lib/rate-limit";
 import { safeFetch, SsrfError, validatePublicUrl } from "@/lib/ssrf";
 import { safeHttpsUrl } from "@/lib/validate";
@@ -75,6 +76,8 @@ const asText = (v: any): string[] => !v ? [] : Array.isArray(v) ? v.flatMap(asTe
   : typeof v === "string" ? [v] : asText(v.text ?? v.name ?? v.itemListElement ?? []);
 
 export async function POST(req: Request) {
+  if (!csrfOriginOk(req))
+    return jsonError("That request did not come from Baking Hub.", 403);
   const { me, response } = await requireSession(req, "Log in to import a recipe.");
   if (response) return response;
   const limit = await rateLimitUserAndIp(req, {

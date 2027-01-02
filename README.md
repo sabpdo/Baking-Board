@@ -97,7 +97,7 @@ Live at [baking-inspiration-board.vercel.app](https://baking-inspiration-board.v
 - **Optional AI**: OpenAI (text cleanup, vision photo import, transcription, read-aloud) or Anthropic for text; without a key the app runs in a clearly labeled local recipe mode
 - **Hosting**: Vercel
 
-Seed data lives in `public/data.json` — the original saved recipes and fresh ideas exported from the board this app grew out of. The pre-Next.js vanilla version is preserved in `legacy-vanilla/`.
+Seed data lives in `public/data-a.json` + `public/data-b.json` — the original saved recipes and fresh ideas exported from the board this app grew out of. The pre-Next.js vanilla version is preserved in `legacy-vanilla/`.
 
 ---
 
@@ -144,9 +144,16 @@ Names only — real values live in Vercel, never in this repo or in chat.
 
 | Variable | Description | Required |
 |----------|-------------|----------|
-| `DATABASE_URL` | Neon Postgres connection string | For accounts, pantry, queue |
+| `DATABASE_URL` | Neon Postgres connection string (fallbacks: `POSTGRES_URL`, `DATABASE_URL_UNPOOLED`, `POSTGRES_URL_NON_POOLING`, `POSTGRES_PRISMA_URL`) | For accounts, pantry, queue |
 | `OPENAI_API_KEY` | Text cleanup, vision photo import, transcription, TTS | Optional |
+| `OPENAI_MODEL` | OpenAI model override (default `gpt-4o-mini`) | Optional |
 | `ANTHROPIC_API_KEY` | Alternative text model | Optional |
+| `ANTHROPIC_MODEL` | Anthropic model override | Optional |
+| `BLOB_READ_WRITE_TOKEN` | Vercel Blob storage for bake/profile photos (without it photos fall back to data URLs and the save ack says so) | For photo hosting |
+| `BAKING_CLAIM_CODE` | Operator claim code for claiming an existing unclaimed profile (legacy alias `CLAIM_CODE`) | For profile claiming |
+| `BAKING_CLAIM_CODE_EXPIRES_AT` | ISO date the operator claim code stops working — always set this | With claim code |
+| `BAKING_CLAIM_CODE_PREVIOUS` + `BAKING_CLAIM_CODE_PREVIOUS_EXPIRES_AT` | Previous claim code accepted until its expiry during rotation | Rotation window |
+| `RATE_LIMIT_HMAC_SECRET` | HMAC key for hashed rate-limit keys | Optional |
 | `SPOONACULAR_API_KEY` | Rated recipe results in Bake Today | Optional |
 | `EXTRACTOR_ADMIN_TOKEN` | Authorizes the extractor queue processor | For queue processing |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | Web Push timer alerts | For closed-app alerts |
@@ -160,8 +167,18 @@ Names only — real values live in Vercel, never in this repo or in chat.
 `emailConfigured` (reset email; false until `RESEND_API_KEY` is set, and the UI
 labels reset as not set up until then), `aiConfigured` / `ttsConfigured` (false
 until an AI provider key is set; the assistant then answers from the recipe
-only and says so), `claimConfigured`, `pushConfigured`, `extractorConfigured`,
-`blobConfigured`, `databaseConfigured`/`databaseReachable`.
+only and says so), `claimConfigured`, `claimCodeExpiryMissing`,
+`pushConfigured`, `extractorConfigured`, `blobConfigured`,
+`databaseConfigured`/`databaseReachable`, plus a plain-language `blockers`
+list naming exactly what is off and why (for example the missing Resend key).
+Nothing is dressed up as working when it is not.
+
+Claim-code rotation: set `BAKING_CLAIM_CODE_PREVIOUS` to the old code with a
+near `BAKING_CLAIM_CODE_PREVIOUS_EXPIRES_AT`, set the new
+`BAKING_CLAIM_CODE` + `BAKING_CLAIM_CODE_EXPIRES_AT`, redeploy. Per-profile
+codes are stored as a SHA-256 hash with `claim_code_expires_at` on the baker
+row and are cleared on a successful claim; a hash with no expiry does not
+work.
 
 CI: `.github/workflows/ci.yml` (lint + tests + build on push/PR) is in the
 source tree; the GitHub App used for snapshot pushes lacks the workflows
@@ -193,7 +210,7 @@ Baking-Board/
 │   ├── discover.ts       # Discovery reels
 │   └── pdf.ts            # Dependency-free cookbook PDF writer
 ├── public/
-│   ├── data.json         # Seed recipes and fresh ideas
+│   ├── data-a.json / data-b.json  # Seed recipes and fresh ideas (split payload)
 │   ├── manifest.webmanifest
 │   └── sw.js             # Service worker (offline shell, push)
 ├── scripts/              # Image backfill scripts
@@ -244,7 +261,7 @@ Steps carry their ingredients and their timers with them: durations in the text 
 
 - Passwords are scrypt-hashed with a per-account salt (`lib/auth.ts`, node:crypto) — never plaintext
 - Sessions are random tokens in an httpOnly `baking_session` cookie (SameSite=Lax, Secure in production, 30 days); only the token's SHA-256 hash is stored
-- Existing named profiles are claimed in place: tap your name under Log in, set a password, and the same row keeps its pantry, favorites, done list, ratings, reviews, photos, and imported recipes. Claim is first-come, so claim promptly
+- Existing named profiles are claimed in place with a claim code (the field is always shown in claim mode; codes expire and rotate — see Environment Variables): the same row keeps its pantry, favorites, done list, ratings, reviews, photos, and imported recipes
 - `/api/state` returns private fields only to the logged-in owner, and saves only the caller's own profile; other bakers' private data is never shown in Discover or profiles
 - Extractor submissions require login and are stamped from the session; the queue list shows only your own submissions
 - Login failures are rate limited (per account+IP and per IP, IPs stored hashed)
@@ -260,7 +277,8 @@ Submissions land in the Neon table `extractor_queue` (created by `ensureSchema()
 API (`app/api/extractor/route.ts`):
 
 - `GET /api/extractor` returns configuration, queue items, and finished recipes. Guests see no queue items; logged-in bakers see only their own. With the `x-extractor-token` header set to `EXTRACTOR_ADMIN_TOKEN`, it returns every pending row oldest first (the processor view); a wrong token returns 401
-- `POST /api/extractor` enqueues a submission (login required, http(s) URLs validated, rate limited, pending/processing/done duplicates deduped across URL variants)
+- `POST /api/extractor` enqueues a submission (login required, http(s) URLs validated, rate limited). Dedupe is enforced by a partial unique index on `canonical_url` for pending/processing/done rows: racing submissions of the same link produce one row, and the loser becomes a follower notified when it finishes
+- Poison rows stop: at most 5 processor claims with exponential backoff (10m, 20m, 40m, 80m) between attempts, then `failed` until a baker manually retries from their queue (manual retry resets attempts). The processor runs every 10 minutes
 - Deep link: `/?queue=<encoded reel/recipe URL>&source=sabjen` queues that link once on load when logged in (toast says queued or already queued/in the book, params stripped); guests get the login sheet and it queues right after login. No secret — the session cookie is the only credential
 - `PATCH /api/extractor` updates status and result, token-authorized; without the token configured it returns 503
 
@@ -274,6 +292,8 @@ Component segmentation (reels, TikTok, and blocked links alike): when the source
 
 - Instagram embeds may still require a tap inside Instagram's own player; the UI says so rather than faking playback, and swipes cannot start on the cross-origin player itself
 - Without an AI key there is no fake AI: the app labels itself "Local recipe mode" and answers from recipe data only
+- Without `RESEND_API_KEY` password-reset email cannot be sent; the UI and `/api/health` say so plainly instead of claiming a link is on its way
+- Scaling never invents amounts: package sizes are per package ("1 (14 oz) can" at 2x is "2 (14 oz) cans"), per-piece amounts stay put, ranges scale at both ends, and anything without an exact scalable amount is left as written with a visible "not scaled" note
 - Spoonacular search does not return review counts, so none are shown or invented
 - Closed-app timer alerts need Web Push support; on iOS that means the installed home-screen app (16.4+)
 - Meal planning, cook-together sharing, and grocery delivery handoff are roadmap, not built

@@ -4,7 +4,8 @@ import dataA from "@/public/data-a.json";
 import dataB from "@/public/data-b.json";
 import { decodeEntities, decodeEntitiesDeep } from "@/lib/import-sections";
 import { sessionBaker } from "@/lib/auth";
-import { tooManyRequests } from "@/lib/api-guard";
+import { jsonError, readJsonBody, tooManyRequests } from "@/lib/api-guard";
+import { csrfOriginOk } from "@/lib/csrf";
 import { rateLimit } from "@/lib/rate-limit";
 import { safeHttpsUrl } from "@/lib/validate";
 import { bakeTodayCacheKey, createResultCache } from "@/lib/result-cache";
@@ -14,7 +15,11 @@ export const dynamic = "force-dynamic";
 
 /**
  * Bake Today pipeline — "what do you want to bake?"
- * GET /api/bake-today?q=&interests=tag1,tag2&pantry=flour,eggs&favs=1,2
+ * POST /api/bake-today { q, interests[], pantry[], favs[], seed }
+ * Query, pantry and favorites travel in the POST body, never the
+ * URL: URLs land in logs, history and referers. (GET with the old
+ * query params still answers for compatibility, but the app does
+ * not use it.)
  *
  * Browsing/searching NEVER extracts or adds anything. Extraction happens
  * only when the user clicks "Add recipe", which posts to /api/extractor.
@@ -121,7 +126,44 @@ async function spoonacular(q: string): Promise<{ results: Result[]; status: "off
   } catch { return { results: [], status: "error" }; }
 }
 
+interface BakeTodayParams {
+  q: string; interests: string[]; pantry: string[]; favs: number[];
+  seed: string;
+}
+
+export async function POST(req: Request) {
+  if (!csrfOriginOk(req))
+    return jsonError("That request did not come from Baking Hub.", 403);
+  const body = await readJsonBody(req, 20_000);
+  if (!body) return jsonError("Bad request.", 400);
+  const list = (v: unknown, max: number) => (Array.isArray(v) ? v : [])
+    .filter((x): x is string => typeof x === "string")
+    .map((x) => x.trim().toLowerCase()).filter(Boolean).slice(0, max);
+  return bakeToday(req, {
+    q: typeof body.q === "string" ? body.q.trim().slice(0, 120) : "",
+    interests: list(body.interests, 12),
+    pantry: list(body.pantry, 200),
+    favs: (Array.isArray(body.favs) ? body.favs : [])
+      .map(Number).filter(Boolean).slice(0, 500),
+    seed: typeof body.seed === "string" ? body.seed.slice(0, 40) : "",
+  });
+}
+
 export async function GET(req: Request) {
+  const url = new URL(req.url);
+  return bakeToday(req, {
+    q: (url.searchParams.get("q") ?? "").trim().slice(0, 120),
+    interests: (url.searchParams.get("interests") ?? "").split(",")
+      .map((x) => x.trim().toLowerCase()).filter(Boolean).slice(0, 12),
+    pantry: (url.searchParams.get("pantry") ?? "").slice(0, 2000).split(",")
+      .map((x) => x.trim().toLowerCase()).filter(Boolean).slice(0, 200),
+    favs: (url.searchParams.get("favs") ?? "").slice(0, 4000).split(",")
+      .map(Number).filter(Boolean).slice(0, 500),
+    seed: (url.searchParams.get("seed") ?? "").slice(0, 40),
+  });
+}
+
+async function bakeToday(req: Request, params: BakeTodayParams) {
   // Rate limited per IP (it fans out to external recipe APIs);
   // Spoonacular is paid, so it only runs for a logged-in baker —
   // guests still get saved/reel/TheMealDB picks.
@@ -130,20 +172,18 @@ export async function GET(req: Request) {
   });
   if (limit.limited) return tooManyRequests(limit);
   const me = await sessionBaker(req).catch(() => null);
-  const url = new URL(req.url);
-  const q = (url.searchParams.get("q") ?? "").trim().slice(0, 120);
-  const interests = (url.searchParams.get("interests") ?? "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean).slice(0, 12);
-  const pantry = new Set((url.searchParams.get("pantry") ?? "").slice(0, 2000).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean).slice(0, 200));
-  const favs = new Set((url.searchParams.get("favs") ?? "").slice(0, 4000).split(",").map(Number).filter(Boolean).slice(0, 500));
+  const { q, interests, seed } = params;
+  const pantry = new Set(params.pantry);
+  const favs = new Set(params.favs);
   const qWords = words(q);
   // Rotation seed: client sends the date (daily rotation) and bumps
   // it on Refresh. Without it the same top-scored pick (caramelized
   // banana tiramisu) led every visit, hard refresh included.
-  const seed = (url.searchParams.get("seed") ?? "").slice(0, 40);
   const cacheKey = bakeTodayCacheKey({ q, interests, pantry: [...pantry], favs: [...favs], seed })
     + (me ? ":member" : ":guest");
   const hit = bakeCache.get(cacheKey);
-  if (hit) return NextResponse.json(hit);
+  if (hit) return NextResponse.json(hit,
+    { headers: { "Cache-Control": "private, no-store", Vary: "Cookie" } });
   const jitter = (id: string) => {
     let h = 2166136261;
     for (const c of `${seed}:${id}`) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619); }
@@ -232,5 +272,6 @@ export async function GET(req: Request) {
     results: decodeEntitiesDeep(results), searchLinks,
   };
   bakeCache.set(cacheKey, payload);
-  return NextResponse.json(payload);
+  return NextResponse.json(payload,
+    { headers: { "Cache-Control": "private, no-store", Vary: "Cookie" } });
 }

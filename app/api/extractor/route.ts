@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { randomUUID, timingSafeEqual } from "crypto";
+import { createHash, randomUUID, timingSafeEqual } from "crypto";
 import { bumpSyncVersionQuery, dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { sessionBaker } from "@/lib/auth";
 import { normalizeExtractorRecipe } from "@/lib/extractor-recipe";
@@ -13,6 +13,9 @@ import {
   validateRecipePayload,
 } from "@/lib/validate";
 import { deleteUnreferencedBlobs } from "@/lib/photo-storage";
+import { csrfOriginOk } from "@/lib/csrf";
+import { EXTRACTOR_MAX_ATTEMPTS, extractorBackoffMinutes,
+  extractorExhausted } from "@/lib/extractor-policy";
 
 export const dynamic = "force-dynamic";
 
@@ -34,6 +37,9 @@ export const dynamic = "force-dynamic";
  *      each comes back status=processing with a claimToken and a
  *      15-minute lease. Stale processing rows (lease expired) are
  *      reclaimable, so a dead processor never wedges the queue.
+ *      Poison rows stop: at most 5 claims with exponential backoff
+ *      between attempts (lib/extractor-policy), then failed until a
+ *      baker manually retries (which resets attempts).
  * POST /api/extractor            -> enqueue (login required, DB rate
  *      limits). A canonical URL already pending/processing/done
  *      dedupes via the indexed canonical_url column; another baker
@@ -77,6 +83,8 @@ const rowToItem = (r: any) => ({
   attempts: r.attempts ?? 0,
   canCancel: r.status === "pending" || r.status === "failed",
   canRetry: r.status === "failed",
+  maxAttempts: EXTRACTOR_MAX_ATTEMPTS,
+  ...(r.next_attempt_at ? { nextAttemptAt: r.next_attempt_at } : {}),
   ...(r.lease_expires_at ? { leaseExpiresAt: r.lease_expires_at } : {}),
 });
 
@@ -97,6 +105,20 @@ export async function GET(req: Request) {
     const params = new URL(req.url).searchParams;
     if (extractorAdmin(req)) {
       const limit = Math.min(50, Math.max(1, Number(params.get("limit")) || 20));
+      // Poison sweep: rows at the attempt cap fail terminally
+      // instead of being reclaimed forever.
+      await q`UPDATE extractor_queue
+        SET status = 'failed', claim_token = NULL,
+            lease_expires_at = NULL, next_attempt_at = NULL,
+            error = COALESCE(error,
+              'Gave up after repeated attempts — retry it from your queue to try again.'),
+            updated_at = now()
+        WHERE attempts >= ${EXTRACTOR_MAX_ATTEMPTS}
+          AND (status = 'pending'
+               OR (status = 'processing'
+                   AND (lease_expires_at < now()
+                        OR (lease_expires_at IS NULL
+                            AND updated_at < now() - interval '30 minutes'))))`;
       // Atomic claim: pending rows plus stale processing rows whose
       // lease expired (dead processor recovery), oldest first.
       const rows = await q`
@@ -107,16 +129,20 @@ export async function GET(req: Request) {
           heartbeat_at = now(), attempts = attempts + 1, updated_at = now()
         WHERE id IN (
           SELECT id FROM extractor_queue
-          WHERE status = 'pending'
+          WHERE attempts < ${EXTRACTOR_MAX_ATTEMPTS}
+            AND (next_attempt_at IS NULL OR next_attempt_at <= now())
+            AND (status = 'pending'
              OR (status = 'processing'
                  AND (lease_expires_at < now()
                       OR (lease_expires_at IS NULL
-                          AND updated_at < now() - interval '30 minutes')))
-          ORDER BY created_at ASC LIMIT ${limit}
+                          AND updated_at < now() - interval '30 minutes'))))
+          ORDER BY COALESCE(next_attempt_at, created_at) ASC, created_at ASC
+          LIMIT ${limit}
           FOR UPDATE SKIP LOCKED)
         RETURNING id, url, source_text, photo_url, notes,
           submitted_by_id, submitted_by_name, status, result_recipe,
           error, claim_token, attempts,
+          next_attempt_at::text AS next_attempt_at,
           lease_expires_at::text AS lease_expires_at,
           created_at::text AS created_at, updated_at::text AS updated_at`;
       const items = (rows as any[]).map(rowToItem)
@@ -146,7 +172,7 @@ export async function GET(req: Request) {
         ? q`
           SELECT id, url, source_text, photo_url, notes,
                  submitted_by_id, submitted_by_name, status,
-                 result_recipe, error, attempts,
+                 result_recipe, error, attempts, next_attempt_at::text AS next_attempt_at,
                  created_at::text AS created_at, updated_at::text AS updated_at
           FROM extractor_queue
           WHERE submitted_by_id = ${me.id} AND status <> 'deleted'
@@ -156,7 +182,7 @@ export async function GET(req: Request) {
         : q`
           SELECT id, url, source_text, photo_url, notes,
                  submitted_by_id, submitted_by_name, status,
-                 result_recipe, error, attempts,
+                 result_recipe, error, attempts, next_attempt_at::text AS next_attempt_at,
                  created_at::text AS created_at, updated_at::text AS updated_at
           FROM extractor_queue
           WHERE submitted_by_id = ${me.id} AND status <> 'deleted'
@@ -187,7 +213,7 @@ export async function GET(req: Request) {
     const ownPage = own.slice(0, OWN_LIMIT);
     const lastDone = page[page.length - 1];
     const lastOwn = ownPage[ownPage.length - 1];
-    return NextResponse.json({
+    const payload = {
       configured: true,
       items: ownPage.map(rowToItem),
       // Quarantine on read: validate the stored shape before it
@@ -203,20 +229,32 @@ export async function GET(req: Request) {
         ? `${lastDone.updated_at}~${lastDone.id}` : null,
       ownNextCursor: own.length > OWN_LIMIT && lastOwn
         ? `${lastOwn.created_at}~${lastOwn.id}` : null,
-    }, { headers: me
+    };
+    // Delta polling: unchanged queue/book answers 304 to a client
+    // revalidating with If-None-Match, guest or logged in.
+    const etag = `"${createHash("sha256")
+      .update(JSON.stringify(payload)).digest("hex").slice(0, 32)}"`;
+    const headers = me
       // Own queue rows are private: never shared-cache a session
       // response. Guests only get public finished recipes, which
       // may sit in a short shared cache (Vary: Cookie keeps the
       // guest and logged-in variants apart at the CDN).
       ? { "Cache-Control": "private, no-cache", Vary: "Cookie" }
       : { "Cache-Control": "public, s-maxage=30, stale-while-revalidate=60",
-          Vary: "Cookie" } });
+          Vary: "Cookie" };
+    if (req.headers.get("if-none-match") === etag)
+      return new NextResponse(null, { status: 304,
+        headers: { ...headers, ETag: etag } });
+    return NextResponse.json(payload,
+      { headers: { ...headers, ETag: etag } });
   } catch (e) {
     return serverError("extractor_get_failed", e, "The recipe queue is unavailable right now.");
   }
 }
 
 export async function POST(req: Request) {
+  if (!csrfOriginOk(req))
+    return jsonError("That request did not come from Baking Hub.", 403);
   if (!dbConfigured())
     return jsonError("Saving is unavailable right now — try again in a little while.", 503);
   const me = await sessionBaker(req);
@@ -235,14 +273,42 @@ export async function POST(req: Request) {
     if (body.action === "cancel" || body.action === "retry") {
       const queueId = clip(body.queueId ?? body.id, 120);
       if (!queueId) return jsonError("queueId is required.", 400);
-      const rows = body.action === "cancel"
-        ? await q`UPDATE extractor_queue SET status = 'deleted', updated_at = now()
-            WHERE id = ${queueId} AND submitted_by_id = ${me.id}
-              AND status IN ('pending','failed') RETURNING id, status`
-        : await q`UPDATE extractor_queue SET status = 'pending', error = NULL,
-              claim_token = NULL, lease_expires_at = NULL, updated_at = now()
-            WHERE id = ${queueId} AND submitted_by_id = ${me.id}
-              AND status = 'failed' RETURNING id, status`;
+      let rows: any[];
+      try {
+        rows = body.action === "cancel"
+          ? await q`UPDATE extractor_queue SET status = 'deleted', updated_at = now()
+              WHERE id = ${queueId} AND submitted_by_id = ${me.id}
+                AND status IN ('pending','failed') RETURNING id, status`
+          // Manual retry is a human decision: attempts/backoff reset.
+          : await q`UPDATE extractor_queue SET status = 'pending', error = NULL,
+              claim_token = NULL, lease_expires_at = NULL,
+              attempts = 0, next_attempt_at = NULL, updated_at = now()
+              WHERE id = ${queueId} AND submitted_by_id = ${me.id}
+                AND status = 'failed' RETURNING id, status`;
+      } catch (e) {
+        // Another active row for the same canonical URL won while
+        // this one was failed (unique index): follow that row.
+        if (body.action === "retry"
+            && String(e).includes("extractor_queue_canonical_active_unique")) {
+          const mine = await q`SELECT canonical_url FROM extractor_queue
+            WHERE id = ${queueId} AND submitted_by_id = ${me.id}`;
+          const dup = mine[0]?.canonical_url ? await q`
+            SELECT id, status, submitted_by_id FROM extractor_queue
+            WHERE canonical_url = ${mine[0].canonical_url}
+              AND status IN ('pending','processing','done')
+            ORDER BY created_at ASC LIMIT 1` : [];
+          if (dup.length) {
+            if (dup[0].submitted_by_id !== me.id)
+              await q`INSERT INTO extractor_followers (queue_id, baker_id)
+                VALUES (${dup[0].id}, ${me.id}) ON CONFLICT DO NOTHING`;
+            return NextResponse.json({ configured: true, duplicate: true,
+              following: dup[0].submitted_by_id !== me.id,
+              item: { id: dup[0].id, status: dup[0].status },
+              message: "Already in the queue — Crystal will get to it." });
+          }
+        }
+        throw e;
+      }
       if (!rows.length)
         return jsonError(body.action === "cancel"
           ? "That item can no longer be cancelled."
@@ -320,12 +386,39 @@ export async function POST(req: Request) {
       }
     }
     const id = `ex_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
-    await q`
-      INSERT INTO extractor_queue
-        (id, url, canonical_url, source_text, photo_url, notes,
-         submitted_by_id, submitted_by_name, status)
-      VALUES (${id}, ${url}, ${url}, ${text}, ${photoUrl}, ${notes},
-        ${me.id}, ${me.name}, 'pending')`;
+    try {
+      await q`
+        INSERT INTO extractor_queue
+          (id, url, canonical_url, source_text, photo_url, notes,
+           submitted_by_id, submitted_by_name, status)
+        VALUES (${id}, ${url}, ${url}, ${text}, ${photoUrl}, ${notes},
+          ${me.id}, ${me.name}, 'pending')`;
+    } catch (e) {
+      // Lost the dedupe race: the partial unique index on
+      // canonical_url let exactly one active row in. Become a
+      // follower of the winner instead of erroring or duplicating.
+      if (!url || !String(e).includes(
+          "extractor_queue_canonical_active_unique")) throw e;
+      const dupRows = await q`
+        SELECT id, status, submitted_by_id FROM extractor_queue
+        WHERE canonical_url = ${url}
+          AND status IN ('pending','processing','done')
+        ORDER BY CASE status WHEN 'done' THEN 0
+          WHEN 'processing' THEN 1 ELSE 2 END, created_at ASC LIMIT 1`;
+      const dup = dupRows[0];
+      if (!dup) throw e;
+      let following = false;
+      if (dup.status !== "done" && dup.submitted_by_id !== me.id) {
+        await q`INSERT INTO extractor_followers (queue_id, baker_id)
+          VALUES (${dup.id}, ${me.id}) ON CONFLICT DO NOTHING`;
+        following = true;
+      }
+      return NextResponse.json({ configured: true, duplicate: true, following,
+        item: { id: dup.id, status: dup.status },
+        message: dup.status === "done"
+          ? "Already in your book — that recipe is already here."
+          : "Already in the queue — Crystal will get to it." });
+    }
     return NextResponse.json({ configured: true, item: { id, status: "pending" as Status } }, { status: 201 });
   } catch (e) {
     return serverError("extractor_post_failed", e, "Saving is unavailable right now — try again in a little while.");
@@ -333,6 +426,10 @@ export async function POST(req: Request) {
 }
 
 export async function PATCH(req: Request) {
+  // Cookie-authenticated owner edits need the origin check; the
+  // admin token header is itself CSRF-proof.
+  if (!req.headers.get("x-extractor-token") && !csrfOriginOk(req))
+    return jsonError("That request did not come from Baking Hub.", 403);
   if (!dbConfigured()) return NextResponse.json({ configured: false }, { status: 503 });
   const body = await readJsonBody(req, 500_000);
   if (!body) return jsonError("Bad request.", 400);
@@ -396,7 +493,7 @@ export async function PATCH(req: Request) {
       ? validateRecipePayload(normalizeExtractorRecipe(validated)) : null;
 
     const before = await q`
-      SELECT status, submitted_by_id, claim_token, result_recipe
+      SELECT status, submitted_by_id, claim_token, result_recipe, attempts
       FROM extractor_queue WHERE id = ${id}`;
     if (!before.length) return jsonError("Queue item not found.", 404);
     const current = before[0];
@@ -474,14 +571,29 @@ export async function PATCH(req: Request) {
 
     // pending (retry/requeue) or failed: clear claim, keep any
     // existing result_recipe untouched (never null a recipe here).
+    // Requeue carries exponential backoff, and at the attempt cap
+    // a requeue becomes a terminal failure (poison row) until a
+    // baker manually retries.
+    const attempts = Number(current.attempts ?? 0);
+    const exhausted = status === "pending" && extractorExhausted(attempts);
+    const finalStatus = exhausted ? "failed" : status;
+    const backoff = finalStatus === "pending"
+      ? extractorBackoffMinutes(attempts) : null;
     const rows = await q`
       UPDATE extractor_queue
-      SET status = ${status},
-          error = ${status === "failed" ? clip(body.error, 2000) : null},
-          claim_token = NULL, lease_expires_at = NULL, updated_at = now()
+      SET status = ${finalStatus},
+          error = ${finalStatus === "failed"
+            ? clip(body.error, 2000)
+              ?? "Gave up after repeated attempts — retry it from your queue to try again."
+            : null},
+          claim_token = NULL, lease_expires_at = NULL,
+          next_attempt_at = CASE WHEN ${backoff}::int IS NULL THEN NULL
+            ELSE now() + (${backoff} || ' minutes')::interval END,
+          updated_at = now()
       WHERE id = ${id} AND status = ${current.status}
         AND claim_token IS NOT DISTINCT FROM ${current.claim_token}
-      RETURNING id, status, attempts`;
+      RETURNING id, status, attempts,
+        next_attempt_at::text AS next_attempt_at`;
     if (!rows.length)
       return jsonError("This item changed hands or was deleted — re-claim it and retry.", 409);
     return NextResponse.json({ configured: true, item: rows[0] });
@@ -491,6 +603,8 @@ export async function PATCH(req: Request) {
 }
 
 export async function DELETE(req: Request) {
+  if (!csrfOriginOk(req))
+    return jsonError("That request did not come from Baking Hub.", 403);
   if (!dbConfigured())
     return jsonError("Deleting is unavailable right now — try again in a little while.", 503);
   const me = await sessionBaker(req);

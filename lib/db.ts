@@ -77,6 +77,19 @@ CREATE TABLE IF NOT EXISTS discover_reels (
   discovered_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS discover_reels_discovered_idx
   ON discover_reels (discovered_at DESC);
+CREATE TABLE IF NOT EXISTS fresh_ideas (
+  id SERIAL PRIMARY KEY,
+  title TEXT NOT NULL,
+  creator TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+  source_url TEXT NOT NULL,
+  canonical_url TEXT NOT NULL UNIQUE,
+  embed_url TEXT,
+  image_url TEXT,
+  discovered_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS fresh_ideas_discovered_idx
+  ON fresh_ideas (discovered_at DESC);
 ALTER TABLE bakers ADD COLUMN IF NOT EXISTS password_hash TEXT;
 ALTER TABLE bakers ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
 ALTER TABLE bakers ADD COLUMN IF NOT EXISTS avatar_url TEXT;
@@ -129,6 +142,7 @@ CREATE INDEX IF NOT EXISTS scheduled_pushes_due_idx
   ON scheduled_pushes (fire_at) WHERE sent_at IS NULL AND NOT cancelled;
 ALTER TABLE bakers ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ;
 ALTER TABLE bakers ADD COLUMN IF NOT EXISTS claim_code_hash TEXT;
+ALTER TABLE bakers ADD COLUMN IF NOT EXISTS claim_code_expires_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS bakers_name_lower_idx ON bakers (lower(name));
 CREATE TABLE IF NOT EXISTS email_verify_tokens (
   token_hash TEXT PRIMARY KEY,
@@ -148,6 +162,7 @@ ALTER TABLE extractor_queue ADD COLUMN IF NOT EXISTS claim_token TEXT;
 ALTER TABLE extractor_queue ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ;
 ALTER TABLE extractor_queue ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ;
 ALTER TABLE extractor_queue ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0;
+ALTER TABLE extractor_queue ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS extractor_queue_canonical_idx
   ON extractor_queue (canonical_url, status);
 CREATE INDEX IF NOT EXISTS extractor_queue_submitter_idx
@@ -253,6 +268,80 @@ export function ensureSchema() {
        names exist, so a data problem can never take every API down.
        Register/claim also serialize on an advisory lock + existence
        check, so uniqueness holds even while this index is absent. */
+    /* Extractor dedupe, enforced by the database (not just a
+       check-then-insert race): one active row per canonical URL.
+       Legacy rows first get canonical_url backfilled from url and
+       active duplicates collapsed onto the earliest/best row
+       (followers moved, extras tombstoned), then the partial
+       unique index is created. Allowed to fail (logged) like the
+       username index so a data problem never downs every API;
+       the POST handler also handles the conflict when it exists. */
+    try {
+      await q`UPDATE extractor_queue SET canonical_url = url
+              WHERE canonical_url IS NULL AND url IS NOT NULL`;
+      await q`WITH ranked AS (
+                SELECT id, canonical_url,
+                  first_value(id) OVER (
+                    PARTITION BY canonical_url
+                    ORDER BY CASE status WHEN 'done' THEN 0
+                      WHEN 'processing' THEN 1 ELSE 2 END,
+                      created_at ASC, id ASC) AS keeper,
+                  row_number() OVER (
+                    PARTITION BY canonical_url
+                    ORDER BY CASE status WHEN 'done' THEN 0
+                      WHEN 'processing' THEN 1 ELSE 2 END,
+                      created_at ASC, id ASC) AS rn
+                FROM extractor_queue
+                WHERE canonical_url IS NOT NULL
+                  AND status IN ('pending','processing','done'))
+              INSERT INTO extractor_followers (queue_id, baker_id)
+              SELECT r.keeper, q.submitted_by_id
+              FROM ranked r JOIN extractor_queue q ON q.id = r.id
+              WHERE r.rn > 1
+                AND EXISTS (SELECT 1 FROM bakers b
+                            WHERE b.id = q.submitted_by_id)
+              ON CONFLICT DO NOTHING`;
+      await q`WITH ranked AS (
+                SELECT id,
+                  row_number() OVER (
+                    PARTITION BY canonical_url
+                    ORDER BY CASE status WHEN 'done' THEN 0
+                      WHEN 'processing' THEN 1 ELSE 2 END,
+                      created_at ASC, id ASC) AS rn
+                FROM extractor_queue
+                WHERE canonical_url IS NOT NULL
+                  AND status IN ('pending','processing','done'))
+              UPDATE extractor_queue SET status = 'deleted',
+                claim_token = NULL, lease_expires_at = NULL,
+                updated_at = now()
+              WHERE id IN (SELECT id FROM ranked WHERE rn > 1)`;
+      await q`CREATE UNIQUE INDEX IF NOT EXISTS extractor_queue_canonical_active_unique_idx
+              ON extractor_queue (canonical_url)
+              WHERE canonical_url IS NOT NULL
+                AND status IN ('pending','processing','done')`;
+    } catch (e) {
+      console.info(JSON.stringify({ event: "extractor_canonical_unique_deferred",
+        error: String(e).slice(0, 200) }));
+    }
+    /* Legacy per-profile claim codes: one 90-day window from this
+       migration, recorded by marker so it never re-extends. After
+       that a code must be rotated (new hash + expiry) to work. */
+    try {
+      const marker = await q`SELECT value FROM baking_schema_meta
+        WHERE key = 'claim_code_expiry_backfill_v1'`;
+      if (!marker.length) {
+        await q`UPDATE bakers
+                SET claim_code_expires_at = now() + interval '90 days'
+                WHERE claim_code_hash IS NOT NULL
+                  AND claim_code_expires_at IS NULL`;
+        await q`INSERT INTO baking_schema_meta (key, value)
+          VALUES ('claim_code_expiry_backfill_v1', 'done')
+          ON CONFLICT (key) DO NOTHING`;
+      }
+    } catch (e) {
+      console.info(JSON.stringify({ event: "claim_code_expiry_backfill_failed",
+        error: String(e).slice(0, 200) }));
+    }
     try {
       await q`CREATE UNIQUE INDEX IF NOT EXISTS bakers_name_lower_unique_idx
               ON bakers (lower(name))`;

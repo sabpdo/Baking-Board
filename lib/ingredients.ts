@@ -419,6 +419,16 @@ export function scaleMethodText(text: string, factor: number): string {
     return `\uE000${protectedSpans.length - 1}\uE001`;
   };
   let work = text
+    // "add 1 (14 oz) can" at 2x: scale the count and pluralize the
+    // container here, because protecting the size would break the
+    // number-unit adjacency the generic pass relies on.
+    .replace(new RegExp(
+      `(${NUM_SRC})\\s*(\\(\\s*(?:${NUM_SRC})\\s*${SIZE_UNIT}[^)]*\\))\\s*(${CONTAINER})\\b`, "gi"),
+      (_m, count: string, span: string, noun: string) => {
+        const n = numberValue(count, tokenGroups(count));
+        const scaled = n * factor;
+        return `${formatNumber(scaled)} ${protect(span)} ${agree(noun, scaled)}`;
+      })
     .replace(new RegExp(
       `(\\(\\s*(?:${NUM_SRC})\\s*${SIZE_UNIT}[^)]*\\))(?=\\s*${CONTAINER}\\b)`, "gi"),
       (span) => protect(span))

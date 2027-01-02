@@ -16,7 +16,18 @@ export default function ResetPasswordPage() {
   const [done, setDone] = useState(false);
 
   useEffect(() => {
-    setToken(new URLSearchParams(window.location.search).get("token") ?? "");
+    // Token was stripped from the URL before hydration (layout
+    // script) into sessionStorage; fall back to the query for
+    // safety, then strip again either way.
+    let t = "";
+    try {
+      t = sessionStorage.getItem("bakingResetToken")
+        ?? new URLSearchParams(window.location.search).get("token") ?? "";
+    } catch {
+      t = new URLSearchParams(window.location.search).get("token") ?? "";
+    }
+    window.history.replaceState(null, "", window.location.pathname);
+    setToken(t);
   }, []);
 
   const submit = async () => {
@@ -28,7 +39,10 @@ export default function ResetPasswordPage() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ action: "reset-password", token, newPassword: password }) });
       const d = await res.json().catch(() => ({}));
-      if (res.ok) { setDone(true); setPassword(""); setConfirm(""); }
+      if (res.ok) {
+        setDone(true); setPassword(""); setConfirm("");
+        try { sessionStorage.removeItem("bakingResetToken"); } catch { /* noop */ }
+      }
       else setStatus(d.error ?? "That did not work — request a new reset link.");
     } catch {
       setStatus("Could not reach Baking Hub — check your connection and try again.");
