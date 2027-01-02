@@ -14,6 +14,8 @@ import BakingLoader, { BakingTraceInline } from "./BakingLoader";
 import { DEFAULT_RATE, loadVoices, pauseSpeaking, previewVoice, resumeSpeaking,
   savedVoiceURI, saveVoiceURI, speakText, stopSpeaking } from "./voice";
 import { downloadPdf } from "@/lib/pdf";
+import { repairProfile, repairRecipes } from "@/lib/sanitize";
+import ErrorBoundary from "./ErrorBoundary";
 import { cleanIngredient, displayIngredient, missingIngredients, pantryHas, scaleAmount, scaleMethodText, scaleYield } from "@/lib/ingredients";
 import { cardTime, durationAdjective } from "@/lib/recipe-time";
 import { ingredientsForSteps } from "@/lib/step-ingredients";
@@ -82,6 +84,16 @@ const safePhoto = (u: string | null | undefined): string | null => {
 /** Plain words for the statuses the backend now returns: paid APIs
  *  need login (401), a save can conflict (409), and rate limits are
  *  a wait, not a failure (429). Server text is only a fallback. */
+/** On-device OCR assets: worker + WASM core are self-hosted from
+ *  our origin at the pinned tesseract.js 7.0.0 (app/ocr route) —
+ *  no CDN code. Only the English language DATA comes from the
+ *  version-pinned jsDelivr path below. */
+const OCR_OPTIONS = {
+  workerPath: "/ocr/7.0.0/worker.min.js",
+  corePath: "/ocr/7.0.0",
+  langPath: "https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng/4.0.0_best_int",
+  workerBlobURL: false,
+};
 const apiMsg = (status: number, d: any, fallback: string): string =>
   status === 401 ? "Log in to do that — your draft and recipes stay as they are."
   : status === 409 ? "That changed somewhere else first. Refresh, check it, then try again."
@@ -335,7 +347,18 @@ function matchesTime(r: Recipe, value: string): boolean {
 function loadDB(defaultPantry: string[]): ProfileDB {
   try {
     const raw = localStorage.getItem(KEY);
-    if (raw) { const db = JSON.parse(raw) as ProfileDB; if (db.profiles?.length) return db; }
+    if (raw) {
+      const db = JSON.parse(raw) as ProfileDB;
+      // Repair every on-device profile: one malformed field (old
+      // app version, hand-edited storage) must not crash the book
+      // or wedge sync on every load.
+      const profiles = (Array.isArray(db.profiles) ? db.profiles : [])
+        .map((p) => repairProfile(p)?.profile)
+        .filter((p): p is Profile => Boolean(p));
+      if (profiles.length)
+        return { activeId: profiles.some((p) => p.id === db.activeId)
+          ? db.activeId : profiles[0].id, profiles };
+    }
   } catch { /* fresh */ }
   return { activeId: "p1", profiles: [{ id: "p1", name: "Sabrina", emoji: "", pantry: defaultPantry, favs: [], done: {}, ratings: {}, photos: {} }] };
 }
@@ -506,6 +529,14 @@ export default function Home() {
   const [welcomeOpen, setWelcomeOpen] = useState(false);
   const [heroIconsReady, setHeroIconsReady] = useState(false);
   useEffect(() => {
+    // Three.js hero is decoration: never let it compete with the
+    // recipe grid on a phone, a slow/save-data connection, or for
+    // reduced-motion visitors — the static hero stands on its own.
+    const conn = (navigator as any).connection;
+    if (window.matchMedia("(max-width: 760px)").matches
+        || window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        || conn?.saveData
+        || /(^|-)2g$/.test(conn?.effectiveType ?? "")) return;
     // Floor of 1.5s: requestIdleCallback alone fires almost at once
     // while data is still loading, so the chunk still competed.
     let idleId: number | undefined;
@@ -610,7 +641,16 @@ export default function Home() {
     const stateP = fetchAllState().catch(() => null);
     Promise.all(["/data-a.json", "/data-b.json"].map((u) => fetch(u).then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })))
       .then(([a, b]) => {
-        const d: BoardData = { recipes: [...a.recipes, ...b.recipes], ideas: b.ideas, pantry: b.pantry };
+        const d: BoardData = {
+          recipes: repairRecipes([...(a.recipes ?? []), ...(b.recipes ?? [])],
+            { requireId: true, max: 2000 }).recipes,
+          ideas: (Array.isArray(b.ideas) ? b.ideas : []).filter((i: any) =>
+            i && typeof i.title === "string" && Number.isFinite(i.id))
+            .map((i: any) => ({ ...i, tags: Array.isArray(i.tags) ? i.tags : [],
+              creator: typeof i.creator === "string" ? i.creator : "",
+              summary: typeof i.summary === "string" ? i.summary : "" })),
+          pantry: Array.isArray(b.pantry)
+            ? b.pantry.filter((x: unknown) => typeof x === "string") : [] };
         setData(d);
         const loaded = loadDB(d.pantry ?? []);
         setDb(loaded);
@@ -632,7 +672,9 @@ export default function Home() {
             return;
           }
           setCloud(true);
-          const serverProfiles: Profile[] = s.profiles ?? [];
+          const serverProfiles: Profile[] = (Array.isArray(s.profiles) ? s.profiles : [])
+            .map((p: unknown) => repairProfile(p)?.profile)
+            .filter((p: Profile | undefined): p is Profile => Boolean(p));
           const serverMine = s.me ? serverProfiles.find((sp) => sp.id === s.me.id) : undefined;
           syncedRef.current = serverMine ? JSON.stringify(serverMine) : null;
           syncVersionRef.current = serverMine?.syncVersion ?? 0;
@@ -670,7 +712,8 @@ export default function Home() {
     fetch("/api/extractor", { cache: "no-store" }).then(r => r.json())
       .then(d => {
         if (!d.configured) return;
-        setExtracted(d.recipes ?? []);
+        setExtracted(repairRecipes(d.recipes ?? [],
+          { requireId: true, keepOwner: true, max: 1000 }).recipes);
         // Pop up once when a recipe I queued finishes loading.
         // Deduped per baker on this device (lib/queue-loaded); the
         // first poll is a silent baseline so old recipes stay quiet.
@@ -1733,6 +1776,7 @@ export default function Home() {
       </div></div>
 
       <main>
+       <ErrorBoundary key={view} label="That view did not load">
         {loggedIn && (() => {
           const soon = me.pantry.map(cleanIngredient)
             .map((ing) => ({ ing, exp: me.pantryMeta?.[ing]?.expires }))
@@ -1850,6 +1894,7 @@ export default function Home() {
           </section>))}
         </>)}
         </>)}
+      </ErrorBoundary>
       </main>
       {/* Phone bottom tab bar: the five pinned destinations stay
           reachable in every view, above the safe-area inset. */}
@@ -4452,7 +4497,9 @@ function Assistant({ recipe: r, step, go, setTimerMins }: {
         setAiMode(null);
         setMsgs((m) => [...m, { who: "ai", text: d.answer }]); speakText(d.answer, 1);
       } else {
-        setAiMode("Answers from this recipe");
+        setAiMode(d.configured === false
+          ? "AI assistant is not set up — answers come from this recipe only"
+          : "Answers from this recipe");
         setMsgs((m) => [...m, { who: "ai", text: local.text }]); speakText(local.text, 1);
       }
     } catch {
@@ -4720,13 +4767,10 @@ function ImportPanel({ me, updateMe, onSaved, loggedIn, onRequireLogin }: {
    *  misreads stay visible in the draft next to the photo previews. */
   const readOnDevice = async (ready: PhotoItem[]): Promise<boolean> => {
     try {
-      /* OCR integrity note: tesseract.js loads its worker, core and
-         English data from a CDN by default. Self-hosting those three
-         assets (with pinned hashes) is the fix; until then on-device
-         OCR needs network for its first run and says so on failure. */
       const { createWorker } = await import("tesseract.js");
       let pageNo = 0;
       const worker = await createWorker("eng", undefined, {
+        ...OCR_OPTIONS,
         logger: (m: { status: string; progress: number }) => {
           if (m.status === "recognizing text")
             setStatus(`Reading photo ${pageNo} of ${ready.length} on this device… ${Math.round(m.progress * 100)}%`);
@@ -5191,14 +5235,12 @@ function PantryScan({ data, me, updateMe }: {
     setBusy(true); setProgress(0); setCandidates(null); setRawText("");
     setStatus("Reading your photo on this device… the first scan takes a little longer.");
     try {
-      /* Same OCR integrity note as Import: tesseract.js fetches its
-         worker/core/language data from a CDN by default; self-host
-         with pinned hashes to remove that dependency. */
       const { default: Tesseract } = await import("tesseract.js");
       // Grayscale + contrast-stretched + upscaled render reads far
       // better than the raw photo; fall back to the file itself.
       const prepared = await renderForOcr(file, 0).then((r) => r.blob).catch(() => file);
       const result = await Tesseract.recognize(prepared, "eng", {
+        ...OCR_OPTIONS,
         logger: (m: { status: string; progress: number }) => {
           if (m.status === "recognizing text") setProgress(Math.round(m.progress * 100));
         },

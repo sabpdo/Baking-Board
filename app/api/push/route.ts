@@ -1,9 +1,10 @@
 import { NextResponse, after } from "next/server";
+import { trustedDispatchOrigin } from "@/lib/app-origin";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { MAX_TIMER_FIRE_AHEAD_MS, pushConfigured } from "@/lib/push";
 import { sessionBaker } from "@/lib/auth";
 import { jsonError, readJsonBody, requireSession, serverError, tooManyRequests } from "@/lib/api-guard";
-import { rateLimitUserAndIp } from "@/lib/rate-limit";
+import { rateLimit, rateLimitUserAndIp } from "@/lib/rate-limit";
 import { clip, safePushEndpoint } from "@/lib/validate";
 
 export const dynamic = "force-dynamic";
@@ -23,6 +24,9 @@ export const dynamic = "force-dynamic";
  * POST /api/push { action: "cancel", endpoint, timerId }
  */
 export async function GET(req: Request) {
+  const limit = await rateLimit(req, {
+    bucket: "push-get:ip", limit: 600, windowSeconds: 3600 });
+  if (limit.limited) return tooManyRequests(limit);
   const me = await sessionBaker(req).catch(() => null);
   const endpoint = safePushEndpoint(
     new URL(req.url).searchParams.get("endpoint"));
@@ -53,7 +57,10 @@ const MAX_PENDING_PER_ENDPOINT = 20;
 function kickDispatch(req: Request) {
   const token = process.env.PUSH_DISPATCH_TOKEN || process.env.EXTRACTOR_ADMIN_TOKEN;
   if (!token) return;
-  const origin = new URL(req.url).origin;
+  // Allowlist only: the dispatch token must never be POSTed to a
+  // request-derived (Host-spoofed) origin.
+  const origin = trustedDispatchOrigin(req);
+  if (!origin) return;
   after(async () => {
     try {
       await fetch(`${origin}/api/push/dispatch`, {

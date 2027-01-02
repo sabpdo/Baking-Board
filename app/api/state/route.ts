@@ -6,10 +6,12 @@ import { avatarAccepted, MAX_CHUNK_BYTES, photoAccepted, profileCounts, type Pho
 import { blobConfigured, blobifyItems, blobifyProfile, deleteUnreferencedBlobs } from "@/lib/photo-storage";
 import { decodeEntitiesDeep } from "@/lib/import-sections";
 import { createHash } from "node:crypto";
-import { serverError } from "@/lib/api-guard";
+import { readBodyCapped, serverError, tooManyRequests } from "@/lib/api-guard";
+import { rateLimit, rateLimitUserAndIp } from "@/lib/rate-limit";
+import { repairProfile, repairRecipes } from "@/lib/sanitize";
 import {
   normalizeStars, ratingWorthStoring, safeHttpsUrl, safeImageUrl,
-  sanitizeRecipeUrls, validPhotoDataUrl,
+  validPhotoDataUrl, validateRecipePayload,
 } from "@/lib/validate";
 export const dynamic = "force-dynamic";
 
@@ -27,6 +29,11 @@ export const dynamic = "force-dynamic";
  */
 export async function GET(req: Request) {
   if (!dbConfigured()) return NextResponse.json({ configured: false, me: null, profiles: [] });
+  // Expensive (full public profile payload): per-IP cap. Generous
+  // enough for normal browsing/pagination, fatal to scraping loops.
+  const getLimit = await rateLimit(req, {
+    bucket: "state-get:ip", limit: 600, windowSeconds: 3600 });
+  if (getLimit.limited) return tooManyRequests(getLimit);
   try {
     await ensureSchema();
     const me = await sessionBaker(req);
@@ -107,25 +114,36 @@ export async function GET(req: Request) {
           .map((r: any) => [Number(r.recipe_id),
             { stars: r.stars ?? null, review: r.review ?? "",
               ...(safeImageUrl(r.photo) ? { photo: safeImageUrl(r.photo) as string } : {}) }])),
-        imported: imported.filter((r: any) => r.baker_id === b.id
-          && !deletedIds.includes(r.recipe?.id))
-          .map((r: any) => sanitizeRecipeUrls(decodeEntitiesDeep(r.recipe))),
+        // Read-side quarantine: a malformed stored recipe (legacy
+        // rows, pre-validation writes) is shape-repaired or dropped
+        // here, never shipped raw to crash every public render.
+        imported: repairRecipes(
+          imported.filter((r: any) => r.baker_id === b.id
+            && !deletedIds.includes(r.recipe?.id))
+            .map((r: any) => validateRecipePayload(decodeEntitiesDeep(r.recipe)))
+            .filter(Boolean),
+          { requireId: true }).recipes,
         photos: photos.filter((r: any) => r.baker_id === b.id && safeImageUrl(r.url))
           .reduce((m: any, r: any) => ((m[Number(r.recipe_id)] ??= []).push(r.url), m), {}),
         followingCookbooks: Array.isArray(pub?.following)
           ? pub.following.filter((x: any) => typeof x === "string").slice(0, 500) : [],
-        ...(own ? {
-          checkedIngredients: ownData.checkedIngredients ?? {},
-          reelCollections: Array.isArray(ownData.reelCollections) ? ownData.reelCollections : [],
-          skippedReels: Array.isArray(ownData.skippedReels) ? ownData.skippedReels : [],
-          likedCookbooks: Array.isArray(ownData.likedCookbooks) ? ownData.likedCookbooks : [],
-          tools: Array.isArray(ownData.tools)
-            ? ownData.tools.filter((t: any) => typeof t === "string").slice(0, 200) : [],
-          deletedImportedIds: Array.isArray(ownData.deletedImportedIds)
-            ? ownData.deletedImportedIds.filter((n: any) => Number.isFinite(n)) : [],
+        ...(own ? (() => {
+          // Repair stored extras: a malformed blob must not wedge
+          // the owner's sync/render on every load.
+          const repaired = repairProfile({ id: b.id, ...ownData })?.profile;
+          return {
+          checkedIngredients: repaired?.checkedIngredients ?? {},
+          reelCollections: (repaired?.reelCollections ?? []).map((c) => ({
+            ...c, urls: c.urls.map((u) => safeHttpsUrl(u)).filter(Boolean) as string[] })),
+          skippedReels: (repaired?.skippedReels ?? [])
+            .map((u) => safeHttpsUrl(u)).filter(Boolean) as string[],
+          likedCookbooks: repaired?.likedCookbooks ?? [],
+          tools: repaired?.tools ?? [],
+          deletedImportedIds: repaired?.deletedImportedIds ?? [],
           syncVersion: Number((ownExtras as any[])[0]?.sync_version
             ?? ownData.syncVersion ?? 0),
-        } : {}),
+          };
+        })() : {}),
       };
     });
     const body = { configured: true, me, profiles,
@@ -231,15 +249,22 @@ async function saveChunk(me: { id: string }, body: any, bytes: number) {
       queries.push(q`UPDATE bakers SET avatar_url = ${item.url} WHERE id = ${me.id}`);
       applied++;
     } else if (item.kind === "importedImage" && Number.isFinite(item.recipeId) &&
-        typeof item.url === "string" && item.url.length < 2_000_000) {
+        typeof item.url === "string" && item.url.length < 2_000_000
+        && (validPhotoDataUrl(item.url) || safeHttpsUrl(item.url))) {
       queries.push(q`UPDATE imported_recipes
         SET recipe = jsonb_set(recipe, '{imageUrl}', to_jsonb(${item.url}::text))
         WHERE baker_id = ${me.id} AND recipe_id = ${Number(item.recipeId)}`);
       applied++;
     } else if (item.kind === "importedRecipe" && item.recipe &&
-        Number.isFinite(item.recipe.id) && item.recipe.title) {
-      queries.push(q`INSERT INTO imported_recipes VALUES (${me.id}, ${item.recipe.id},
-        ${JSON.stringify(sanitizeRecipeUrls(decodeEntitiesDeep(item.recipe)))}::jsonb)
+        Number.isFinite(item.recipe.id)) {
+      // Full schema validation on write: unknown fields stripped,
+      // every array/string shape-capped, URLs allowlisted. A
+      // malformed chunk recipe is dropped, never stored raw.
+      const validated = validateRecipePayload(decodeEntitiesDeep(item.recipe));
+      if (!validated) continue;
+      validated.id = Math.trunc(item.recipe.id);
+      queries.push(q`INSERT INTO imported_recipes VALUES (${me.id}, ${validated.id},
+        ${JSON.stringify(validated)}::jsonb)
         ON CONFLICT (baker_id, recipe_id) DO UPDATE SET recipe = EXCLUDED.recipe`);
       applied++;
     }
@@ -273,15 +298,18 @@ async function saveChunk(me: { id: string }, body: any, bytes: number) {
 }
 
 export async function POST(req: Request) {
-  const raw = await req.text().catch(() => "");
+  // Cap enforced before/while streaming (content-length + running
+  // total), not after buffering the whole save.
+  const capped = await readBodyCapped(req, MAX_CHUNK_BYTES + 700_000);
+  const raw = capped ?? "";
   const bytes = Buffer.byteLength(raw);
   // Hard ceiling well under Vercel's 4.5MB edge limit: an oversized
   // save that reaches us gets an exact, logged 413 instead of the
   // silent edge rejection that hid the Dec 29 sync failure.
-  if (bytes > MAX_CHUNK_BYTES + 700_000) {
+  if (capped === null || bytes > MAX_CHUNK_BYTES + 700_000) {
     logSave("profile_save_rejected", { status: 413, bytes, reason: "payload_too_large" });
     return NextResponse.json({ error:
-      `That save piece is ${(bytes / 1_000_000).toFixed(1)}MB, over the safe limit. ` +
+      "That save piece is over the safe limit. " +
       "Photos upload in chunks; reload Baking Hub and it will retry in pieces." },
       { status: 413 });
   }
@@ -290,6 +318,12 @@ export async function POST(req: Request) {
     return NextResponse.json({ configured: false }, { status: 503 });
   }
   const me = await sessionBaker(req);
+  if (me) {
+    const limit = await rateLimitUserAndIp(req, {
+      bucket: "state-save", userId: me.id,
+      userLimit: 600, ipLimit: 1200, windowSeconds: 3600 });
+    if (limit.limited) return tooManyRequests(limit);
+  }
   if (!me) {
     logSave("profile_save_rejected", { status: 401, bytes, reason: "no_session" });
     return NextResponse.json({ error: "Log in to save your pantry and favorites." }, { status: 401 });
@@ -302,11 +336,21 @@ export async function POST(req: Request) {
   if (body.mode === "chunk") return saveChunk(me, body, bytes);
   // Accept the current { profile } shape; tolerate the old { profiles }
   // shape by picking out only the caller's own entry.
-  const p: Profile | undefined = body.profile
-    ?? (Array.isArray(body.profiles) ? body.profiles.find((x: Profile) => x?.id === me.id) : undefined);
+  const rawProfile = body.profile
+    ?? (Array.isArray(body.profiles)
+      ? body.profiles.find((x: any) => x?.id === me.id) : undefined);
+  // Repair before anything touches it: a malformed field (pantry as
+  // an object, ratings as a string, a recipe with tags as a string)
+  // used to 500 here and wedge sync forever, because the client
+  // retries the same payload. Wrong-typed fields become empty,
+  // unusable imported recipes are quarantined and counted in the log.
+  const repair = repairProfile(rawProfile);
+  const p: Profile | undefined = repair?.profile;
+  if (repair?.dropped.length)
+    logSave("profile_repaired", { baker: me.id, bytes, dropped: repair.dropped });
   if (!p || p.id !== me.id) {
     logSave("profile_save_rejected", { status: 403, bytes, baker: me.id,
-      profileId: p?.id ?? null, reason: "not_own_profile" });
+      profileId: rawProfile?.id ?? null, reason: "not_own_profile" });
     return NextResponse.json({ error: "You can only save your own profile." }, { status: 403 });
   }
   await ensureSchema();
@@ -378,9 +422,13 @@ export async function POST(req: Request) {
   }
   const deletedIds = new Set((Array.isArray(bp.deletedImportedIds)
     ? bp.deletedImportedIds : []).filter((n: any) => Number.isFinite(n)).map(Number));
-  for (const r of (bp.imported ?? []).slice(0, 500))
-    if (r && Number.isFinite(r.id) && r.title && !deletedIds.has(Number(r.id)))
-      queries.push(q`INSERT INTO imported_recipes VALUES (${me.id}, ${r.id}, ${JSON.stringify(sanitizeRecipeUrls(decodeEntitiesDeep(r)))}::jsonb) ON CONFLICT DO NOTHING`);
+  for (const r of (bp.imported ?? []).slice(0, 500)) {
+    if (!r || !Number.isFinite(r.id) || deletedIds.has(Number(r.id))) continue;
+    const validated = validateRecipePayload(decodeEntitiesDeep(r));
+    if (!validated) continue;
+    validated.id = Math.trunc(r.id);
+    queries.push(q`INSERT INTO imported_recipes VALUES (${me.id}, ${validated.id}, ${JSON.stringify(validated)}::jsonb) ON CONFLICT DO NOTHING`);
+  }
   for (const [id, urls] of Object.entries(bp.photos ?? {}).slice(0, 500))
     // Deduped: counts ack unique photos, and the deleted floor-plan
     // upload must never be re-saved from a stale on-device copy.

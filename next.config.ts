@@ -19,36 +19,42 @@ const IMAGE_HOSTS = [
   "lh3.googleusercontent.com",
 ];
 
-/* Report-only CSP first: it logs violations without breaking embeds
-   (Instagram/TikTok/YouTube iframes), fonts, or the service worker.
-   Tighten to enforcing once reports are clean. The hard headers
-   (nosniff, referrer, frame-ancestors via CSP + X-Frame-Options)
-   apply immediately. */
-const CSP_REPORT_ONLY = [
+/* CSP: enforcing, with violations still reported to our own
+   log-only endpoint. Tightened from the old report-only policy:
+   connect-src is self + the one pinned OCR language-data host
+   (was https:), fonts are self-hosted by next/font (no Google
+   hosts), and worker/manifest/object/base/form/frame-ancestors
+   are locked down. Remaining breadth, deliberately: img/media
+   https: (imported recipe photos live on arbitrary https hosts;
+   SafeImage + the image-optimizer allowlist gate what renders),
+   frame-src for Instagram/TikTok/YouTube embeds, and
+   script/style 'unsafe-inline' (Next hydration inline scripts;
+   a nonce middleware is the next step). 'wasm-unsafe-eval' is
+   required by the self-hosted Tesseract WASM core. The same
+   policy is sent report-only as well so violation collection
+   continues unchanged while enforcing. */
+const CSP = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline'",
-  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-  "font-src 'self' data: https://fonts.gstatic.com",
+  "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
+  "style-src 'self' 'unsafe-inline'",
+  "font-src 'self' data:",
   "img-src 'self' data: blob: https:",
   "media-src 'self' blob: https:",
   "frame-src https://www.instagram.com https://www.tiktok.com https://www.youtube.com https://www.youtube-nocookie.com",
-  "connect-src 'self' https:",
+  "connect-src 'self' https://cdn.jsdelivr.net",
   "worker-src 'self' blob:",
   "manifest-src 'self'",
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self'",
   "frame-ancestors 'self'",
-  /* Violations go to our own log-only endpoint (rate limited,
-     query strings stripped) so the report-only policy can be
-     tightened from real data. report-uri for older browsers,
-     report-to + Reporting-Endpoints for current ones. */
   "report-uri /api/csp-report",
   "report-to csp-endpoint",
 ].join("; ");
 
 const SECURITY_HEADERS = [
-  { key: "Content-Security-Policy-Report-Only", value: CSP_REPORT_ONLY },
+  { key: "Content-Security-Policy", value: CSP },
+  { key: "Content-Security-Policy-Report-Only", value: CSP },
   { key: "Reporting-Endpoints", value: 'csp-endpoint="/api/csp-report"' },
   { key: "X-Content-Type-Options", value: "nosniff" },
   { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
@@ -59,6 +65,14 @@ const SECURITY_HEADERS = [
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
+  // Self-hosted OCR assets (app/ocr route) read these locked files
+  // at runtime; trace them into that function only.
+  outputFileTracingIncludes: {
+    "/ocr/[version]/[file]": [
+      "./node_modules/tesseract.js/dist/worker.min.js",
+      "./node_modules/tesseract.js-core/*.wasm.js",
+    ],
+  },
   images: {
     remotePatterns: IMAGE_HOSTS.map((hostname) => ({
       protocol: "https" as const, hostname,

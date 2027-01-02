@@ -3106,3 +3106,17 @@ input,select,textarea{font-size:16px}
 
 @media(max-width:760px){.sheet{max-height:calc(100dvh - 56px)}}
 .timer-push-note{margin:8px 0 0;color:var(--muted);font-size:.82rem;line-height:1.45}
+
+/* ===== fresh audit: 44px touch targets, final sweep =====
+   Height was already swept above; this adds width for icon-only
+   controls, form controls, checkbox/radio label rows (the label
+   is the target), and inline switch buttons. */
+.icon-btn,.mini-btn,.photo-delete,.rail-btn,.timer-pill-x,
+.star-input button,.star-picker button,.search-kbd,.view-tabs-more,
+.queue-toast button[aria-label="Dismiss"]{min-width:44px;min-height:44px}
+input:not([type="checkbox"]):not([type="radio"]),select{min-height:44px}
+label:has(>input[type="checkbox"]),label:has(>input[type="radio"]){
+  min-height:44px;display:flex;align-items:center}
+.ingredients label{min-height:44px;align-items:center}
+.auth-switch button{padding-inline:10px}
+summary{min-height:44px}

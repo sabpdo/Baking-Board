@@ -1,4 +1,5 @@
 import { isPublicUrlSyntax, validatePublicUrl } from "./ssrf.ts";
+import { repairRecipe } from "./sanitize.ts";
 
 /**
  * Shared server-side validation for stored/user-supplied data.
@@ -146,44 +147,13 @@ export function sanitizeRecipeUrls<T extends Record<string, any>>(recipe: T): T 
  *  lib/types.ts may land in storage (extractorId/ownerId are set by
  *  the API at read time and must never be stored from a payload). */
 export function validateRecipePayload(v: unknown): Record<string, any> | null {
-  if (!isRecord(v)) return null;
-  const title = clip(v.title, 300);
-  if (!title) return null;
-  const detail = (Array.isArray(v.ingredientsDetail) ? v.ingredientsDetail : [])
-    .slice(0, 300).filter(isRecord)
-    .map((d) => ({
-      amount: typeof d.amount === "string" ? d.amount.slice(0, 120) : null,
-      name: clipText(d.name, 300),
-      ...(typeof d.component === "string" && d.component.trim()
-        ? { component: d.component.trim().slice(0, 120) } : {}),
-    })).filter((d) => d.name.trim());
-  const nullableText = (x: unknown, max: number) =>
-    typeof x === "string" && x.trim() ? x.trim().slice(0, max) : null;
-  return sanitizeRecipeUrls({
-    ...(Number.isFinite(v.id) ? { id: Math.trunc(v.id as number) } : {}),
-    title,
-    creator: clipText(v.creator, 160),
-    category: clipText(v.category, 80),
-    summary: clipText(v.summary, 2000),
-    tags: stringArray(v.tags, 40, 80),
-    ingredients: stringArray(v.ingredients, 300, 500),
-    ingredientsDetail: detail,
-    method: stringArray(v.method, 300, 4000),
-    notes: typeof v.notes === "string" ? v.notes.slice(0, 8000) : null,
-    yieldText: typeof v.yieldText === "string" ? v.yieldText.slice(0, 300) : null,
-    timeText: typeof v.timeText === "string" ? v.timeText.slice(0, 300) : null,
-    sourceUrl: v.sourceUrl,
-    embedUrl: v.embedUrl,
-    imageUrl: v.imageUrl,
-    featured: v.featured === true,
-    groupLabel: nullableText(v.groupLabel, 160),
-    variantNote: nullableText(v.variantNote, 300),
-    extractionSource: nullableText(v.extractionSource, 80),
-    sortOrder: Number.isFinite(v.sortOrder)
-      ? Math.trunc(v.sortOrder as number) : 999,
-    ...(v.imported === true ? { imported: true } : {}),
-    tools: stringArray(v.tools, 60, 120),
-  });
+  const repaired = repairRecipe(v);
+  if (!repaired) return null;
+  const out: Record<string, any> = sanitizeRecipeUrls({ ...repaired });
+  // Preserve the old contract: no id in, no id out (callers that
+  // need one set it themselves from a trusted source).
+  if (!isRecord(v) || !Number.isFinite(v.id)) delete out.id;
+  return out;
 }
 
 /** Extractor status transitions. `deleted` is terminal; a finished

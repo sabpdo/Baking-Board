@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { rateLimit } from "@/lib/rate-limit";
 import { logEvent } from "@/lib/rate-limit";
+import { readBodyCapped } from "@/lib/api-guard";
 
 export const dynamic = "force-dynamic";
 
@@ -33,8 +34,8 @@ export async function POST(req: Request) {
   if (limit?.limited)
     return new NextResponse(null, { status: 429,
       headers: { "retry-after": String(limit.retryAfterSeconds) } });
-  const raw = await req.text().catch(() => "");
-  if (raw && Buffer.byteLength(raw) <= MAX_BYTES) {
+  const raw = await readBodyCapped(req, MAX_BYTES).catch(() => null);
+  if (raw) {
     try {
       const parsed = JSON.parse(raw);
       // report-uri sends {"csp-report": {...}}; report-to sends an

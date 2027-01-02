@@ -31,6 +31,17 @@ export async function hashPassword(password: string): Promise<string> {
   return `scrypt$${N}$${r}$${p}$${salt.toString("base64")}$${hash.toString("base64")}`;
 }
 
+/** A real scrypt hash of a random throwaway password. Verifying
+ *  against it costs the same as a real account, so login timing
+ *  cannot distinguish "no such account / unclaimed" (previously an
+ *  instant reply) from "wrong password" (a full scrypt). */
+const DUMMY_HASH =
+  "scrypt$16384$8$1$P/+03QvGrd7ZL6iwse85ug==$eKjOyR5tWytj78KJuqfrYog4AnJiMz9Yy4Si8cvc3MmSD0haio1C1PtqYsxkmu/fkkv0M4QWJuhuhimYaNh82g==";
+export async function verifyPasswordDummy(password: string): Promise<false> {
+  await verifyPassword(password, DUMMY_HASH).catch(() => false);
+  return false;
+}
+
 export async function verifyPassword(password: string, stored: string | null): Promise<boolean> {
   if (!stored) return false;
   const parts = stored.split("$");
@@ -38,8 +49,13 @@ export async function verifyPassword(password: string, stored: string | null): P
   const [, n, r, p, saltB64, hashB64] = parts;
   try {
     const expected = Buffer.from(hashB64, "base64");
+    const [N, R, P] = [Number(n), Number(r), Number(p)];
+    // Params come from our own rows, but cap them anyway: a crafted
+    // stored hash must not turn one login into a memory/CPU bomb.
+    if (!(N >= 1024 && N <= 65536 && R >= 1 && R <= 16 && P >= 1 && P <= 4
+        && expected.length >= 16 && expected.length <= 128)) return false;
     const actual = await scryptAsync(password, Buffer.from(saltB64, "base64"),
-      expected.length, { N: Number(n), r: Number(r), p: Number(p) });
+      expected.length, { N, r: R, p: P });
     return actual.length === expected.length && timingSafeEqual(actual, expected);
   } catch { return false; }
 }

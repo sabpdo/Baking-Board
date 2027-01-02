@@ -3,7 +3,7 @@ import { bumpSyncVersionQuery, dbConfigured, ensureSchema, sql } from "@/lib/db"
 import {
   clearLoginFailures, clearSessionCookie, createSession, destroySession,
   hashPassword, ipHash, loginRateLimited, recordLoginFailure, sessionBaker,
-  verifyPassword,
+  verifyPassword, verifyPasswordDummy,
 } from "@/lib/auth";
 import { isEmailLike, normalizeEmail } from "@/lib/account";
 import {
@@ -22,6 +22,7 @@ import { timingSafeEqual } from "node:crypto";
 import { createHash } from "node:crypto";
 import type { Profile } from "@/lib/types";
 import { decodeEntitiesDeep } from "@/lib/import-sections";
+import { repairProfile } from "@/lib/sanitize";
 
 export const dynamic = "force-dynamic";
 
@@ -116,8 +117,12 @@ async function startEmailVerification(req: Request, bakerId: string,
 
 /** Union-merge an on-device snapshot into the server rows for one baker.
  *  Adds only; existing server rows are never removed or overwritten. */
-async function mergeSnapshot(bakerId: string, snap: Partial<Profile> | undefined) {
-  if (!snap || typeof snap !== "object") return;
+async function mergeSnapshot(bakerId: string, rawSnap: Partial<Profile> | undefined) {
+  // Repair first: a malformed snapshot field must not 500 the
+  // claim/register it rode in on (or store a crashing recipe).
+  const snap = rawSnap && typeof rawSnap === "object"
+    ? repairProfile({ ...rawSnap, id: bakerId })?.profile : undefined;
+  if (!snap) return;
   const q = sql();
   const queries: any[] = [];
   for (const ing of (snap.pantry ?? []).slice(0, 500)) {
@@ -167,6 +172,9 @@ async function mergeSnapshot(bakerId: string, snap: Partial<Profile> | undefined
 }
 
 export async function GET(req: Request) {
+  const limit = await rateLimit(req, {
+    bucket: "auth-get:ip", limit: 600, windowSeconds: 3600 });
+  if (limit.limited) return tooManyRequests(limit);
   if (!dbConfigured())
     return json({ configured: false, me: null, emailConfigured: emailConfigured() });
   try {
@@ -202,7 +210,7 @@ async function handlePost(req: Request) {
     register: 10, claim: 10, "change-password": 20, "delete-account": 10,
     "set-email": 20, "reset-password": 20, "verify-email": 20,
     "resend-verification": 10,
-    "merge-account": 20,
+    "merge-account": 20, login: 120, "forgot-password": 30, logout: 120,
   };
   if (action && AUTH_LIMITS[action]) {
     const limit = await rateLimit(req, {
@@ -221,6 +229,13 @@ async function handlePost(req: Request) {
   if (action === "claim" || action === "register") {
     const problem = passwordProblem(body.password);
     if (problem) return json({ error: problem }, 400);
+    // Hash before any existence check: every outcome (taken name,
+    // taken email, unclaimed, success) then costs one scrypt, so
+    // timing cannot enumerate which accounts/emails exist. The
+    // replies below are likewise generic about WHICH field clashed.
+    const preHash = await hashPassword(body.password);
+    const cannotUse = () => json({ error:
+      "That username or email cannot be used — log in instead, or try another." }, 409);
     // Optional email, for login + password reset. Checked up front so
     // a taken address fails before any account row is created.
     const email = typeof body.email === "string" && body.email.trim()
@@ -229,8 +244,7 @@ async function handlePost(req: Request) {
       return json({ error: "That email address does not look right." }, 400);
     if (email) {
       const taken = await q`SELECT id FROM bakers WHERE lower(email) = ${email} LIMIT 1`;
-      if (taken.length)
-        return json({ error: "That email is already on an account — log in with it instead." }, 409);
+      if (taken.length) return cannotUse();
     }
     let bakerId: string; let name: string;
     if (action === "claim") {
@@ -246,7 +260,10 @@ async function handlePost(req: Request) {
         rows = await q`SELECT id, name, password_hash, claim_code_hash FROM bakers WHERE id = ${profileId}`;
       if (!rows.length) {
         if (!profileId || !body.snapshot)
-          return json({ error: "No account with that username — create one instead." }, 404);
+          return json({ error: "That profile could not be claimed. Check the "
+            + "username and claim code, log in if you already have a "
+            + "password, or create a new account instead.",
+            code: "claim-code-required" }, 403);
         // Profile exists only on this device (never synced): create the
         // account with the same id and merge the on-device snapshot in.
         // This is a brand-new account, not a claim of server data, so
@@ -261,16 +278,18 @@ async function handlePost(req: Request) {
               WHERE lower(name) = ${name.toLowerCase()} OR id = ${bakerId})
             RETURNING id`,
         ]);
-        if (!(created[1] as any[])?.length)
-          return json({ error: "That username is taken — log in instead." }, 409);
+        if (!(created[1] as any[])?.length) return cannotUse();
       } else {
-        if (rows[0].password_hash)
-          return json({ error: "That account already has a password — log in instead." }, 409);
-        // Frozen claim: an existing unclaimed profile (with its
-        // history) needs the claim code. Generic message either way.
-        if (!claimCodeValid(body.claimCode, rows[0].claim_code_hash ?? null))
-          return json({ error: "Claiming this profile needs a claim code. "
-            + "Ask Sabrina for it, or create a new account instead.",
+        // One generic reply for already-claimed, wrong/missing claim
+        // code, and (above) no such profile with no snapshot: the
+        // claim endpoint must not confirm which usernames exist or
+        // whether they are claimed. The claim form already shows
+        // the code field, so the owner loses no guidance.
+        if (rows[0].password_hash
+            || !claimCodeValid(body.claimCode, rows[0].claim_code_hash ?? null))
+          return json({ error: "That profile could not be claimed. Check the "
+            + "username and claim code, log in if you already have a "
+            + "password, or create a new account instead.",
             code: "claim-code-required" }, 403);
         bakerId = rows[0].id; name = rows[0].name;
       }
@@ -290,17 +309,15 @@ async function handlePost(req: Request) {
             WHERE lower(name) = ${name.toLowerCase()})
           RETURNING id`,
       ]);
-      if (!(created[1] as any[])?.length)
-        return json({ error: "That username is taken — log in instead." }, 409);
+      if (!(created[1] as any[])?.length) return cannotUse();
     }
-    const hash = await hashPassword(body.password);
+    const hash = preHash;
     // Claim is a one-time, first-come step: the UPDATE only lands while
     // password_hash is still NULL, so two racing claims cannot both win.
     const claimed = await q`
       UPDATE bakers SET password_hash = ${hash}, claimed_at = now()
       WHERE id = ${bakerId} AND password_hash IS NULL RETURNING id`;
-    if (!claimed.length)
-      return json({ error: "That account already has a password — log in instead." }, 409);
+    if (!claimed.length) return cannotUse();
     let emailVerification: string | undefined;
     if (email) {
       await q`UPDATE bakers SET email = ${email}, email_verified_at = NULL
@@ -332,14 +349,17 @@ async function handlePost(req: Request) {
             WHERE lower(name) = ${identifier.toLowerCase()} ORDER BY created_at LIMIT 1`
       : await q`SELECT id, name, email, email_verified_at, password_hash FROM bakers WHERE id = ${profileId}`;
     if (!rows.length) {
+      await verifyPasswordDummy(body.password);
       await recordLoginFailure(req, rateKey);
       // Same reply as a wrong password: no account enumeration.
       return json({ error: "That username or email and password did not match. Try again, or create an account." }, 401);
     }
     if (!rows[0].password_hash) {
-      // Same reply as a wrong password: whether an account exists
-      // or is unclaimed is not public information. Claiming needs
-      // a claim code (see claim action).
+      // Same reply AND same scrypt cost as a wrong password:
+      // whether an account exists or is unclaimed is not public
+      // information, in body or in timing. Claiming needs a claim
+      // code (see claim action).
+      await verifyPasswordDummy(body.password);
       await recordLoginFailure(req, rateKey);
       return json({ error: "That username or email and password did not match. Try again, or create an account." }, 401);
     }
@@ -439,7 +459,7 @@ async function handlePost(req: Request) {
       const taken = await q`SELECT id FROM bakers
         WHERE lower(email) = ${email} AND id <> ${me.id} LIMIT 1`;
       if (taken.length)
-        return json({ error: "That email is already on another account." }, 409);
+        return json({ error: "That email cannot be used here — try another." }, 409);
     }
     await q`UPDATE bakers SET email = ${email}, email_verified_at = NULL
       WHERE id = ${me.id}`;
@@ -583,8 +603,12 @@ async function handlePost(req: Request) {
       return json({ error: "Too many tries — wait 15 minutes and try again." }, 429);
     const rows = await q`SELECT id, name, password_hash FROM bakers
       WHERE lower(name) = ${username.toLowerCase()} ORDER BY created_at LIMIT 1`;
-    if (!rows.length || rows[0].id === me.id || !rows[0].password_hash
-        || !(await verifyPassword(body.password, rows[0].password_hash))) {
+    if (!rows.length || rows[0].id === me.id || !rows[0].password_hash) {
+      await verifyPasswordDummy(body.password);
+      await recordLoginFailure(req, rateKey);
+      return json({ error: "That username and password did not match another account." }, 401);
+    }
+    if (!(await verifyPassword(body.password, rows[0].password_hash))) {
       await recordLoginFailure(req, rateKey);
       return json({ error: "That username and password did not match another account." }, 401);
     }

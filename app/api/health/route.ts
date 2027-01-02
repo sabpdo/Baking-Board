@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
 import { blobConfigured } from "@/lib/photo-storage";
 import { pushConfigured } from "@/lib/push";
+import { rateLimit } from "@/lib/rate-limit";
 export const dynamic = "force-dynamic";
 
 /**
@@ -10,7 +11,12 @@ export const dynamic = "force-dynamic";
  * no config values. Short shared cache: health is polled and the
  * answer changes slowly; 15s of staleness is the trade.
  */
-export async function GET() {
+export async function GET(req: Request) {
+  const limit = await rateLimit(req, {
+    bucket: "health:ip", limit: 600, windowSeconds: 3600 }).catch(() => null);
+  if (limit?.limited)
+    return NextResponse.json({ ok: false, error: "Too many requests." },
+      { status: 429, headers: { "retry-after": String(limit.retryAfterSeconds) } });
   const flags = {
     databaseConfigured: dbConfigured(),
     databaseReachable: false,
@@ -18,6 +24,12 @@ export async function GET() {
     blobConfigured: blobConfigured(),
     pushConfigured: pushConfigured(),
     extractorConfigured: Boolean(process.env.EXTRACTOR_ADMIN_TOKEN),
+    // Config state as booleans only, never values: the UI/health
+    // can say plainly what is off (reset email, AI assistant,
+    // claim codes) without leaking a secret.
+    aiConfigured: Boolean(process.env.OPENAI_API_KEY || process.env.ANTHROPIC_API_KEY),
+    ttsConfigured: Boolean(process.env.OPENAI_API_KEY),
+    claimConfigured: Boolean(process.env.BAKING_CLAIM_CODE || process.env.CLAIM_CODE),
   };
   let queue: Record<string, unknown> = {};
   if (flags.databaseConfigured) {

@@ -42,11 +42,14 @@ export async function requireSession(req: Request,
   return { me };
 }
 
+export { readBodyCapped } from "./body-cap.ts";
+import { readBodyCapped } from "./body-cap.ts";
+
 /** Read a JSON body with a byte cap; null when unreadable/oversized. */
 export async function readJsonBody(req: Request,
     maxBytes = 1_000_000): Promise<Record<string, unknown> | null> {
-  const raw = await req.text().catch(() => "");
-  if (Buffer.byteLength(raw) > maxBytes) return null;
+  const raw = await readBodyCapped(req, maxBytes);
+  if (raw === null) return null;
   try {
     const parsed = JSON.parse(raw || "{}");
     return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)

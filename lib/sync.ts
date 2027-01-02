@@ -1,4 +1,5 @@
 import type { Profile, Recipe } from "./types.ts";
+import { repairProfile } from "./sanitize.ts";
 
 /** Durable profile-sync contract.
  * Server is source of truth. A local edit is not "saved" until the
@@ -169,7 +170,11 @@ export const PENDING_PREFIX = "bakingPendingSaveV1:";
 export function parsePending(raw: string | null, id: string): PendingSave | null {
   try {
     const v = JSON.parse(raw ?? "null") as PendingSave | null;
-    return v?.profile?.id === id && typeof v.baseVersion === "number" ? v : null;
+    if (!v || typeof v.baseVersion !== "number") return null;
+    // Repair a queued profile before it is merged or re-saved: a
+    // malformed pending copy must not wedge every retry/render.
+    const repaired = repairProfile(v.profile)?.profile;
+    return repaired?.id === id ? { ...v, profile: repaired } : null;
   } catch { return null; }
 }
 /** Every queued save on this device, any account — a pending entry

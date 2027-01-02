@@ -22,6 +22,9 @@ export const dynamic = "force-dynamic";
  *      pushes — GET merges the seed in memory (reads stay read-only).
  */
 export async function GET(req: Request) {
+  const limit = await rateLimit(req, {
+    bucket: "discover-get:ip", limit: 600, windowSeconds: 3600 });
+  if (limit.limited) return tooManyRequests(limit);
   try {
     const { configured, reels } = await listReels();
     const queue: Record<string, string> = {};

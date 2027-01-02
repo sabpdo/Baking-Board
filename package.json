@@ -8,8 +8,9 @@
     "pdfjs-dist": "^6.5.438",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "tesseract.js": "^7.0.0",
-    "three": "^0.188.0",
+    "tesseract.js": "7.0.0",
+    "tesseract.js-core": "7.0.0",
+    "three": "0.188.0",
     "web-push": "^4.0.0"
   },
   "devDependencies": {
@@ -27,7 +28,9 @@
     "dev": "next dev",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test": "node --test lib/ingredients.test.ts lib/recipe-time.test.ts lib/photo-prep.test.ts lib/import-checks.test.ts lib/recipe-text.test.ts lib/step-ingredients.test.ts lib/import-sections.test.ts lib/recipe-tools.test.ts lib/versions.test.ts lib/extractor-recipe.test.ts lib/account.test.ts lib/pantry-tools.test.ts lib/own-recipes.test.ts lib/deep-link-queue.test.ts lib/sync.test.ts lib/grocery.test.ts lib/queue-loaded.test.ts lib/recommend.test.ts lib/pdf.test.ts lib/component-heading.test.ts lib/import-url.test.ts lib/result-cache.test.ts lib/security.test.ts lib/audit-round2.test.ts"
+    "test": "node --test lib/ingredients.test.ts lib/recipe-time.test.ts lib/photo-prep.test.ts lib/import-checks.test.ts lib/recipe-text.test.ts lib/step-ingredients.test.ts lib/import-sections.test.ts lib/recipe-tools.test.ts lib/versions.test.ts lib/extractor-recipe.test.ts lib/account.test.ts lib/pantry-tools.test.ts lib/own-recipes.test.ts lib/deep-link-queue.test.ts lib/sync.test.ts lib/grocery.test.ts lib/queue-loaded.test.ts lib/recommend.test.ts lib/pdf.test.ts lib/component-heading.test.ts lib/import-url.test.ts lib/result-cache.test.ts lib/security.test.ts lib/audit-round2.test.ts lib/audit-fresh.test.ts",
+    "lint": "tsc --noEmit && node scripts/lint.mjs",
+    "smoke": "node scripts/smoke.mjs"
   },
   "version": "2.0.0"
 }

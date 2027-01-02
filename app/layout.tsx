@@ -3,6 +3,7 @@ import { Fraunces, Inter } from "next/font/google";
 import "./globals.css";
 import TimerProvider from "./TimerSystem";
 import { KeepAwakeProvider } from "./keepAwake";
+import ErrorBoundary from "./ErrorBoundary";
 
 const fraunces = Fraunces({ subsets: ["latin"], style: ["normal", "italic"], variable: "--font-serif", display: "swap" });
 const inter = Inter({ subsets: ["latin"], variable: "--font-sans", display: "swap" });
@@ -12,6 +13,8 @@ export const viewport: Viewport = { themeColor: "#faf6ee" };
 export const metadata: Metadata = {
   metadataBase: new URL("https://baking-inspiration-board.vercel.app"),
   title: "Baking Hub",
+  alternates: { canonical: "/" },
+  robots: { index: true, follow: true },
   manifest: "/manifest.webmanifest",
   appleWebApp: { capable: true, title: "Baking Hub", statusBarStyle: "default" },
   icons: {
@@ -44,7 +47,32 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en" className={`${fraunces.variable} ${inter.variable}`}>
-      <body><KeepAwakeProvider><TimerProvider>{children}</TimerProvider></KeepAwakeProvider></body>
+      <body>
+        {/* Server-rendered shell for crawlers/share previews and
+            no-JS visitors: the app itself is client-rendered, so
+            this plain summary is what a preview can always read. */}
+        <script type="application/ld+json" dangerouslySetInnerHTML={{
+          __html: JSON.stringify({
+            "@context": "https://schema.org",
+            "@type": "WebApplication",
+            name: "Baking Hub",
+            url: "https://baking-inspiration-board.vercel.app/",
+            applicationCategory: "LifestyleApplication",
+            description: "Saved baking recipes with pantry matching, baking mode and a daily bake pick.",
+          }) }} />
+        <noscript>
+          <main style={{ padding: "48px 24px", lineHeight: 1.55 }}>
+            <h1>Baking Hub</h1>
+            <p>Saved baking recipes — tiramisu, brown butter cookies,
+              cakes and more — with pantry matching, baking mode and
+              a daily bake pick. Baking Hub needs JavaScript for the
+              recipe book; please enable it to browse and bake.</p>
+          </main>
+        </noscript>
+        <KeepAwakeProvider><TimerProvider>
+          <ErrorBoundary>{children}</ErrorBoundary>
+        </TimerProvider></KeepAwakeProvider>
+      </body>
     </html>
   );
 }

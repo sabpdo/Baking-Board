@@ -23,13 +23,7 @@ export const resetTokenHash = (token: string) =>
   createHash("sha256").update(token).digest("hex");
 export const RESET_TOKEN_MINUTES = 60;
 
-export function appOrigin(req: Request): string {
-  const configured = process.env.APP_URL?.trim().replace(/\/+$/, "");
-  if (configured) return configured;
-  const vercel = process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim();
-  if (vercel) return `https://${vercel.replace(/^https?:\/\//, "").replace(/\/+$/, "")}`;
-  return new URL(req.url).origin;
-}
+export { appOrigin } from "./app-origin.ts";
 
 const escapeHtml = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")

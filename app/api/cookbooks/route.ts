@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { dbConfigured, ensureSchema, sql } from "@/lib/db";
-import { serverError } from "@/lib/api-guard";
+import { serverError, tooManyRequests } from "@/lib/api-guard";
+import { rateLimit } from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
@@ -10,7 +11,10 @@ export const dynamic = "force-dynamic";
  * cookbook id, distinct bakers) instead of shipping every baker's
  * extras JSON to the function. Never returns identities or data.
  */
-export async function GET() {
+export async function GET(req: Request) {
+  const limit = await rateLimit(req, {
+    bucket: "cookbooks:ip", limit: 600, windowSeconds: 3600 });
+  if (limit.limited) return tooManyRequests(limit);
   if (!dbConfigured())
     return NextResponse.json({ configured: false, counts: {} });
   try {
@@ -39,7 +43,8 @@ export async function GET() {
     const counts: Record<string, { followers: number; likes: number }> = {};
     for (const r of rows as any[])
       counts[r.cookbook_id] = { followers: r.followers, likes: r.likes };
-    return NextResponse.json({ configured: true, counts });
+    return NextResponse.json({ configured: true, counts },
+      { headers: { "Cache-Control": "public, s-maxage=60, stale-while-revalidate=120" } });
   } catch (e) {
     return serverError("cookbooks_failed", e, "Cookbook counts are unavailable right now.");
   }

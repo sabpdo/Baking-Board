@@ -9,7 +9,7 @@ import { jsonError, readJsonBody, serverError, tooManyRequests } from "@/lib/api
 import { rateLimit, rateLimitUserAndIp } from "@/lib/rate-limit";
 import { validatePublicUrl } from "@/lib/ssrf";
 import {
-  clip, extractorTransitionAllowed, safeHttpsUrl, sanitizeRecipeUrls,
+  clip, extractorTransitionAllowed, safeHttpsUrl,
   validateRecipePayload,
 } from "@/lib/validate";
 import { deleteUnreferencedBlobs } from "@/lib/photo-storage";
@@ -70,7 +70,7 @@ const rowToItem = (r: any) => ({
   notes: r.notes ?? "", submittedById: r.submitted_by_id,
   submittedByName: r.submitted_by_name, status: r.status as Status,
   resultRecipe: r.result_recipe
-    ? sanitizeRecipeUrls(normalizeExtractorRecipe(r.result_recipe)) : null,
+    ? validateRecipePayload(normalizeExtractorRecipe(r.result_recipe)) : null,
   error: r.error ?? null,
   createdAt: r.created_at, updatedAt: r.updated_at,
   ...(r.claim_token ? { claimToken: r.claim_token } : {}),
@@ -82,6 +82,13 @@ const rowToItem = (r: any) => ({
 
 export async function GET(req: Request) {
   if (!dbConfigured()) return NextResponse.json({ configured: false, items: [], recipes: [] });
+  // Public finished-recipe feed is DB-expensive; admin claims get
+  // their own generous bucket in PATCH, this caps guest scraping.
+  if (!extractorAdmin(req)) {
+    const limit = await rateLimit(req, {
+      bucket: "extractor-get:ip", limit: 600, windowSeconds: 3600 });
+    if (limit.limited) return tooManyRequests(limit);
+  }
   if (req.headers.get("x-extractor-token") && !extractorAdmin(req))
     return jsonError("Unauthorized.", 401);
   try {
@@ -183,10 +190,15 @@ export async function GET(req: Request) {
     return NextResponse.json({
       configured: true,
       items: ownPage.map(rowToItem),
-      recipes: page.map((r) => ({
-        ...sanitizeRecipeUrls(normalizeExtractorRecipe(r.result_recipe)),
-        extractorId: r.id, ownerId: r.submitted_by_id,
-      })),
+      // Quarantine on read: validate the stored shape before it
+      // reaches any client; unusable rows are dropped, not shipped.
+      recipes: page.flatMap((r) => {
+        const validated = validateRecipePayload(
+          normalizeExtractorRecipe(r.result_recipe));
+        return validated
+          ? [{ ...validated, extractorId: r.id, ownerId: r.submitted_by_id }]
+          : [];
+      }),
       nextCursor: done.length > recipeLimit && lastDone
         ? `${lastDone.updated_at}~${lastDone.id}` : null,
       ownNextCursor: own.length > OWN_LIMIT && lastOwn
@@ -353,8 +365,9 @@ export async function PATCH(req: Request) {
         id: rows[0].result_recipe.id,
       }) ?? edited;
       mergedValidated.id = rows[0].result_recipe.id;
-      const merged = sanitizeRecipeUrls(
-        normalizeExtractorRecipe(mergedValidated));
+      const merged = validateRecipePayload(
+        normalizeExtractorRecipe(mergedValidated)) ?? mergedValidated;
+      merged.id = rows[0].result_recipe.id;
       await q`UPDATE extractor_queue
         SET result_recipe = ${JSON.stringify(merged)}::jsonb, updated_at = now()
         WHERE id = ${extractorId} AND submitted_by_id = ${me.id}
@@ -380,7 +393,7 @@ export async function PATCH(req: Request) {
     if (body.resultRecipe && !validated)
       return jsonError("resultRecipe needs at least a title.", 400);
     const resultRecipe = validated
-      ? sanitizeRecipeUrls(normalizeExtractorRecipe(validated)) : null;
+      ? validateRecipePayload(normalizeExtractorRecipe(validated)) : null;
 
     const before = await q`
       SELECT status, submitted_by_id, claim_token, result_recipe

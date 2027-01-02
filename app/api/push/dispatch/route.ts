@@ -1,4 +1,5 @@
 import { NextResponse, after } from "next/server";
+import { trustedDispatchOrigin } from "@/lib/app-origin";
 import { dispatchAuthorized, dispatchDuePushes } from "@/lib/push";
 
 export const dynamic = "force-dynamic";
@@ -30,8 +31,8 @@ export async function POST(req: Request) {
   }
   if (result.pending > 0) {
     const token = process.env.PUSH_DISPATCH_TOKEN || process.env.EXTRACTOR_ADMIN_TOKEN;
-    const origin = new URL(req.url).origin;
-    if (token) after(async () => {
+    const origin = trustedDispatchOrigin(req);
+    if (token && origin) after(async () => {
       // Sleep in the next hop, not here: hand off just before the
       // next timer is due (capped), so chains stay short-lived.
       const nextMs = result.nextFireAt ? new Date(result.nextFireAt).getTime() - Date.now() : 0;

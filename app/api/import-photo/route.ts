@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { MAX_PHOTOS, sanitizeExtractedRecipe } from "@/lib/photo-prep";
-import { jsonError, requireSession, tooManyRequests } from "@/lib/api-guard";
+import { jsonError, readJsonBody, requireSession, tooManyRequests } from "@/lib/api-guard";
 import { rateLimitUserAndIp } from "@/lib/rate-limit";
 import { validPhotoDataUrl } from "@/lib/validate";
 export const dynamic = "force-dynamic";
@@ -55,7 +55,13 @@ export async function POST(req: Request) {
     });
     if (limit.limited) return tooManyRequests(limit);
   }
-  const body = await req.json().catch(() => ({}));
+  // Streaming cap before parse: photos are data URLs, so the cap
+  // clears MAX_TOTAL_CHARS with JSON overhead and nothing more.
+  const body = await readJsonBody(req, MAX_TOTAL_CHARS + 100_000);
+  if (!body)
+    return NextResponse.json(
+      { error: "Those photos are too large together — try fewer pages, or one page at a time." },
+      { status: 413 });
   const images: unknown[] = Array.isArray(body?.imageDataUrls)
     ? body.imageDataUrls
     : body?.imageDataUrl ? [body.imageDataUrl] : [];
