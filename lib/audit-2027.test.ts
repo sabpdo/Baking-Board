@@ -79,6 +79,7 @@ test("health public answer is ok-only", () => {
   assert.ok(health.includes("return NextResponse.json({ ok }"));
   assert.ok(health.includes("adminOk(req)"));
   assert.ok(health.includes('"Cache-Control": "private, no-store"'));
+  assert.ok(health.includes('Vary: "x-extractor-token"'));
 });
 
 /* Audit 9: server-rendered recipe pages + sitemap. */

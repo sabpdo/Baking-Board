@@ -94,8 +94,12 @@ export async function GET(req: Request) {
   }
   const ok = !flags.databaseConfigured || flags.databaseReachable;
   if (!detailed)
+    // Vary on the admin header: without it the shared cache serves
+    // this public copy to token callers too (and a wrong token
+    // would look like a pass instead of a 401).
     return NextResponse.json({ ok }, { headers: {
-      "Cache-Control": "public, s-maxage=15, stale-while-revalidate=30" } });
+      "Cache-Control": "public, s-maxage=15, stale-while-revalidate=30",
+      Vary: "x-extractor-token" } });
   return NextResponse.json({ ok, ...flags, queue }, { headers: {
     "Cache-Control": "private, no-store" } });
 }
